@@ -22,7 +22,10 @@ import (
 )
 
 // RestoreCommand represents a command to restore a database from a backup.
-type RestoreCommand struct{}
+type RestoreCommand struct {
+	signalChanFn func() <-chan os.Signal
+	restoreFn    func(context.Context, *litestream.Replica, litestream.RestoreOptions) error
+}
 
 // Run executes the command.
 func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
@@ -117,7 +120,11 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 	)
 
 	if opt.Follow {
-		ch := signalChan()
+		signalChFn := c.signalChanFn
+		if signalChFn == nil {
+			signalChFn = signalChan
+		}
+		ch := signalChFn()
 		ctx, cancel = context.WithCancel(ctx)
 		defer cancel()
 
@@ -225,7 +232,12 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 		}
 	}
 
-	result, err := c.restore(ctx, r, opt, *integrityCheck)
+	var result RestoreResult
+	if c.restoreFn != nil {
+		err = c.restoreFn(ctx, r, opt)
+	} else {
+		result, err = c.restore(ctx, r, opt, *integrityCheck)
+	}
 	if errors.Is(err, litestream.ErrTxNotAvailable) {
 		if *ifReplicaExists {
 			slog.Info("no matching backups found")
