@@ -670,7 +670,7 @@ type Hydrator struct {
 	complete   atomic.Bool    // True when restore completes
 	tainted    atomic.Bool    // True once an applied LTX file failed verification; never persisted
 	txid       ltx.TXID       // TXID the hydrated file is at
-	applyMu    sync.Mutex
+	applyMu    sync.RWMutex
 	mu         sync.Mutex     // Protects hydration file writes
 	err        error          // Stores fatal hydration error
 	compactor  *ltx.Compactor // Tracks compaction progress during restore
@@ -1086,6 +1086,16 @@ func (h *Hydrator) preserveSnapshotPage(pgno uint32) error {
 	}
 	h.snapshotPages[pgno] = struct{}{}
 	return nil
+}
+
+func (h *Hydrator) tryReadAt(p []byte, off int64) (int, bool, error) {
+	if !h.applyMu.TryRLock() {
+		return 0, false, nil
+	}
+	defer h.applyMu.RUnlock()
+
+	n, err := h.ReadAt(p, off)
+	return n, true, err
 }
 
 // ApplyUpdates fetches updated pages and writes them to the hydration file.
@@ -1897,9 +1907,10 @@ func (f *VFSFile) ReadAt(p []byte, off int64) (n int, err error) {
 	}
 	f.mu.Unlock()
 
-	// If hydration complete, read from local file
 	if f.hydrator != nil && f.hydrator.Complete() {
-		return f.hydrator.ReadAt(p, off)
+		if n, ok, err := f.hydrator.tryReadAt(p, off); ok {
+			return n, err
+		}
 	}
 
 	// Check cache (cache is thread-safe)
