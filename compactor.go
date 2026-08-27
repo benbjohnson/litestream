@@ -35,6 +35,12 @@ type Compactor struct {
 	// policies handle retention instead. Local file cleanup still occurs.
 	RetentionEnabled bool
 
+	// SpillDir, when set, lets the ltx encoder spill the output page index of
+	// a very large compaction to a temp file in that directory instead of
+	// holding it in memory (ltx#96). DB sets it to the database meta
+	// directory, which is writable even in the hardened image.
+	SpillDir string
+
 	// CompactionVerifyErrorCounter is incremented when post-compaction
 	// verification fails. Optional; if nil, no metric is recorded.
 	CompactionVerifyErrorCounter prometheus.Counter
@@ -269,7 +275,7 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, e
 
 	pr, pw := io.Pipe()
 	go func() {
-		_ = pw.CloseWithError(compactLTX(ctx, pw, rdrs))
+		_ = pw.CloseWithError(compactLTX(ctx, pw, rdrs, c.SpillDir))
 	}()
 
 	info, err := c.client.WriteLTXFile(ctx, dstLevel, minTXID, maxTXID, pr)
@@ -297,7 +303,7 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, e
 	return info, nil
 }
 
-func compactLTX(ctx context.Context, w io.Writer, sources []io.Reader) error {
+func compactLTX(ctx context.Context, w io.Writer, sources []io.Reader, spillDir string) error {
 	readers := make([]io.Reader, len(sources))
 	var flags uint32
 	var checksumEndpoints []int
@@ -327,7 +333,9 @@ func compactLTX(ctx context.Context, w io.Writer, sources []io.Reader) error {
 	if err != nil {
 		return fmt.Errorf("new ltx compactor: %w", err)
 	}
+	defer func() { _ = comp.Cleanup() }()
 	comp.HeaderFlags = flags
+	comp.SetSpillDir(spillDir)
 	return comp.Compact(ctx)
 }
 
