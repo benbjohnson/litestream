@@ -242,7 +242,12 @@ func (r *Replica) syncOnce(ctx context.Context, maxSyncLTXFiles int) (result rep
 				"replica_txid", r.Pos().TXID.String())
 			return result, nil
 		}
-		if err := r.uploadLTXFile(ctx, 0, txID, txID); err != nil {
+		prevTXID := r.Pos().TXID
+		minTXID, maxTXID, remoteLevel, err := r.db.uploadTarget(txID)
+		if err == nil {
+			err = r.uploadLTXFile(ctx, 0, remoteLevel, minTXID, maxTXID)
+		}
+		if err != nil {
 			ltxErr, ok := errors.AsType[*LTXError](err)
 			if !ok || ltxErr.Op != "open" ||
 				ltxErr.Path != r.db.LTXPath(0, txID, txID) || !errors.Is(ltxErr.Err, fs.ErrNotExist) {
@@ -267,9 +272,15 @@ func (r *Replica) syncOnce(ctx context.Context, maxSyncLTXFiles int) (result rep
 			result.synced = true
 			break
 		}
-		r.SetPos(ltx.Pos{TXID: txID})
+		r.SetPos(ltx.Pos{TXID: maxTXID})
 		result.synced = true
 		syncedFileN++
+
+		// Delete the local file of any sync-path snapshot we've now advanced past
+		// (the initial snapshot or a boundary snapshot). Its bytes are durably at
+		// remote L9; its local L0-dir copy is only staging + anchor state that no
+		// retention path owns.
+		r.db.deleteSupersededLocalSnapshot(prevTXID, minTXID, maxTXID)
 	}
 	r.remoteL0Files = nil
 
@@ -291,15 +302,15 @@ func (r *Replica) lockSync(ctx context.Context) error {
 	return nil
 }
 
-func (r *Replica) uploadLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID) (err error) {
-	filename := r.db.LTXPath(level, minTXID, maxTXID)
+func (r *Replica) uploadLTXFile(ctx context.Context, localLevel, remoteLevel int, minTXID, maxTXID ltx.TXID) (err error) {
+	filename := r.db.LTXPath(localLevel, minTXID, maxTXID)
 	f, err := os.Open(filename)
 	if err != nil {
-		return NewLTXError("open", filename, level, uint64(minTXID), uint64(maxTXID), err)
+		return NewLTXError("open", filename, localLevel, uint64(minTXID), uint64(maxTXID), err)
 	}
 	defer func() { _ = f.Close() }()
 
-	info, err := r.Client.WriteLTXFile(ctx, level, minTXID, maxTXID, f)
+	info, err := r.Client.WriteLTXFile(ctx, remoteLevel, minTXID, maxTXID, f)
 	if err != nil {
 		return fmt.Errorf("write ltx file: %w", err)
 	}
@@ -398,6 +409,27 @@ func (r *Replica) calcPos(ctx context.Context) (pos ltx.Pos, l0Files []ltx.FileI
 // re-uploads the missing files from disk.
 func (r *Replica) InvalidatePos() {
 	r.posInvalid.Store(true)
+}
+
+// calcRemotePos returns the highest TXID durably present in the replica across
+// the increment level (L0) and the snapshot level (L9). Snapshotting writes --
+// the base and boundary snapshots -- are stored only at the snapshot level, so a
+// replica that has uploaded the base but no increments is still fully caught up.
+// Used for reporting replication status, not for the sync loop's resume point.
+func (r *Replica) calcRemotePos(ctx context.Context) (pos ltx.Pos, err error) {
+	l0, err := r.MaxLTXFileInfo(ctx, 0)
+	if err != nil {
+		return pos, fmt.Errorf("max l0 ltx file: %w", err)
+	}
+	snap, err := r.MaxLTXFileInfo(ctx, SnapshotLevel)
+	if err != nil {
+		return pos, fmt.Errorf("max snapshot ltx file: %w", err)
+	}
+	txID := l0.MaxTXID
+	if snap.MaxTXID > txID {
+		txID = snap.MaxTXID
+	}
+	return ltx.Pos{TXID: txID}, nil
 }
 
 // MaxLTXFileInfo returns metadata about the last LTX file for a given level.
