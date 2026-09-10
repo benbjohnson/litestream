@@ -1488,6 +1488,13 @@ func (r *Replica) applyLTXFile(ctx context.Context, f *os.File, info *ltx.FileIn
 func (r *Replica) fillFollowGap(ctx context.Context, f *os.File, afterTXID ltx.TXID, gapMinTXID ltx.TXID, pageSize uint32, lockTimeout time.Duration) (ltx.TXID, error) {
 	currentTXID := afterTXID
 
+	// sawAhead records whether we observed data past currentTXID that we could
+	// not reach contiguously. A caller-supplied gap (gapMinTXID > afterTXID+1,
+	// e.g. an L0 file ahead) is already such evidence; ladder scans below add to
+	// it. If we finish without advancing while sawAhead is set, the follower is
+	// genuinely stalled rather than merely caught up, and we warn.
+	sawAhead := gapMinTXID > afterTXID+1
+
 	for level := 1; level < SnapshotLevel; level++ {
 		itr, err := r.Client.LTXFiles(ctx, level, 0, false)
 		if err != nil {
@@ -1509,6 +1516,9 @@ func (r *Replica) fillFollowGap(ctx context.Context, f *os.File, afterTXID ltx.T
 
 			// Skip if there's a gap at this level too.
 			if info.MinTXID > currentTXID+1 {
+				if info.MaxTXID > currentTXID {
+					sawAhead = true
+				}
 				break
 			}
 
@@ -1544,23 +1554,52 @@ func (r *Replica) fillFollowGap(ctx context.Context, f *os.File, afterTXID ltx.T
 		}
 	}
 
-	if gapMinTXID > currentTXID+1 {
-		snapshot, err := r.MaxLTXFileInfo(ctx, SnapshotLevel)
-		if err != nil {
-			return currentTXID, fmt.Errorf("max snapshot ltx file: %w", err)
-		}
-		if snapshot.MaxTXID > currentTXID && snapshot.MaxTXID >= gapMinTXID-1 {
-			if err := r.applyLTXFile(ctx, f, &snapshot, pageSize, lockTimeout); err != nil {
-				return currentTXID, fmt.Errorf(
-					"apply snapshot gap-fill ltx file (level=%d, min=%s, max=%s): %w",
-					snapshot.Level, snapshot.MinTXID, snapshot.MaxTXID, err,
-				)
-			}
-			return snapshot.MaxTXID, nil
-		}
+	// The ladder could not advance. Fall back to the newest snapshot that
+	// extends past currentTXID, then let the ladder resume on the next poll.
+	if !sawAhead {
+		return currentTXID, nil
+	}
+	bridgedTXID, err := r.fillFollowGapFromSnapshot(ctx, f, currentTXID, pageSize, lockTimeout)
+	if err != nil {
+		return currentTXID, err
+	}
+	currentTXID = bridgedTXID
+
+	// Still stuck with known data ahead: the follower is stalled, not caught up.
+	if currentTXID == afterTXID {
+		r.Logger().Warn("follow: unable to bridge gap; follower stalled",
+			"current_txid", currentTXID, "gap_min_txid", gapMinTXID)
 	}
 
 	return currentTXID, nil
+}
+
+// fillFollowGapFromSnapshot bridges a follow-mode gap using the newest L9
+// snapshot whose coverage extends past afterTXID. Applying a snapshot is a
+// full-DB image write (applyLTXFile truncates to the snapshot's page count),
+// which advances the follower to the snapshot's TXID so the ladder can resume.
+// Returns the (possibly unchanged) TXID reached; afterTXID when no snapshot can
+// help.
+func (r *Replica) fillFollowGapFromSnapshot(ctx context.Context, f *os.File, afterTXID ltx.TXID, pageSize uint32, lockTimeout time.Duration) (ltx.TXID, error) {
+	// The newest snapshot is the one with the highest MaxTXID, so "newest
+	// snapshot that advances us" is simply the max snapshot when it clears
+	// afterTXID. MaxLTXFileInfo returns a zero-valued FileInfo (MaxTXID == 0)
+	// when no snapshot exists, which the guard below handles.
+	snapshot, err := r.MaxLTXFileInfo(ctx, SnapshotLevel)
+	if err != nil {
+		return afterTXID, fmt.Errorf("max snapshot ltx file: %w", err)
+	}
+	if snapshot.MaxTXID <= afterTXID {
+		return afterTXID, nil
+	}
+
+	if err := r.applyLTXFile(ctx, f, &snapshot, pageSize, lockTimeout); err != nil {
+		return afterTXID, fmt.Errorf(
+			"apply gap-fill snapshot (level=%d, min=%s, max=%s): %w",
+			snapshot.Level, snapshot.MinTXID, snapshot.MaxTXID, err,
+		)
+	}
+	return snapshot.MaxTXID, nil
 }
 
 // RestoreV3 restores from a v0.3.x format backup.
