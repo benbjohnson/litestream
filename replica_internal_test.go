@@ -189,7 +189,7 @@ func TestReplica_ApplyNewLTXFiles_BridgesSnapshotHole(t *testing.T) {
 		ltxFixtureKey(l1Info.Level, l1Info.MinTXID, l1Info.MaxTXID): mustBuildIncrementalLTX(t, l1Info.MinTXID, l1Info.MaxTXID, pageSize, 1, 0xE5),
 		ltxFixtureKey(snapInfo.Level, snapInfo.MinTXID, snapInfo.MaxTXID): mustBuildSnapshotLTX(t, snapInfo.MinTXID, snapInfo.MaxTXID, pageSize, [][]byte{
 			newSQLiteHeaderPage(pageSize),
-			bytes.Repeat([]byte{0xF6}, pageSize, 0),
+			bytes.Repeat([]byte{0xF6}, pageSize),
 		}),
 	}
 

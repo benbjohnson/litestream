@@ -417,25 +417,29 @@ func (r *Replica) InvalidatePos() {
 	r.posInvalid.Store(true)
 }
 
-// calcRemotePos returns the highest TXID durably present in the replica across
-// the increment level (L0) and the snapshot level (L9). Snapshotting writes --
-// the base and boundary snapshots -- are stored only at the snapshot level, so a
-// replica that has uploaded the base but no increments is still fully caught up.
-// Used for reporting replication status, not for the sync loop's resume point.
-func (r *Replica) calcRemotePos(ctx context.Context) (pos ltx.Pos, err error) {
+// remoteHead returns the LTX file at the highest TXID durably present in the
+// replica, along with the level it was found at. It considers both the
+// increment level (L0) and the snapshot level (L9): snapshotting writes -- the
+// base and boundary snapshots -- are stored only at L9, so a replica that has
+// uploaded the base but no increments (or whose increments have aged out of L0)
+// still has its head there. A zero FileInfo (MaxTXID == 0) means the replica is
+// empty. This is the single L9-aware source of truth for how far the replica
+// has durably gotten; use it whenever the question is the replica's position
+// rather than which increment the sync loop should upload next (see calcPos).
+func (r *Replica) remoteHead(ctx context.Context) (info ltx.FileInfo, level int, err error) {
 	l0, err := r.MaxLTXFileInfo(ctx, 0)
 	if err != nil {
-		return pos, fmt.Errorf("max l0 ltx file: %w", err)
+		return info, 0, fmt.Errorf("max l0 ltx file: %w", err)
 	}
 	snap, err := r.MaxLTXFileInfo(ctx, SnapshotLevel)
 	if err != nil {
-		return pos, fmt.Errorf("max snapshot ltx file: %w", err)
+		return info, 0, fmt.Errorf("max snapshot ltx file: %w", err)
 	}
-	txID := l0.MaxTXID
-	if snap.MaxTXID > txID {
-		txID = snap.MaxTXID
+	info, level = l0, 0
+	if snap.MaxTXID > info.MaxTXID {
+		info, level = snap, SnapshotLevel
 	}
-	return ltx.Pos{TXID: txID}, nil
+	return info, level, nil
 }
 
 // MaxLTXFileInfo returns metadata about the last LTX file for a given level.
