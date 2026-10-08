@@ -78,7 +78,7 @@ func (c *Compactor) setLogger(logger *slog.Logger) {
 // MaxLTXFileInfo returns metadata for the last LTX file in a level.
 // Uses cache if available, otherwise fetches from remote.
 func (c *Compactor) MaxLTXFileInfo(ctx context.Context, level int) (ltx.FileInfo, error) {
-	if c.CacheGetter != nil {
+	if c.CacheGetter != nil && level != SnapshotLevel {
 		if info, ok := c.CacheGetter(level); ok {
 			return *info, nil
 		}
@@ -131,9 +131,12 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, e
 		}
 	}()
 
-	var minTXID, maxTXID ltx.TXID
+	var minTXID, maxTXID, baselineTXID ltx.TXID
 	for itr.Next() {
 		info := itr.Item()
+		if info.MaxTXID <= baselineTXID {
+			continue
+		}
 
 		if srcLevel == 0 {
 			// When L1 already has files, L0 must continue exactly at seekTXID or L1
@@ -153,14 +156,34 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, e
 				if info.MinTXID < expectedMinTXID {
 					return nil, fmt.Errorf("overlapping transaction ids in source files at level %d: expected min %s, got %s", srcLevel, expectedMinTXID, info.MinTXID)
 				}
-				c.logger.Warn("stopping compaction at TXID gap",
-					"ltx_level", srcLevel,
-					"expected_min_txid", expectedMinTXID,
-					"actual_min_txid", info.MinTXID)
-				if c.SourceGapHandler != nil {
-					c.SourceGapHandler(srcLevel, expectedMinTXID, info.MinTXID)
+				snapshot, err := c.MaxLTXFileInfo(ctx, SnapshotLevel)
+				if err != nil {
+					return nil, fmt.Errorf("snapshot baseline: %w", err)
 				}
-				break
+				if snapshot.MaxTXID >= info.MinTXID-1 {
+					baselineTXID = snapshot.MaxTXID
+					for _, rd := range rdrs {
+						if closer, ok := rd.(io.Closer); ok {
+							if err := closer.Close(); err != nil {
+								return nil, fmt.Errorf("close retired source: %w", err)
+							}
+						}
+					}
+					rdrs = nil
+					minTXID, maxTXID = 0, 0
+					if info.MaxTXID <= baselineTXID {
+						continue
+					}
+				} else {
+					c.logger.Warn("stopping compaction at TXID gap",
+						"ltx_level", srcLevel,
+						"expected_min_txid", expectedMinTXID,
+						"actual_min_txid", info.MinTXID)
+					if c.SourceGapHandler != nil {
+						c.SourceGapHandler(srcLevel, expectedMinTXID, info.MinTXID)
+					}
+					break
+				}
 			}
 		} else if len(rdrs) > 0 && info.MinTXID > maxTXID+1 {
 			// Above L0, compact the contiguous prefix so the next run can start after the gap.
@@ -330,6 +353,14 @@ func (c *Compactor) VerifyLevelConsistency(ctx context.Context, level int) error
 		expectedMinTXID := prevInfo.MaxTXID + 1
 		if info.MinTXID != expectedMinTXID {
 			if info.MinTXID > expectedMinTXID {
+				snapshot, err := c.MaxLTXFileInfo(ctx, SnapshotLevel)
+				if err != nil {
+					return fmt.Errorf("snapshot baseline: %w", err)
+				}
+				if snapshot.MaxTXID >= info.MinTXID-1 {
+					prevInfo = info
+					continue
+				}
 				return fmt.Errorf("TXID gap detected: prev.MaxTXID=%s, next.MinTXID=%s (expected %s)",
 					prevInfo.MaxTXID, info.MinTXID, expectedMinTXID)
 			}
