@@ -1567,6 +1567,7 @@ func TestReplica_CalcPos(t *testing.T) {
 		{name: "L0BelowL1Ignored", l1: []*ltx.FileInfo{{Level: 1, MinTXID: 1, MaxTXID: 3}}, l0: l0(1, 2, 3), want: 3, wantSeek: 4},
 		{name: "GapAboveL1BoundaryResumesAtL1", l1: []*ltx.FileInfo{{Level: 1, MinTXID: 1, MaxTXID: 3}}, l0: l0(1, 2, 3, 5, 6), want: 3, wantSeek: 4},
 		{name: "InteriorGapAboveL1StopsBeforeGap", l1: []*ltx.FileInfo{{Level: 1, MinTXID: 1, MaxTXID: 3}}, l0: l0(4, 5, 7), want: 5, wantSeek: 4},
+		{name: "UnsortedListingWithGap", l0: l0(4, 1, 2), want: 2},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var gotSeek ltx.TXID
@@ -1584,7 +1585,7 @@ func TestReplica_CalcPos(t *testing.T) {
 			}
 
 			r := NewReplicaWithClient(nil, client)
-			pos, err := r.calcPos(t.Context())
+			pos, _, err := r.calcPos(t.Context())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1608,7 +1609,7 @@ func TestReplica_CalcPos(t *testing.T) {
 		}
 
 		r := NewReplicaWithClient(nil, client)
-		if _, err := r.calcPos(t.Context()); !errors.Is(err, want) {
+		if _, _, err := r.calcPos(t.Context()); !errors.Is(err, want) {
 			t.Fatalf("err=%v, want %v", err, want)
 		}
 	})
