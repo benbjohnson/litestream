@@ -659,7 +659,7 @@ func TestStore_CompactDB(t *testing.T) {
 		// the contiguous prefix before the gap and invalidates replica pos.
 		info, err := s.CompactDB(t.Context(), db0, levels[1])
 		require.NoError(t, err)
-		require.Equal(t, ltx.TXID(1), info.MinTXID)
+		require.Equal(t, ltx.TXID(2), info.MinTXID)
 		require.Equal(t, gapTXID-1, info.MaxTXID)
 
 		// Next replica sync heals the gap from local disk.
