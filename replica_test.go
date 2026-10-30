@@ -4445,6 +4445,12 @@ func TestReplica_ColdStart_DeduplicatesL1Listing(t *testing.T) {
 		if err := db.Sync(ctx); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := sqldb.ExecContext(ctx, `INSERT INTO t VALUES (1)`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
 		if err := db.Replica.Sync(ctx); err != nil {
 			t.Fatal(err)
 		}

@@ -305,6 +305,9 @@ func TestStore_OpenDefersReplicaRecovery(t *testing.T) {
 
 	db.Replica.Client = client
 	require.NoError(t, db.Sync(t.Context()))
+	_, err = sqldb.ExecContext(t.Context(), `INSERT INTO t VALUES ('ready')`)
+	require.NoError(t, err)
+	require.NoError(t, db.Sync(t.Context()))
 	_, err = s.CompactDB(t.Context(), db, s.SnapshotLevel())
 	require.NoError(t, err)
 }
@@ -342,6 +345,7 @@ func TestStore_CompactDBWaitsForStartupSync(t *testing.T) {
 			s := litestream.NewStore([]*litestream.DB{db}, litestream.CompactionLevels{
 				{Level: 0}, {Level: 1, Interval: time.Second},
 			})
+			s.SnapshotInterval = time.Nanosecond
 			s.CompactionMonitorEnabled = false
 			s.L0RetentionCheckInterval = 0
 			require.NoError(t, s.Open(t.Context()))
@@ -1281,6 +1285,7 @@ func TestStore_CompactDB_SerializesPerDBMaintenance(t *testing.T) {
 				{Level: 1, Interval: 1 * time.Second},
 			}
 			s := litestream.NewStore([]*litestream.DB{db0, db1}, levels)
+			s.SnapshotInterval = time.Nanosecond
 			s.CompactionMonitorEnabled = false
 			if err := s.Open(t.Context()); err != nil {
 				t.Fatal(err)
@@ -1298,6 +1303,7 @@ func TestStore_CompactDB_SerializesPerDBMaintenance(t *testing.T) {
 				if _, err := tt.sqldb.ExecContext(t.Context(), `CREATE TABLE t (id INT);`); err != nil {
 					t.Fatal(err)
 				}
+				require.NoError(t, tt.db.Sync(t.Context()))
 				if _, err := tt.sqldb.ExecContext(t.Context(), `INSERT INTO t (id) VALUES (100)`); err != nil {
 					t.Fatal(err)
 				} else if err := tt.db.Sync(t.Context()); err != nil {
@@ -1405,4 +1411,38 @@ func (c *blockingSnapshotClient) WriteLTXFile(ctx context.Context, level int, mi
 		}
 	}
 	return c.ReplicaClient.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
+}
+
+func TestStore_CompactDB_CheckpointBoundary(t *testing.T) {
+	db, sqlDB := testingutil.MustOpenDBs(t)
+	defer testingutil.MustCloseDBs(t, db, sqlDB)
+	sync := func() {
+		t.Helper()
+		require.NoError(t, db.Sync(t.Context()))
+		require.NoError(t, db.Replica.Sync(t.Context()))
+	}
+	_, err := sqlDB.Exec("CREATE TABLE t (x INTEGER)")
+	require.NoError(t, err)
+	sync()
+	_, err = sqlDB.Exec("INSERT INTO t VALUES (1)")
+	require.NoError(t, err)
+	sync()
+	store := litestream.NewStore([]*litestream.DB{db}, litestream.DefaultCompactionLevels)
+	level := &litestream.CompactionLevel{Level: 1, Interval: time.Nanosecond}
+	before, err := store.CompactDB(t.Context(), db, level)
+	require.NoError(t, err)
+	require.NoError(t, db.Checkpoint(t.Context(), litestream.CheckpointModeTruncate))
+	require.NoError(t, db.Replica.Sync(t.Context()))
+	remote, err := db.Replica.MaxLTXFileInfo(t.Context(), 0)
+	require.NoError(t, err)
+	require.Greater(t, remote.MaxTXID, before.MaxTXID)
+	cached, err := db.MaxLTXFileInfo(t.Context(), 0)
+	require.NoError(t, err)
+	if remote.MaxTXID != cached.MaxTXID {
+		t.Errorf("cached L0=%s, remote L0=%s", cached.MaxTXID, remote.MaxTXID)
+	}
+	after, err := store.CompactDB(t.Context(), db, level)
+	require.NoError(t, err)
+	require.Equal(t, remote.MaxTXID, after.MaxTXID)
+	require.Equal(t, before.MaxTXID+1, after.MinTXID)
 }
