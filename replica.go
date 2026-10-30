@@ -191,15 +191,11 @@ func (r *Replica) syncOnce(ctx context.Context, maxSyncLTXFiles int) (result rep
 
 	// Calculate current replica position if unknown or externally invalidated
 	// (e.g., when compaction detects a TXID gap in remote L0 files).
-	if r.posInvalid.Swap(false) || r.Pos().IsZero() {
+	resume := r.posInvalid.Swap(false) || r.Pos().IsZero()
+	if resume {
 		pos, remoteL0Files, err := r.calcPos(ctx)
 		if err != nil {
 			return result, fmt.Errorf("calc pos: %w", err)
-		}
-		if r == r.db.Replica {
-			if err := r.db.reconcileLocalSnapshots(pos.TXID); err != nil {
-				return result, fmt.Errorf("reconcile local snapshots: %w", err)
-			}
 		}
 		r.SetPos(pos)
 		r.remoteL0Files = remoteL0Files
@@ -211,6 +207,12 @@ func (r *Replica) syncOnce(ctx context.Context, maxSyncLTXFiles int) (result rep
 		return result, fmt.Errorf("cannot determine current position: %w", err)
 	} else if dpos.IsZero() {
 		return result, errReplicaWaitForData
+	}
+
+	if resume && r == r.db.Replica {
+		if err := r.db.reconcileLocalSnapshots(min(dpos.TXID, r.Pos().TXID)); err != nil {
+			return result, fmt.Errorf("reconcile local snapshots: %w", err)
+		}
 	}
 
 	r.Logger().Debug("replica sync",
