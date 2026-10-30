@@ -1680,3 +1680,28 @@ func (r *joiningCompactionReader) Close() error {
 	r.once.Do(func() { close(r.closed) })
 	return r.err
 }
+
+func TestCompactor_VerifyLevelConsistency_SnapshotEndpoints(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		endpoints []ltx.TXID
+		wantErr   bool
+	}{
+		{"BeforeGapEnd", []ltx.TXID{4}, true},
+		{"AtGapEnd", []ltx.TXID{5}, false},
+		{"EveryEndpoint", []ltx.TXID{4, 5}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			client := file.NewReplicaClient(t.TempDir())
+			for _, txid := range tt.endpoints {
+				createTestLTXFile(t, client, litestream.SnapshotLevel, 1, txid)
+			}
+			createTestLTXFile(t, client, 1, 2, 3)
+			createTestLTXFile(t, client, 1, 6, 7)
+			err := litestream.NewCompactor(client, slog.Default()).VerifyLevelConsistency(t.Context(), 1)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("VerifyLevelConsistency() = %v, want error: %v", err, tt.wantErr)
+			}
+		})
+	}
+}
