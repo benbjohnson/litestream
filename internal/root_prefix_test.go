@@ -14,6 +14,27 @@ import (
 	"github.com/benbjohnson/litestream/internal"
 )
 
+func TestLTXObjectKey(t *testing.T) {
+	tests := []struct {
+		level    int
+		filename string
+		want     string
+	}{
+		{0, "00000001-00000001.ltx", "backups/0000/00000001-00000001.ltx"},
+		{1, "00000001-00000010.ltx", "backups/0001/00000001-00000010.ltx"},
+		{15, "00000001-000000ff.ltx", "backups/000f/00000001-000000ff.ltx"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.want, func(t *testing.T) {
+			got := internal.LTXObjectKey("backups/", tt.level, tt.filename)
+			if got != tt.want {
+				t.Errorf("LTXObjectKey(backups/, %d, %q) = %q, want %q", tt.level, tt.filename, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestIsRootLTXKey(t *testing.T) {
 	tests := []struct {
 		name       string

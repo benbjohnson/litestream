@@ -246,7 +246,7 @@ func (c *ReplicaClient) OpenLTXFile(ctx context.Context, level int, minTXID, max
 
 	// Build the key from the file info
 	filename := ltx.FormatFilename(minTXID, maxTXID)
-	key := pathPrefix + fmt.Sprintf("%04x/%s", level, filename)
+	key := internal.LTXObjectKey(pathPrefix, level, filename)
 
 	request := &oss.GetObjectRequest{
 		Bucket: oss.Ptr(c.Bucket),
@@ -302,7 +302,7 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 	rc := internal.NewReadCounter(io.MultiReader(&buf, r))
 
 	filename := ltx.FormatFilename(minTXID, maxTXID)
-	key := pathPrefix + fmt.Sprintf("%04x/%s", level, filename)
+	key := internal.LTXObjectKey(pathPrefix, level, filename)
 
 	// Store timestamp in OSS metadata for accurate timestamp retrieval
 	metadata := map[string]string{
@@ -358,7 +358,7 @@ func (c *ReplicaClient) DeleteLTXFiles(ctx context.Context, a []*ltx.FileInfo) e
 	objects := make([]oss.DeleteObject, 0, len(a))
 	for _, info := range a {
 		filename := ltx.FormatFilename(info.MinTXID, info.MaxTXID)
-		key := pathPrefix + fmt.Sprintf("%04x/%s", info.Level, filename)
+		key := internal.LTXObjectKey(pathPrefix, info.Level, filename)
 		objects = append(objects, oss.DeleteObject{Key: oss.Ptr(key)})
 
 		c.logger.Debug("deleting ltx file", "level", info.Level, "minTXID", info.MinTXID, "maxTXID", info.MaxTXID, "key", key)
@@ -436,11 +436,6 @@ func (c *ReplicaClient) DeleteAll(ctx context.Context) error {
 	}
 
 	return nil
-}
-
-// ltxPath returns the full path to an LTX file.
-func (c *ReplicaClient) ltxPath(level int, filename string) string {
-	return c.rootPrefix.Peek(c.Path, c.Bucket) + fmt.Sprintf("%04x/%s", level, filename)
 }
 
 // fileIterator represents an iterator over LTX files in OSS.
@@ -554,7 +549,7 @@ func (itr *fileIterator) initPaginator() {
 	itr.initialized = true
 
 	// Create paginator for listing objects with level prefix
-	itr.prefix = itr.pathPrefix + fmt.Sprintf("%04x/", itr.level)
+	itr.prefix = internal.LTXObjectKey(itr.pathPrefix, itr.level, "")
 	itr.paginator = itr.client.client.NewListObjectsV2Paginator(&oss.ListObjectsV2Request{
 		Bucket: oss.Ptr(itr.client.Bucket),
 		Prefix: oss.Ptr(itr.prefix),

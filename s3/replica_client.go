@@ -863,7 +863,7 @@ func (c *ReplicaClient) OpenLTXFile(ctx context.Context, level int, minTXID, max
 
 	// Build the key from the file info
 	filename := ltx.FormatFilename(minTXID, maxTXID)
-	key := pathPrefix + fmt.Sprintf("%04x/%s", level, filename)
+	key := internal.LTXObjectKey(pathPrefix, level, filename)
 
 	input := &s3.GetObjectInput{
 		Bucket: aws.String(c.Bucket),
@@ -903,7 +903,7 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 	}
 
 	filename := ltx.FormatFilename(minTXID, maxTXID)
-	key := pathPrefix + fmt.Sprintf("%04x/%s", level, filename)
+	key := internal.LTXObjectKey(pathPrefix, level, filename)
 
 	partSize := int64(manager.DefaultUploadPartSize)
 	if c.PartSize > 0 {
@@ -1423,7 +1423,7 @@ func (c *ReplicaClient) DeleteLTXFiles(ctx context.Context, a []*ltx.FileInfo) e
 	objIDs := make([]types.ObjectIdentifier, 0, len(a))
 	for _, info := range a {
 		filename := ltx.FormatFilename(info.MinTXID, info.MaxTXID)
-		key := pathPrefix + fmt.Sprintf("%04x/%s", info.Level, filename)
+		key := internal.LTXObjectKey(pathPrefix, info.Level, filename)
 		objIDs = append(objIDs, types.ObjectIdentifier{Key: aws.String(key)})
 
 		c.logger.Debug("deleting ltx file", "level", info.Level, "minTXID", info.MinTXID, "maxTXID", info.MaxTXID, "key", key)
@@ -1744,7 +1744,7 @@ type fileIterator struct {
 func newFileIterator(ctx context.Context, client *ReplicaClient, pathPrefix string, level int, seek ltx.TXID, useMetadata bool) *fileIterator {
 	ctx, cancel := context.WithCancel(ctx)
 
-	prefix := pathPrefix + fmt.Sprintf("%04x/", level)
+	prefix := internal.LTXObjectKey(pathPrefix, level, "")
 	itr := &fileIterator{
 		ctx:           ctx,
 		cancel:        cancel,

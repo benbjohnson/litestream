@@ -78,26 +78,16 @@ func (r *RootPrefixResolver) Resolve(ctx context.Context, clientPath string, log
 	}
 }
 
-// Peek returns the cached prefix if already resolved, or the unprobed default
-// prefix for clientPath.
-func (r *RootPrefixResolver) Peek(clientPath, bucket string) string {
-	if clientPath != "" {
-		return clientPath + "/"
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.resolved && r.bucket == bucket {
-		return r.prefix
-	}
-	return ""
-}
-
 // Invalidate clears the cached prefix so the next Resolve re-probes the bucket.
 func (r *RootPrefixResolver) Invalidate() {
 	r.mu.Lock()
 	r.prefix = ""
 	r.resolved = false
 	r.mu.Unlock()
+}
+
+func LTXObjectKey(prefix string, level int, filename string) string {
+	return fmt.Sprintf("%s%04x/%s", prefix, level, filename)
 }
 
 // CollectDeleteAllKeys lists object keys to delete for DeleteAll.
@@ -107,7 +97,7 @@ func CollectDeleteAllKeys(ctx context.Context, clientPath, pathPrefix string, ma
 	var keys []string
 	if clientPath == "" || clientPath == "." {
 		for level := 0; level <= maxLevel; level++ {
-			levelPrefix := pathPrefix + fmt.Sprintf("%04x/", level)
+			levelPrefix := LTXObjectKey(pathPrefix, level, "")
 			if err := listKeys(ctx, levelPrefix, 0, func(key string) bool {
 				if IsRootLTXKey(pathPrefix, key, maxLevel) {
 					keys = append(keys, key)
@@ -241,7 +231,7 @@ func rootPrefixHasLTX(ctx context.Context, rootPrefix, fastProbePrefix string, m
 	}
 
 	for level := 0; level <= maxLevel; level++ {
-		levelPrefix := rootPrefix + fmt.Sprintf("%04x/", level)
+		levelPrefix := LTXObjectKey(rootPrefix, level, "")
 		if err := listKeys(ctx, levelPrefix, 0, func(key string) bool {
 			if IsRootLTXKey(rootPrefix, key, maxLevel) {
 				foundLTX = true

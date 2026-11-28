@@ -271,30 +271,6 @@ func TestIsNotExists(t *testing.T) {
 	})
 }
 
-func TestLtxPath(t *testing.T) {
-	c := NewReplicaClient()
-	c.Path = "backups"
-
-	tests := []struct {
-		level    int
-		filename string
-		want     string
-	}{
-		{0, "00000001-00000001.ltx", "backups/0000/00000001-00000001.ltx"},
-		{1, "00000001-00000010.ltx", "backups/0001/00000001-00000010.ltx"},
-		{15, "00000001-000000ff.ltx", "backups/000f/00000001-000000ff.ltx"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.want, func(t *testing.T) {
-			got := c.ltxPath(tt.level, tt.filename)
-			if got != tt.want {
-				t.Errorf("ltxPath(%d, %q) = %q, want %q", tt.level, tt.filename, got, tt.want)
-			}
-		})
-	}
-}
-
 func TestDeleteResultError(t *testing.T) {
 	ptr := func(s string) *string { return &s }
 
