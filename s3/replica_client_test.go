@@ -21,6 +21,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -3857,4 +3858,358 @@ func TestReplicaClient_TLSConfigDoesNotLeakToSTS(t *testing.T) {
 	if got := stsRequests.Load(); got != 0 {
 		t.Errorf("STS server handled %d requests; replica TLS config leaked into STS client", got)
 	}
+}
+
+func TestReplicaClient_BareBucketRootPrefix(t *testing.T) {
+	ltxData := mustLTX(t)
+
+	type mockStore struct {
+		srv          *httptest.Server
+		mu           sync.Mutex
+		objects      map[string][]byte
+		listPrefixes []string
+	}
+	hasObject := func(m *mockStore, key string) bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		_, ok := m.objects[key]
+		return ok
+	}
+	extractKey := func(r *http.Request) string {
+		key := strings.TrimPrefix(r.URL.EscapedPath(), "/test-bucket/")
+		if unesc, err := url.PathUnescape(key); err == nil {
+			return unesc
+		}
+		return key
+	}
+
+	newMockS3 := func(t *testing.T, initial map[string][]byte) *mockStore {
+		t.Helper()
+		m := &mockStore{objects: make(map[string][]byte, len(initial))}
+		for k, v := range initial {
+			m.objects[k] = append([]byte(nil), v...)
+		}
+
+		m.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer r.Body.Close()
+
+			switch {
+			case r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2":
+				prefix := r.URL.Query().Get("prefix")
+				maxKeys, _ := strconv.Atoi(r.URL.Query().Get("max-keys"))
+
+				m.mu.Lock()
+				m.listPrefixes = append(m.listPrefixes, prefix)
+				var keys []string
+				for k := range m.objects {
+					if strings.HasPrefix(k, prefix) {
+						keys = append(keys, k)
+					}
+				}
+				slices.Sort(keys)
+				if maxKeys > 0 && len(keys) > maxKeys {
+					keys = keys[:maxKeys]
+				}
+				var b strings.Builder
+				b.WriteString(`<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>false</IsTruncated>`)
+				for _, k := range keys {
+					fmt.Fprintf(&b, `<Contents><Key>%s</Key><Size>%d</Size><LastModified>2026-10-30T00:00:00Z</LastModified></Contents>`, k, len(m.objects[k]))
+				}
+				m.mu.Unlock()
+				b.WriteString(`</ListBucketResult>`)
+				w.Header().Set("Content-Type", "application/xml")
+				_, _ = io.WriteString(w, b.String())
+
+			case r.Method == http.MethodPut:
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				m.mu.Lock()
+				m.objects[extractKey(r)] = body
+				m.mu.Unlock()
+				w.Header().Set("ETag", `"mock-etag"`)
+				w.WriteHeader(http.StatusOK)
+
+			case r.Method == http.MethodGet:
+				m.mu.Lock()
+				data, ok := m.objects[extractKey(r)]
+				m.mu.Unlock()
+				if !ok {
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, `<Error><Code>NoSuchKey</Code><Message>not found</Message></Error>`)
+					return
+				}
+				_, _ = w.Write(data)
+
+			case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+				body, _ := io.ReadAll(r.Body)
+				var b strings.Builder
+				b.WriteString(`<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`)
+				for s := string(body); ; {
+					_, after, ok := strings.Cut(s, "<Key>")
+					if !ok {
+						break
+					}
+					k, rest, ok := strings.Cut(after, "</Key>")
+					if !ok {
+						break
+					}
+					s = rest
+					m.mu.Lock()
+					delete(m.objects, k)
+					m.mu.Unlock()
+					fmt.Fprintf(&b, `<Deleted><Key>%s</Key></Deleted>`, k)
+				}
+				b.WriteString(`</DeleteResult>`)
+				w.Header().Set("Content-Type", "application/xml")
+				_, _ = io.WriteString(w, b.String())
+
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(m.srv.Close)
+		return m
+	}
+
+	newClient := func(endpoint, p string, logger *slog.Logger) *ReplicaClient {
+		c := NewReplicaClient()
+		c.Bucket = "test-bucket"
+		c.Path = p
+		c.Region = "us-east-1"
+		c.Endpoint = endpoint
+		c.ForcePathStyle = true
+		c.AccessKeyID = "test-access-key"
+		c.SecretAccessKey = "test-secret-key"
+		if logger != nil {
+			c.SetLogger(logger)
+		}
+		return c
+	}
+
+	for _, tt := range []struct {
+		name        string
+		path        string
+		initial     map[string][]byte
+		txid        ltx.TXID
+		wantKey     string
+		wantWarn    bool
+		wantNoProbe bool
+	}{
+		{
+			name:    "FreshEmptyBucketUsesCleanRootKeys",
+			txid:    1,
+			wantKey: "0000/0000000000000001-0000000000000001.ltx",
+		},
+		{
+			name:        "ExplicitDotPathBypassesDiscovery",
+			path:        ".",
+			txid:        1,
+			wantKey:     "./0000/0000000000000001-0000000000000001.ltx",
+			wantNoProbe: true,
+		},
+		{
+			name:        "NonRootPathSkipsRootProbing",
+			path:        "replica",
+			txid:        1,
+			wantKey:     "replica/0000/0000000000000001-0000000000000001.ltx",
+			wantNoProbe: true,
+		},
+		{
+			name:     "LegacyDotLayoutPreservedOnUpgrade",
+			initial:  map[string][]byte{"./0000/0000000000000001-0000000000000001.ltx": ltxData},
+			txid:     2,
+			wantKey:  "./0000/0000000000000002-0000000000000002.ltx",
+			wantWarn: true,
+		},
+		{
+			name:     "LegacySlashLayoutPreservedOnUpgrade",
+			initial:  map[string][]byte{"/0000/0000000000000001-0000000000000001.ltx": ltxData},
+			txid:     2,
+			wantKey:  "/0000/0000000000000002-0000000000000002.ltx",
+			wantWarn: true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			m := newMockS3(t, tt.initial)
+			var logBuf bytes.Buffer
+			c := newClient(m.srv.URL, tt.path, slog.New(slog.NewTextHandler(&logBuf, nil)))
+
+			if _, err := c.WriteLTXFile(t.Context(), 0, tt.txid, tt.txid, bytes.NewReader(ltxData)); err != nil {
+				t.Fatalf("WriteLTXFile() error = %v", err)
+			}
+			if !hasObject(m, tt.wantKey) {
+				t.Fatalf("expected object %q", tt.wantKey)
+			}
+			if tt.wantNoProbe && len(m.listPrefixes) != 0 {
+				t.Fatalf("expected zero list probes, got %v", m.listPrefixes)
+			}
+			hasWarn := strings.Contains(logBuf.String(), "legacy root replica prefix detected")
+			if hasWarn != tt.wantWarn {
+				t.Fatalf("warning logged = %v, want %v (log=%q)", hasWarn, tt.wantWarn, logBuf.String())
+			}
+
+			rc, err := c.OpenLTXFile(t.Context(), 0, tt.txid, tt.txid, 0, 0)
+			if err != nil {
+				t.Fatalf("OpenLTXFile() error = %v", err)
+			}
+			_ = rc.Close()
+		})
+	}
+
+	t.Run("AmbiguousLayoutsReturnError", func(t *testing.T) {
+		m := newMockS3(t, map[string][]byte{
+			"0000/0000000000000001-0000000000000001.ltx":   ltxData,
+			"./0000/0000000000000001-0000000000000001.ltx": ltxData,
+		})
+		c := newClient(m.srv.URL, "", nil)
+
+		if _, err := c.LTXFiles(t.Context(), 0, 0, false); err == nil || !strings.Contains(err.Error(), "multiple root replica prefixes") {
+			t.Fatalf("LTXFiles() err = %v, want multiple root replica prefixes", err)
+		}
+	})
+
+	t.Run("SlashOnlyListPermission", func(t *testing.T) {
+		m := newMockS3(t, map[string][]byte{"/0009/0000000000000001-0000000000000001.ltx": ltxData})
+		restricted := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("list-type") == "2" && !strings.HasPrefix(r.URL.Query().Get("prefix"), "/") {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, "<Error><Code>AccessDenied</Code></Error>")
+				return
+			}
+			m.srv.Config.Handler.ServeHTTP(w, r)
+		}))
+		t.Cleanup(restricted.Close)
+
+		c := newClient(restricted.URL, "", nil)
+		rc, err := c.OpenLTXFile(t.Context(), 9, 1, 1, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = rc.Close()
+
+		if _, err := c.WriteLTXFile(t.Context(), 0, 2, 2, bytes.NewReader(ltxData)); err != nil {
+			t.Fatal(err)
+		}
+		if !hasObject(m, "/0000/0000000000000002-0000000000000002.ltx") {
+			t.Fatal("missing new LTX in legacy slash layout")
+		}
+	})
+
+	t.Run("ChangedPathScopesDeleteAll", func(t *testing.T) {
+		m := newMockS3(t, map[string][]byte{"keep.txt": nil, "named/owned": nil})
+		c := newClient(m.srv.URL, "", nil)
+		if _, err := c.WriteLTXFile(t.Context(), 0, 1, 1, bytes.NewReader(ltxData)); err != nil {
+			t.Fatal(err)
+		}
+		c.Path = "named"
+		if err := c.DeleteAll(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if hasObject(m, "named/owned") {
+			t.Fatal("DeleteAll left the named replica intact")
+		}
+		for _, key := range []string{"keep.txt", "0000/0000000000000001-0000000000000001.ltx"} {
+			if !hasObject(m, key) {
+				t.Fatalf("DeleteAll removed unrelated object %q", key)
+			}
+		}
+	})
+
+	for _, tt := range []struct {
+		name           string
+		path           string
+		initial        map[string][]byte
+		wantDeleted    []string
+		wantPreserved  []string
+		wantCleanAfter bool
+	}{
+		{
+			name: "DeleteAllAtCleanRootPreservesUnrelatedObjects",
+			initial: map[string][]byte{
+				"0000/0000000000000001-0000000000000001.ltx": ltxData,
+				"0009/0000000000000001-0000000000000001.ltx": ltxData,
+				"0000/keep.txt":  []byte("keep"),
+				"README.txt":     []byte("keep"),
+				"other/data.bin": []byte("keep"),
+			},
+			wantDeleted:   []string{"0000/0000000000000001-0000000000000001.ltx", "0009/0000000000000001-0000000000000001.ltx"},
+			wantPreserved: []string{"0000/keep.txt", "README.txt", "other/data.bin"},
+		},
+		{
+			name: "DeleteAllAtExplicitDotPreservesUnrelatedObjects",
+			path: ".",
+			initial: map[string][]byte{
+				"./0000/0000000000000001-0000000000000001.ltx": ltxData,
+				"./notes.txt": []byte("keep"),
+			},
+			wantDeleted:   []string{"./0000/0000000000000001-0000000000000001.ltx"},
+			wantPreserved: []string{"./notes.txt"},
+		},
+		{
+			name: "DeleteAllAtLegacyRootPreservesUnrelatedObjectsAndResetsCache",
+			initial: map[string][]byte{
+				"/0009/0000000000000001-0000000000000001.ltx": ltxData,
+				"/notes.txt": []byte("keep"),
+				"/other-db/0000/0000000000000001-0000000000000001.ltx": ltxData,
+			},
+			wantDeleted:    []string{"/0009/0000000000000001-0000000000000001.ltx"},
+			wantPreserved:  []string{"/notes.txt", "/other-db/0000/0000000000000001-0000000000000001.ltx"},
+			wantCleanAfter: true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			m := newMockS3(t, tt.initial)
+			c := newClient(m.srv.URL, tt.path, nil)
+
+			if err := c.DeleteAll(t.Context()); err != nil {
+				t.Fatalf("DeleteAll() error = %v", err)
+			}
+			for _, del := range tt.wantDeleted {
+				if hasObject(m, del) {
+					t.Fatalf("expected %q to be deleted", del)
+				}
+			}
+			for _, keep := range tt.wantPreserved {
+				if !hasObject(m, keep) {
+					t.Fatalf("expected unrelated object %q to be preserved", keep)
+				}
+			}
+			if tt.wantCleanAfter {
+				if _, err := c.WriteLTXFile(t.Context(), 0, 1, 1, bytes.NewReader(ltxData)); err != nil {
+					t.Fatalf("WriteLTXFile() after DeleteAll error = %v", err)
+				}
+				if !hasObject(m, "0000/0000000000000001-0000000000000001.ltx") {
+					t.Fatal("expected clean-root object after DeleteAll")
+				}
+			}
+		})
+	}
+
+	t.Run("LTXFilesIgnoresNestedSubdirectoryLTX", func(t *testing.T) {
+		m := newMockS3(t, map[string][]byte{
+			"0000/0000000000000001-0000000000000001.ltx":              ltxData,
+			"0000/archive/0000/0000000000000002-0000000000000002.ltx": ltxData,
+		})
+		c := newClient(m.srv.URL, "", nil)
+
+		itr, err := c.LTXFiles(t.Context(), 0, 0, false)
+		if err != nil {
+			t.Fatalf("LTXFiles() error = %v", err)
+		}
+		defer itr.Close()
+
+		var got []ltx.TXID
+		for itr.Next() {
+			got = append(got, itr.Item().MinTXID)
+		}
+		if err := itr.Err(); err != nil {
+			t.Fatalf("iterator error = %v", err)
+		}
+		if !slices.Equal(got, []ltx.TXID{1}) {
+			t.Fatalf("got TXIDs %v, want [1]", got)
+		}
+	})
 }

@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
-	"path"
 	"regexp"
 	"strings"
 	"sync"
@@ -50,10 +49,11 @@ var _ litestream.ReplicaClient = (*ReplicaClient)(nil)
 
 // ReplicaClient is a client for writing LTX files to Alibaba Cloud OSS.
 type ReplicaClient struct {
-	mu       sync.Mutex
-	client   *oss.Client
-	uploader *oss.Uploader
-	logger   *slog.Logger
+	mu         sync.Mutex
+	client     *oss.Client
+	uploader   *oss.Uploader
+	logger     *slog.Logger
+	rootPrefix internal.RootPrefixResolver
 
 	// Alibaba Cloud authentication keys.
 	AccessKeyID     string
@@ -177,28 +177,63 @@ func (c *ReplicaClient) Init(ctx context.Context) (err error) {
 	return nil
 }
 
+func (c *ReplicaClient) initWithPrefix(ctx context.Context) (string, error) {
+	if err := c.Init(ctx); err != nil {
+		return "", err
+	}
+	return c.rootPrefix.Resolve(ctx, c.Path, c.logger, ReplicaClientType, c.Bucket, litestream.SnapshotLevel, c.listKeys)
+}
+
+func (c *ReplicaClient) listKeys(ctx context.Context, prefix string, maxKeys int32, fn func(key string) bool) error {
+	req := &oss.ListObjectsV2Request{
+		Bucket: oss.Ptr(c.Bucket),
+		Prefix: oss.Ptr(prefix),
+	}
+	if maxKeys > 0 {
+		req.MaxKeys = maxKeys
+	}
+	paginator := c.client.NewListObjectsV2Paginator(req)
+	for paginator.HasNext() {
+		page, err := paginator.NextPage(ctx)
+		if err != nil {
+			return fmt.Errorf("oss: list objects with prefix %q: %w", prefix, err)
+		}
+		for _, obj := range page.Contents {
+			if obj.Key != nil && !fn(*obj.Key) {
+				return nil
+			}
+		}
+		if maxKeys > 0 {
+			return nil
+		}
+	}
+	return nil
+}
+
 // LTXFiles returns an iterator over all LTX files on the replica for the given level.
 // When useMetadata is true, fetches accurate timestamps from OSS metadata via HeadObject.
 // This uses parallel batched requests (controlled by MetadataConcurrency) to avoid hangs
 // with large backup histories (see issue #930).
 // When false, uses fast LastModified timestamps from LIST operation.
 func (c *ReplicaClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
-	if err := c.Init(ctx); err != nil {
+	pathPrefix, err := c.initWithPrefix(ctx)
+	if err != nil {
 		return nil, err
 	}
-	return newFileIterator(ctx, c, level, seek, useMetadata), nil
+	return newFileIterator(ctx, c, pathPrefix, level, seek, useMetadata), nil
 }
 
 // OpenLTXFile returns a reader for an LTX file.
 // Returns os.ErrNotExist if no matching file is found.
 func (c *ReplicaClient) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
-	if err := c.Init(ctx); err != nil {
+	pathPrefix, err := c.initWithPrefix(ctx)
+	if err != nil {
 		return nil, err
 	}
 
 	// Build the key from the file info
 	filename := ltx.FormatFilename(minTXID, maxTXID)
-	key := c.ltxPath(level, filename)
+	key := internal.LTXObjectKey(pathPrefix, level, filename)
 
 	request := &oss.GetObjectRequest{
 		Bucket: oss.Ptr(c.Bucket),
@@ -231,7 +266,8 @@ func (c *ReplicaClient) OpenLTXFile(ctx context.Context, level int, minTXID, max
 // Extracts timestamp from LTX header and stores it in OSS metadata to preserve original creation time.
 // Uses multipart upload for large files via the uploader.
 func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
-	if err := c.Init(ctx); err != nil {
+	pathPrefix, err := c.initWithPrefix(ctx)
+	if err != nil {
 		return nil, err
 	}
 
@@ -250,7 +286,7 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 	rc := internal.NewReadCounter(io.MultiReader(&buf, r))
 
 	filename := ltx.FormatFilename(minTXID, maxTXID)
-	key := c.ltxPath(level, filename)
+	key := internal.LTXObjectKey(pathPrefix, level, filename)
 
 	// Store timestamp in OSS metadata for accurate timestamp retrieval
 	metadata := map[string]string{
@@ -289,19 +325,20 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 
 // DeleteLTXFiles deletes one or more LTX files.
 func (c *ReplicaClient) DeleteLTXFiles(ctx context.Context, a []*ltx.FileInfo) error {
-	if err := c.Init(ctx); err != nil {
-		return err
+	if len(a) == 0 {
+		return c.Init(ctx)
 	}
 
-	if len(a) == 0 {
-		return nil
+	pathPrefix, err := c.initWithPrefix(ctx)
+	if err != nil {
+		return err
 	}
 
 	// Convert file infos to object identifiers
 	objects := make([]oss.DeleteObject, 0, len(a))
 	for _, info := range a {
 		filename := ltx.FormatFilename(info.MinTXID, info.MaxTXID)
-		key := c.ltxPath(info.Level, filename)
+		key := internal.LTXObjectKey(pathPrefix, info.Level, filename)
 		objects = append(objects, oss.DeleteObject{Key: oss.Ptr(key)})
 
 		c.logger.Debug("deleting ltx file", "level", info.Level, "minTXID", info.MinTXID, "maxTXID", info.MaxTXID, "key", key)
@@ -332,34 +369,21 @@ func (c *ReplicaClient) DeleteLTXFiles(ctx context.Context, a []*ltx.FileInfo) e
 	return nil
 }
 
-// DeleteAll deletes all files.
+// DeleteAll deletes all files. Callers must ensure concurrent writers are stopped
+// before calling DeleteAll.
 func (c *ReplicaClient) DeleteAll(ctx context.Context) error {
-	if err := c.Init(ctx); err != nil {
+	pathPrefix, err := c.initWithPrefix(ctx)
+	if err != nil {
 		return err
 	}
 
-	var objects []oss.DeleteObject
-
-	// Create paginator for listing objects
-	prefix := c.Path + "/"
-	paginator := c.client.NewListObjectsV2Paginator(&oss.ListObjectsV2Request{
-		Bucket: oss.Ptr(c.Bucket),
-		Prefix: oss.Ptr(prefix),
-	})
-
-	// Iterate through all pages
-	for paginator.HasNext() {
-		page, err := paginator.NextPage(ctx)
-		if err != nil {
-			return fmt.Errorf("oss: list objects page: %w", err)
-		}
-
-		// Collect object identifiers
-		for _, obj := range page.Contents {
-			if obj.Key != nil {
-				objects = append(objects, oss.DeleteObject{Key: obj.Key})
-			}
-		}
+	keys, err := internal.CollectDeleteAllKeys(ctx, c.Path, pathPrefix, litestream.SnapshotLevel, c.listKeys)
+	if err != nil {
+		return err
+	}
+	objects := make([]oss.DeleteObject, len(keys))
+	for i, key := range keys {
+		objects[i] = oss.DeleteObject{Key: oss.Ptr(key)}
 	}
 
 	// Delete all collected objects in batches
@@ -382,21 +406,24 @@ func (c *ReplicaClient) DeleteAll(ctx context.Context) error {
 		objects = objects[n:]
 	}
 
-	return nil
-}
+	// Invalidate cached root prefix so a reused bare-root client re-probes
+	// the now-empty bucket and writes to the canonical clean root.
+	if c.Path == "" {
+		c.rootPrefix.Invalidate()
+	}
 
-// ltxPath returns the full path to an LTX file.
-func (c *ReplicaClient) ltxPath(level int, filename string) string {
-	return c.Path + "/" + fmt.Sprintf("%04x/%s", level, filename)
+	return nil
 }
 
 // fileIterator represents an iterator over LTX files in OSS.
 type fileIterator struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	client *ReplicaClient
-	level  int
-	seek   ltx.TXID
+	ctx        context.Context
+	cancel     context.CancelFunc
+	client     *ReplicaClient
+	pathPrefix string
+	prefix     string
+	level      int
+	seek       ltx.TXID
 
 	useMetadata   bool                 // When true, fetch accurate timestamps from metadata
 	metadataCache map[string]time.Time // key -> timestamp cache for batch fetches
@@ -411,13 +438,14 @@ type fileIterator struct {
 	info   *ltx.FileInfo
 }
 
-func newFileIterator(ctx context.Context, client *ReplicaClient, level int, seek ltx.TXID, useMetadata bool) *fileIterator {
+func newFileIterator(ctx context.Context, client *ReplicaClient, pathPrefix string, level int, seek ltx.TXID, useMetadata bool) *fileIterator {
 	ctx, cancel := context.WithCancel(ctx)
 
 	itr := &fileIterator{
 		ctx:           ctx,
 		cancel:        cancel,
 		client:        client,
+		pathPrefix:    pathPrefix,
 		level:         level,
 		seek:          seek,
 		useMetadata:   useMetadata,
@@ -498,10 +526,10 @@ func (itr *fileIterator) initPaginator() {
 	itr.initialized = true
 
 	// Create paginator for listing objects with level prefix
-	prefix := itr.client.ltxPath(itr.level, "")
+	itr.prefix = internal.LTXObjectKey(itr.pathPrefix, itr.level, "")
 	itr.paginator = itr.client.client.NewListObjectsV2Paginator(&oss.ListObjectsV2Request{
 		Bucket: oss.Ptr(itr.client.Bucket),
-		Prefix: oss.Ptr(prefix),
+		Prefix: oss.Ptr(itr.prefix),
 	})
 }
 
@@ -537,14 +565,18 @@ func (itr *fileIterator) Next() bool {
 			}
 			itr.pageIndex = 0
 
-			// Batch fetch metadata for the entire page when useMetadata is true.
+			// Batch fetch metadata for direct children on the page when useMetadata is true.
 			// This uses parallel HeadObject calls controlled by MetadataConcurrency
 			// to avoid the O(N) sequential calls that caused restore hangs (issue #930).
 			if itr.useMetadata && len(itr.page.Contents) > 0 {
 				keys := make([]string, 0, len(itr.page.Contents))
 				for _, obj := range itr.page.Contents {
-					if obj.Key != nil {
-						keys = append(keys, *obj.Key)
+					if obj.Key == nil {
+						continue
+					}
+					fullKey := *obj.Key
+					if rel, ok := strings.CutPrefix(fullKey, itr.prefix); ok && !strings.Contains(rel, "/") {
+						keys = append(keys, fullKey)
 					}
 				}
 				if err := itr.fetchMetadataBatch(keys); err != nil {
@@ -563,9 +595,13 @@ func (itr *fileIterator) Next() bool {
 				continue
 			}
 
-			// Extract file info from key
+			// Extract file info from direct child key only so nested prefixes
+			// (e.g. another replica under 0000/archive/...) are ignored.
 			fullKey := *obj.Key
-			key := path.Base(fullKey)
+			key, ok := strings.CutPrefix(fullKey, itr.prefix)
+			if !ok || strings.Contains(key, "/") {
+				continue
+			}
 			minTXID, maxTXID, err := ltx.ParseFilename(key)
 			if err != nil {
 				continue // Skip non-LTX files
