@@ -3,6 +3,7 @@ package litestream_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -88,6 +89,88 @@ func TestCompactor_Compact(t *testing.T) {
 			t.Errorf("TXID range=%d-%d, want 1-3", info.MinTXID, info.MaxTXID)
 		}
 	})
+}
+
+func TestCompactor_CompactChecksumModes(t *testing.T) {
+	const pageSize = 512
+	for _, tc := range []struct {
+		name        string
+		first       ltx.TXID
+		tracked     []bool
+		wantTracked bool
+	}{
+		{"TrackedSnapshot", 1, []bool{true, true}, true},
+		{"TrackedIncremental", 2, []bool{true, true}, true},
+		{"NoChecksum", 2, []bool{false, false}, false},
+		{"NoChecksumThenTracked", 2, []bool{false, true}, false},
+		{"TrackedThenNoChecksum", 2, []bool{true, false}, false},
+		{"TrackedSnapshotThenNoChecksum", 1, []bool{true, false}, false},
+		{"NoChecksumSnapshotThenTracked", 1, []bool{false, true}, false},
+		{"NoChecksumInMiddle", 2, []bool{true, false, true}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := file.NewReplicaClient(t.TempDir())
+			page := func(txid ltx.TXID) []byte { return bytes.Repeat([]byte{byte(txid)}, pageSize) }
+			checksum := func(txid ltx.TXID) ltx.Checksum { return ltx.ChecksumPage(1, page(txid)) }
+			write := func(level int, min, max ltx.TXID, tracked bool) {
+				hdr := ltx.Header{Version: ltx.Version, PageSize: pageSize, Commit: 1, MinTXID: min, MaxTXID: max, Timestamp: int64(max) * 1000}
+				var post ltx.Checksum
+				if tracked {
+					if min > 1 {
+						hdr.PreApplyChecksum = checksum(min - 1)
+					}
+					post = checksum(max)
+				} else {
+					hdr.Flags = ltx.HeaderFlagNoChecksum
+				}
+				writeRestoreLTXFile(t, client, level, hdr, []uint32{1}, [][]byte{page(max)}, post)
+			}
+			for i, tracked := range tc.tracked {
+				txid := tc.first + ltx.TXID(i)
+				write(0, txid, txid, tracked)
+			}
+			if _, err := litestream.NewCompactor(client, slog.Default()).Compact(t.Context(), 1); err != nil {
+				t.Fatal(err)
+			}
+			last := tc.first + ltx.TXID(len(tc.tracked)) - 1
+			write(2, tc.first, last, tc.wantTracked)
+			read := func(level int) []byte {
+				data, err := os.ReadFile(client.LTXFilePath(level, tc.first, last))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return data
+			}
+			if !bytes.Equal(read(1), read(2)) {
+				t.Fatal("compacted LTX differs from expected file")
+			}
+		})
+	}
+}
+
+func TestCompactor_CompactCorruptMixedInput(t *testing.T) {
+	client := file.NewReplicaClient(t.TempDir())
+	createTestLTXFile(t, client, 0, 1, 1)
+	page := make([]byte, 4096)
+	hdr := ltx.Header{Version: ltx.Version, PageSize: 4096, Commit: 1, MinTXID: 2, MaxTXID: 2, PreApplyChecksum: ltx.ChecksumFlag}
+	writeRestoreLTXFile(t, client, 0, hdr, []uint32{1}, [][]byte{page}, ltx.ChecksumPage(1, page))
+
+	path := client.LTXFilePath(0, 2, 2)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data[len(data)-1] ^= 1
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := litestream.NewCompactor(client, slog.Default()).Compact(t.Context(), 1); !errors.Is(err, ltx.ErrChecksumMismatch) {
+		t.Fatalf("expected input checksum mismatch, got %v", err)
+	}
+	if _, err := os.Stat(client.LTXFilePath(1, 1, 2)); !os.IsNotExist(err) {
+		t.Fatalf("expected no compacted file, got %v", err)
+	}
 }
 
 func TestCompactor_CompactClosesPipeOnWriteError(t *testing.T) {

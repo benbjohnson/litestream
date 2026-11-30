@@ -2,6 +2,7 @@ package litestream
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -157,13 +158,7 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, e
 
 	pr, pw := io.Pipe()
 	go func() {
-		comp, err := ltx.NewCompactor(pw, rdrs)
-		if err != nil {
-			_ = pw.CloseWithError(fmt.Errorf("new ltx compactor: %w", err))
-			return
-		}
-		comp.HeaderFlags = ltx.HeaderFlagNoChecksum
-		_ = pw.CloseWithError(comp.Compact(ctx))
+		_ = pw.CloseWithError(compactLTX(ctx, pw, rdrs))
 	}()
 
 	info, err := c.client.WriteLTXFile(ctx, dstLevel, minTXID, maxTXID, pr)
@@ -189,6 +184,84 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, e
 	}
 
 	return info, nil
+}
+
+func compactLTX(ctx context.Context, w io.Writer, sources []io.Reader) error {
+	readers := make([]io.Reader, len(sources))
+	var flags uint32
+	var checksumEndpoints []int
+	for i, source := range sources {
+		hdr, replay, err := ltx.PeekHeader(source)
+		if err != nil {
+			return fmt.Errorf("peek input %d header: %w", i, err)
+		}
+		readers[i] = replay
+		if hdr.NoChecksum() {
+			flags = ltx.HeaderFlagNoChecksum
+		}
+		if !hdr.NoChecksum() && ((i == 0 && hdr.PreApplyChecksum != 0) || i == len(sources)-1) {
+			checksumEndpoints = append(checksumEndpoints, i)
+		}
+	}
+	if flags == ltx.HeaderFlagNoChecksum {
+		for _, i := range checksumEndpoints {
+			r := readers[i]
+			pr, pw := io.Pipe()
+			defer func() { _ = pr.Close() }()
+			go func() { _ = pw.CloseWithError(copyLTXWithoutChecksums(pw, r)) }()
+			readers[i] = pr
+		}
+	}
+	comp, err := ltx.NewCompactor(w, readers)
+	if err != nil {
+		return fmt.Errorf("new ltx compactor: %w", err)
+	}
+	comp.HeaderFlags = flags
+	return comp.Compact(ctx)
+}
+
+func copyLTXWithoutChecksums(w io.Writer, r io.Reader) (err error) {
+	dec := ltx.NewDecoder(r)
+	dec.SetRetainPageIndex(false)
+	if err := dec.DecodeHeader(); err != nil {
+		return err
+	}
+	hdr := dec.Header()
+	hdr.Flags |= ltx.HeaderFlagNoChecksum
+	hdr.PreApplyChecksum = 0
+
+	enc, err := ltx.NewEncoder(w)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := enc.Cleanup(); cerr != nil {
+			err = errors.Join(err, cerr)
+		}
+	}()
+	if err := enc.EncodeHeader(hdr); err != nil {
+		return err
+	}
+	page := make([]byte, hdr.PageSize)
+	var ph ltx.PageHeader
+	for {
+		if err := dec.DecodePage(&ph, page); err == io.EOF {
+			break
+		} else if err != nil {
+			return err
+		}
+		if err := enc.EncodePage(ph, page); err != nil {
+			return err
+		}
+	}
+	if err := dec.Close(); err != nil {
+		return err
+	}
+	trailer := dec.Trailer()
+	if err := trailer.Validate(dec.Header()); err != nil {
+		return err
+	}
+	return enc.Close()
 }
 
 // VerifyLevelConsistency checks that LTX files at the given level have
