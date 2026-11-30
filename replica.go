@@ -974,7 +974,6 @@ func (r *Replica) follow(ctx context.Context, outputPath string, lastTXID ltx.TX
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	var consecutiveErrors int
 	for {
 		select {
 		case <-ctx.Done():
@@ -982,29 +981,44 @@ func (r *Replica) follow(ctx context.Context, outputPath string, lastTXID ltx.TX
 			return nil
 		case <-ticker.C:
 			newTXID, err := r.applyNewLTXFiles(ctx, f, lastTXID, pageSize)
+			if err != nil {
+				err = fmt.Errorf("follow: apply updates: %w", err)
+			}
 			if newTXID > lastTXID {
 				if writeErr := WriteTXIDFile(outputPath, newTXID); writeErr != nil {
-					writeErr = fmt.Errorf("write txid file: %w", writeErr)
-					if err != nil && ctx.Err() == nil {
-						return errors.Join(fmt.Errorf("follow: apply updates: %w", err), writeErr)
-					}
-					return writeErr
+					return errors.Join(err, fmt.Errorf("write txid file: %w", writeErr))
 				}
 				r.Logger().Info("follow: applied updates", "from_txid", lastTXID, "to_txid", newTXID)
 				lastTXID = newTXID
 			}
 			if err != nil {
-				if ctx.Err() != nil {
+				if ctx.Err() != nil && onlyContextError(err, ctx.Err()) {
 					r.Logger().Info("follow mode stopped")
 					return nil
 				}
-				consecutiveErrors++
-				r.Logger().Error("follow: error applying updates", "err", err, "consecutive_errors", consecutiveErrors)
-				continue
+				return err
 			}
-			consecutiveErrors = 0
 		}
 	}
+}
+
+func onlyContextError(err, ctxErr error) bool {
+	for err != nil {
+		switch wrapped := err.(type) {
+		case interface{ Unwrap() []error }:
+			for _, cause := range wrapped.Unwrap() {
+				if !onlyContextError(cause, ctxErr) {
+					return false
+				}
+			}
+			return true
+		case interface{ Unwrap() error }:
+			err = wrapped.Unwrap()
+		default:
+			return errors.Is(err, ctxErr)
+		}
+	}
+	return false
 }
 
 // applyNewLTXFiles polls for new LTX files and applies them to the database.
@@ -1039,11 +1053,10 @@ func (r *Replica) applyNewLTXFiles(ctx context.Context, f *os.File, afterTXID lt
 
 		// If there's a gap, try to fill it from higher compaction levels.
 		if info.MinTXID > currentTXID+1 {
-			bridgedTXID, err := r.fillFollowGap(ctx, f, currentTXID, info.MinTXID, pageSize)
+			currentTXID, err = r.fillFollowGap(ctx, f, currentTXID, info.MinTXID, pageSize)
 			if err != nil {
 				return closeLevel0(err)
 			}
-			currentTXID = bridgedTXID
 
 			// Re-check if this file is still needed after bridging.
 			if info.MaxTXID <= currentTXID {
@@ -1076,11 +1089,7 @@ func (r *Replica) applyNewLTXFiles(ctx context.Context, f *os.File, afterTXID lt
 	}
 
 	if !sawLevel0 {
-		bridgedTXID, err := r.fillFollowGap(ctx, f, currentTXID, currentTXID+1, pageSize)
-		if err != nil {
-			return currentTXID, err
-		}
-		currentTXID = bridgedTXID
+		return r.fillFollowGap(ctx, f, currentTXID, currentTXID+1, pageSize)
 	}
 
 	return currentTXID, nil
