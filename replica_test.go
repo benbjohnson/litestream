@@ -3046,6 +3046,24 @@ func TestReplica_Restore_Follow(t *testing.T) {
 		t.Fatalf("restored file not found after waiting: %v", err)
 	}
 
+	// Verify the initial restored database was switched to DELETE journal mode
+	// before publication so read-only consumers do not open it in WAL mode.
+	hdr := make([]byte, 28)
+	restoredFile, err := os.Open(outputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(restoredFile, hdr); err != nil {
+		_ = restoredFile.Close()
+		t.Fatal(err)
+	}
+	if err := restoredFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if hdr[18] != 0x01 || hdr[19] != 0x01 {
+		t.Fatalf("initial follow restore journal mode bytes=%#x,%#x, want 0x01,0x01 (DELETE)", hdr[18], hdr[19])
+	}
+
 	// Insert more data into source and replicate.
 	if _, err := sqldb.ExecContext(ctx, `INSERT INTO test VALUES (2, 'follow-update')`); err != nil {
 		t.Fatal(err)
