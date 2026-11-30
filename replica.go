@@ -777,6 +777,21 @@ func (r *Replica) restore(ctx context.Context, opt RestoreOptions, restoredTXID 
 		}
 	}
 
+	if opt.Follow {
+		// Rewrite SQLite header bytes 18-19 to DELETE journal mode (0x01, 0x01)
+		// before publishing the follower database so read-only consumers do not
+		// open it in WAL mode and retain persistent SHARED locks between queries.
+		fi, err := f.Stat()
+		if err != nil {
+			return fmt.Errorf("stat restored database for follow: %w", err)
+		}
+		if fi.Size() >= 28 {
+			if _, err := f.WriteAt([]byte{0x01, 0x01}, 18); err != nil {
+				return fmt.Errorf("set delete journal mode for follow: %w", err)
+			}
+		}
+	}
+
 	if err := f.Sync(); err != nil {
 		return err
 	} else if err := f.Close(); err != nil {
