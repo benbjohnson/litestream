@@ -787,32 +787,22 @@ func (c *ReplicaClient) findBucketRegionWithHTTPClient(ctx context.Context, buck
 	return string(out.LocationConstraint), nil
 }
 
-func (c *ReplicaClient) resolvePathPrefix(ctx context.Context) (string, error) {
+func (c *ReplicaClient) initWithPrefix(ctx context.Context) (string, error) {
+	if err := c.Init(ctx); err != nil {
+		return "", err
+	}
 	return c.rootPrefix.Resolve(ctx, c.Path, c.logger, ReplicaClientType, c.Bucket, litestream.SnapshotLevel, c.listKeys)
 }
 
 func (c *ReplicaClient) listKeys(ctx context.Context, prefix string, maxKeys int32, fn func(key string) bool) error {
-	if maxKeys > 0 {
-		out, err := c.s3.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
-			Bucket:  aws.String(c.Bucket),
-			Prefix:  aws.String(prefix),
-			MaxKeys: aws.Int32(maxKeys),
-		})
-		if err != nil {
-			return fmt.Errorf("s3: list objects with prefix %q: %w", prefix, err)
-		}
-		for _, obj := range out.Contents {
-			if obj.Key != nil && !fn(*obj.Key) {
-				return nil
-			}
-		}
-		return nil
-	}
-
-	paginator := s3.NewListObjectsV2Paginator(c.s3, &s3.ListObjectsV2Input{
+	input := &s3.ListObjectsV2Input{
 		Bucket: aws.String(c.Bucket),
 		Prefix: aws.String(prefix),
-	})
+	}
+	if maxKeys > 0 {
+		input.MaxKeys = aws.Int32(maxKeys)
+	}
+	paginator := s3.NewListObjectsV2Paginator(c.s3, input)
 	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(ctx)
 		if err != nil {
@@ -822,6 +812,9 @@ func (c *ReplicaClient) listKeys(ctx context.Context, prefix string, maxKeys int
 			if obj.Key != nil && !fn(*obj.Key) {
 				return nil
 			}
+		}
+		if maxKeys > 0 {
+			return nil
 		}
 	}
 	return nil
@@ -833,10 +826,7 @@ func (c *ReplicaClient) listKeys(ctx context.Context, prefix string, maxKeys int
 // with large backup histories (see issue #930).
 // When false, uses fast LastModified timestamps from LIST operation.
 func (c *ReplicaClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
-	if err := c.Init(ctx); err != nil {
-		return nil, err
-	}
-	pathPrefix, err := c.resolvePathPrefix(ctx)
+	pathPrefix, err := c.initWithPrefix(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -846,10 +836,7 @@ func (c *ReplicaClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, 
 // OpenLTXFile returns a reader for an LTX file
 // Returns os.ErrNotExist if no matching index/offset is found.
 func (c *ReplicaClient) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
-	if err := c.Init(ctx); err != nil {
-		return nil, err
-	}
-	pathPrefix, err := c.resolvePathPrefix(ctx)
+	pathPrefix, err := c.initWithPrefix(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -894,10 +881,7 @@ func (c *ReplicaClient) OpenLTXFile(ctx context.Context, level int, minTXID, max
 // Objects smaller than the part size are written with a single PutObject call
 // to avoid the multipart upload manager's 5 MiB part buffers (issue #1327).
 func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
-	if err := c.Init(ctx); err != nil {
-		return nil, err
-	}
-	pathPrefix, err := c.resolvePathPrefix(ctx)
+	pathPrefix, err := c.initWithPrefix(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1414,7 +1398,7 @@ func (c *ReplicaClient) DeleteLTXFiles(ctx context.Context, a []*ltx.FileInfo) e
 		return nil
 	}
 
-	pathPrefix, err := c.resolvePathPrefix(ctx)
+	pathPrefix, err := c.initWithPrefix(ctx)
 	if err != nil {
 		return err
 	}
@@ -1488,10 +1472,7 @@ func (c *ReplicaClient) DeleteLTXFiles(ctx context.Context, a []*ltx.FileInfo) e
 // DeleteAll deletes all files. Callers must ensure concurrent writers are stopped
 // before calling DeleteAll.
 func (c *ReplicaClient) DeleteAll(ctx context.Context) error {
-	if err := c.Init(ctx); err != nil {
-		return err
-	}
-	pathPrefix, err := c.resolvePathPrefix(ctx)
+	pathPrefix, err := c.initWithPrefix(ctx)
 	if err != nil {
 		return err
 	}

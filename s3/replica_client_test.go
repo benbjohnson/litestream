@@ -4289,46 +4289,4 @@ func TestReplicaClient_BareBucketRootPrefix(t *testing.T) {
 			t.Fatalf("got TXIDs %v, want [1]", got)
 		}
 	})
-
-	t.Run("ConcurrentProbeRespectsContextCancellation", func(t *testing.T) {
-		probeStarted := make(chan struct{})
-		releaseProbe := make(chan struct{})
-		var once sync.Once
-
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			once.Do(func() {
-				close(probeStarted)
-				<-releaseProbe
-			})
-			w.Header().Set("Content-Type", "application/xml")
-			_, _ = io.WriteString(w, `<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>false</IsTruncated></ListBucketResult>`)
-		}))
-		defer srv.Close()
-
-		c := newClient(srv.URL, "", nil)
-		if err := c.Init(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-
-		firstDone := make(chan error, 1)
-		go func() {
-			_, err := c.resolvePathPrefix(context.Background())
-			firstDone <- err
-		}()
-
-		<-probeStarted
-
-		cancelCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-		defer cancel()
-		_, err := c.resolvePathPrefix(cancelCtx)
-		if !errors.Is(err, context.DeadlineExceeded) {
-			close(releaseProbe)
-			t.Fatalf("second caller err = %v, want context.DeadlineExceeded", err)
-		}
-
-		close(releaseProbe)
-		if err := <-firstDone; err != nil {
-			t.Fatalf("first caller err = %v", err)
-		}
-	})
 }

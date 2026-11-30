@@ -19,63 +19,40 @@ import (
 // iteration early.
 type ListKeysFunc func(ctx context.Context, prefix string, maxKeys int32, fn func(key string) bool) error
 
-// RootPrefixResolver caches and coordinates root-prefix resolution for S3/OSS
-// replica clients. Its zero value is ready for use.
+// RootPrefixResolver caches root-prefix resolution for S3/OSS replica clients.
+// Its zero value is ready for use.
 type RootPrefixResolver struct {
 	mu       sync.Mutex
 	bucket   string
 	prefix   string
 	resolved bool
-	ch       chan struct{}
 }
 
 // Resolve returns the object key prefix for LTX operations.
 // Explicit paths (including ".") return "<path>/" immediately without probing.
 // Empty paths ("") probe the bucket once to preserve legacy "./" or "/"
 // layouts on upgrade while defaulting new/empty buckets to "" ("0000/...").
-// Concurrent callers wait cancellably without holding the lock during remote I/O.
 func (r *RootPrefixResolver) Resolve(ctx context.Context, clientPath string, logger *slog.Logger, backend, bucket string, maxLevel int, listKeys ListKeysFunc) (string, error) {
 	if clientPath != "" {
 		return clientPath + "/", nil
 	}
-	for {
-		r.mu.Lock()
-		if r.resolved && r.bucket == bucket {
-			prefix := r.prefix
-			r.mu.Unlock()
-			return prefix, nil
-		}
-		if ch := r.ch; ch != nil {
-			r.mu.Unlock()
-			select {
-			case <-ch:
-				continue
-			case <-ctx.Done():
-				return "", ctx.Err()
-			}
-		}
 
-		ch := make(chan struct{})
-		r.ch = ch
-		r.mu.Unlock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
 
-		prefix, err := ResolveRootPrefix(ctx, logger, backend, bucket, maxLevel, listKeys)
-
-		r.mu.Lock()
-		if err == nil {
-			r.bucket = bucket
-			r.prefix = prefix
-			r.resolved = true
-		}
-		r.ch = nil
-		close(ch)
-		r.mu.Unlock()
-
-		if err != nil {
-			return "", err
-		}
-		return prefix, nil
+	if r.resolved && r.bucket == bucket {
+		return r.prefix, nil
 	}
+
+	prefix, err := ResolveRootPrefix(ctx, logger, backend, bucket, maxLevel, listKeys)
+	if err != nil {
+		return "", err
+	}
+
+	r.bucket = bucket
+	r.prefix = prefix
+	r.resolved = true
+	return prefix, nil
 }
 
 // Invalidate clears the cached prefix so the next Resolve re-probes the bucket.
