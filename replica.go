@@ -974,6 +974,7 @@ func (r *Replica) follow(ctx context.Context, outputPath string, lastTXID ltx.TX
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	var consecutiveErrors int
 	for {
 		select {
 		case <-ctx.Done():
@@ -981,20 +982,27 @@ func (r *Replica) follow(ctx context.Context, outputPath string, lastTXID ltx.TX
 			return nil
 		case <-ticker.C:
 			newTXID, err := r.applyNewLTXFiles(ctx, f, lastTXID, pageSize)
+			if newTXID > lastTXID {
+				if writeErr := WriteTXIDFile(outputPath, newTXID); writeErr != nil {
+					writeErr = fmt.Errorf("write txid file: %w", writeErr)
+					if err != nil && ctx.Err() == nil {
+						return errors.Join(fmt.Errorf("follow: apply updates: %w", err), writeErr)
+					}
+					return writeErr
+				}
+				r.Logger().Info("follow: applied updates", "from_txid", lastTXID, "to_txid", newTXID)
+				lastTXID = newTXID
+			}
 			if err != nil {
 				if ctx.Err() != nil {
 					r.Logger().Info("follow mode stopped")
 					return nil
 				}
-				return fmt.Errorf("follow: apply updates: %w", err)
+				consecutiveErrors++
+				r.Logger().Error("follow: error applying updates", "err", err, "consecutive_errors", consecutiveErrors)
+				continue
 			}
-			if newTXID > lastTXID {
-				if err := WriteTXIDFile(outputPath, newTXID); err != nil {
-					return fmt.Errorf("write txid file: %w", err)
-				}
-				r.Logger().Info("follow: applied updates", "from_txid", lastTXID, "to_txid", newTXID)
-				lastTXID = newTXID
-			}
+			consecutiveErrors = 0
 		}
 	}
 }

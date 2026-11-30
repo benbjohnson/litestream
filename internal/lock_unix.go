@@ -19,10 +19,7 @@ const (
 )
 
 func LockFileExclusive(ctx context.Context, f *os.File) error {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
+	var ticker *time.Ticker
 	fd := int(f.Fd())
 	for _, region := range []struct{ start, size int64 }{{sqlitePendingByte, 1}, {sqliteSharedFirst, sqliteSharedSize}} {
 		for {
@@ -34,6 +31,13 @@ func LockFileExclusive(ctx context.Context, f *os.File) error {
 				break
 			}
 			if errors.Is(err, unix.EACCES) || errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EINTR) {
+				if ticker == nil {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+					defer cancel()
+					ticker = time.NewTicker(10 * time.Millisecond)
+					defer ticker.Stop()
+				}
 				select {
 				case <-ctx.Done():
 					err = ctx.Err()

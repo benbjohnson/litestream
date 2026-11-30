@@ -19,10 +19,7 @@ const (
 )
 
 func LockFileExclusive(ctx context.Context, f *os.File) error {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
+	var ticker *time.Ticker
 	h := windows.Handle(f.Fd())
 	for _, region := range []struct{ start, size uint32 }{{sqlitePendingByte, 1}, {sqliteSharedFirst, sqliteSharedSize}} {
 		ol := windows.Overlapped{Offset: region.start}
@@ -35,6 +32,13 @@ func LockFileExclusive(ctx context.Context, f *os.File) error {
 				break
 			}
 			if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+				if ticker == nil {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+					defer cancel()
+					ticker = time.NewTicker(10 * time.Millisecond)
+					defer ticker.Stop()
+				}
 				select {
 				case <-ctx.Done():
 					err = ctx.Err()
