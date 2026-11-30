@@ -4118,34 +4118,75 @@ func TestReplicaClient_BareBucketRootPrefix(t *testing.T) {
 		}
 	})
 
-	t.Run("DeleteAllPreservesUnrelatedObjectsAndResetsLegacyCache", func(t *testing.T) {
-		m := newMockS3(t, map[string][]byte{
-			"/0009/0000000000000001-0000000000000001.ltx": ltxData,
-			"/notes.txt": []byte("keep"),
-			"/other-db/0000/0000000000000001-0000000000000001.ltx": ltxData,
-		})
-		c := newClient(m.srv.URL, "", nil)
+	for _, tt := range []struct {
+		name           string
+		path           string
+		initial        map[string][]byte
+		wantDeleted    []string
+		wantPreserved  []string
+		wantCleanAfter bool
+	}{
+		{
+			name: "DeleteAllAtCleanRootPreservesUnrelatedObjects",
+			initial: map[string][]byte{
+				"0000/0000000000000001-0000000000000001.ltx": ltxData,
+				"0009/0000000000000001-0000000000000001.ltx": ltxData,
+				"0000/keep.txt":  []byte("keep"),
+				"README.txt":     []byte("keep"),
+				"other/data.bin": []byte("keep"),
+			},
+			wantDeleted:   []string{"0000/0000000000000001-0000000000000001.ltx", "0009/0000000000000001-0000000000000001.ltx"},
+			wantPreserved: []string{"0000/keep.txt", "README.txt", "other/data.bin"},
+		},
+		{
+			name: "DeleteAllAtExplicitDotPreservesUnrelatedObjects",
+			path: ".",
+			initial: map[string][]byte{
+				"./0000/0000000000000001-0000000000000001.ltx": ltxData,
+				"./notes.txt": []byte("keep"),
+			},
+			wantDeleted:   []string{"./0000/0000000000000001-0000000000000001.ltx"},
+			wantPreserved: []string{"./notes.txt"},
+		},
+		{
+			name: "DeleteAllAtLegacyRootPreservesUnrelatedObjectsAndResetsCache",
+			initial: map[string][]byte{
+				"/0009/0000000000000001-0000000000000001.ltx": ltxData,
+				"/notes.txt": []byte("keep"),
+				"/other-db/0000/0000000000000001-0000000000000001.ltx": ltxData,
+			},
+			wantDeleted:    []string{"/0009/0000000000000001-0000000000000001.ltx"},
+			wantPreserved:  []string{"/notes.txt", "/other-db/0000/0000000000000001-0000000000000001.ltx"},
+			wantCleanAfter: true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			m := newMockS3(t, tt.initial)
+			c := newClient(m.srv.URL, tt.path, nil)
 
-		if err := c.DeleteAll(t.Context()); err != nil {
-			t.Fatalf("DeleteAll() error = %v", err)
-		}
-		if hasObject(m, "/0009/0000000000000001-0000000000000001.ltx") {
-			t.Fatal("expected legacy L9 LTX file to be deleted")
-		}
-		for _, keep := range []string{"/notes.txt", "/other-db/0000/0000000000000001-0000000000000001.ltx"} {
-			if !hasObject(m, keep) {
-				t.Fatalf("expected unrelated object %q to be preserved", keep)
+			if err := c.DeleteAll(t.Context()); err != nil {
+				t.Fatalf("DeleteAll() error = %v", err)
 			}
-		}
-
-		// Reusing the same client after DeleteAll should re-probe and use clean root.
-		if _, err := c.WriteLTXFile(t.Context(), 0, 1, 1, bytes.NewReader(ltxData)); err != nil {
-			t.Fatalf("WriteLTXFile() after DeleteAll error = %v", err)
-		}
-		if !hasObject(m, "0000/0000000000000001-0000000000000001.ltx") {
-			t.Fatal("expected clean-root object after DeleteAll")
-		}
-	})
+			for _, del := range tt.wantDeleted {
+				if hasObject(m, del) {
+					t.Fatalf("expected %q to be deleted", del)
+				}
+			}
+			for _, keep := range tt.wantPreserved {
+				if !hasObject(m, keep) {
+					t.Fatalf("expected unrelated object %q to be preserved", keep)
+				}
+			}
+			if tt.wantCleanAfter {
+				if _, err := c.WriteLTXFile(t.Context(), 0, 1, 1, bytes.NewReader(ltxData)); err != nil {
+					t.Fatalf("WriteLTXFile() after DeleteAll error = %v", err)
+				}
+				if !hasObject(m, "0000/0000000000000001-0000000000000001.ltx") {
+					t.Fatal("expected clean-root object after DeleteAll")
+				}
+			}
+		})
+	}
 
 	t.Run("LTXFilesIgnoresNestedSubdirectoryLTX", func(t *testing.T) {
 		m := newMockS3(t, map[string][]byte{

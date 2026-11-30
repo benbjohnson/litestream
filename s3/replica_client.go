@@ -1390,12 +1390,8 @@ func encodeObjectIdentifier(v *types.ObjectIdentifier, value smithyxml.Value) er
 
 // DeleteLTXFiles deletes one or more LTX files.
 func (c *ReplicaClient) DeleteLTXFiles(ctx context.Context, a []*ltx.FileInfo) error {
-	if err := c.Init(ctx); err != nil {
-		return err
-	}
-
 	if len(a) == 0 {
-		return nil
+		return c.Init(ctx)
 	}
 
 	pathPrefix, err := c.initWithPrefix(ctx)

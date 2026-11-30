@@ -8,7 +8,9 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/benbjohnson/litestream"
 	"github.com/benbjohnson/litestream/internal"
@@ -241,6 +243,42 @@ func TestResolveRootPrefix(t *testing.T) {
 			if got != tt.want || err != nil {
 				t.Fatalf("bucket %q path %q: prefix = %q, err = %v, want %q", tt.bucket, tt.path, got, err, tt.want)
 			}
+		}
+	})
+
+	t.Run("ConcurrentProbeRespectsContextCancellation", func(t *testing.T) {
+		var resolver internal.RootPrefixResolver
+		probeStarted := make(chan struct{})
+		releaseProbe := make(chan struct{})
+		var once sync.Once
+
+		list := func(context.Context, string, int32, func(string) bool) error {
+			once.Do(func() {
+				close(probeStarted)
+				<-releaseProbe
+			})
+			return nil
+		}
+
+		firstDone := make(chan error, 1)
+		go func() {
+			_, err := resolver.Resolve(context.Background(), "", nil, "s3", "mybucket", litestream.SnapshotLevel, list)
+			firstDone <- err
+		}()
+
+		<-probeStarted
+
+		cancelCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		_, err := resolver.Resolve(cancelCtx, "", nil, "s3", "mybucket", litestream.SnapshotLevel, list)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			close(releaseProbe)
+			t.Fatalf("second caller err = %v, want context.DeadlineExceeded", err)
+		}
+
+		close(releaseProbe)
+		if err := <-firstDone; err != nil {
+			t.Fatalf("first caller err = %v", err)
 		}
 	})
 
