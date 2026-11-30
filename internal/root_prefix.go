@@ -100,10 +100,10 @@ func CollectDeleteAllKeys(ctx context.Context, clientPath, pathPrefix string, ma
 // rootPrefix (e.g. "0000/<min>-<max>.ltx", "./0000/<min>-<max>.ltx", or
 // "/0000/<min>-<max>.ltx") for a level in [0, maxLevel].
 func IsRootLTXKey(rootPrefix, key string, maxLevel int) bool {
-	if !strings.HasPrefix(key, rootPrefix) {
+	rest, ok := strings.CutPrefix(key, rootPrefix)
+	if !ok {
 		return false
 	}
-	rest := strings.TrimPrefix(key, rootPrefix)
 	levelStr, filename, ok := strings.Cut(rest, "/")
 	if !ok || len(levelStr) != 4 || strings.Contains(filename, "/") {
 		return false
@@ -193,18 +193,13 @@ func rootPrefixHasLTX(ctx context.Context, rootPrefix, fastProbePrefix string, m
 	var sawAny, foundLTX bool
 	if err := listKeys(ctx, fastProbePrefix, 1, func(key string) bool {
 		sawAny = true
-		if IsRootLTXKey(rootPrefix, key, maxLevel) {
-			foundLTX = true
-		}
+		foundLTX = IsRootLTXKey(rootPrefix, key, maxLevel)
 		return false
 	}); err != nil {
 		return false, err
 	}
-	if !sawAny {
-		return false, nil
-	}
-	if foundLTX {
-		return true, nil
+	if !sawAny || foundLTX {
+		return foundLTX, nil
 	}
 
 	for level := 0; level <= maxLevel; level++ {
