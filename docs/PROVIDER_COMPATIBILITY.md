@@ -452,7 +452,7 @@ The aliases below apply to replica URLs used by the VFS and other URL factory ca
 | Parameter | Alias | Description | Default |
 |-----------|-------|-------------|---------|
 | `endpoint` | | Custom S3 endpoint URL | AWS S3 |
-| `region` | | AWS region | Auto-detected |
+| `region` | | AWS region | See region selection below |
 | `forcePathStyle` | `force-path-style` | Use path-style URLs | `false` (auto for custom endpoints) |
 | `skipVerify` | `skip-verify` | Skip TLS verification | `false` |
 | `caFile` | `ca-file` | Path to PEM-encoded CA certificate bundle | None |
@@ -467,6 +467,12 @@ The aliases below apply to replica URLs used by the VFS and other URL factory ca
 | `sseCustomerKey` | `sse-customer-key` | SSE-C encryption key | None |
 | `sseCustomerKeyMD5` | `sse-customer-key-md5` | SSE-C key MD5 checksum | None |
 | `sseKmsKeyId` | `sse-kms-key-id` | KMS key for encryption | None |
+
+If neither the replica configuration nor its URL supplies a region, a custom
+endpoint defaults to `us-east-1`. For AWS S3, Litestream uses the first available
+region from `AWS_REGION`, `AWS_DEFAULT_REGION`, and the selected AWS profile.
+It calls `GetBucketLocation` only if none is set. An empty bucket location means
+`us-east-1`.
 
 ### Provider Detection
 

@@ -4270,7 +4270,7 @@ dbs:
   - path: /tmp/db1.sqlite
     replica:
       type: s3
-      bucket: my-bucket-1
+      url: s3://my-bucket-1?region=eu-west-1
 
   # Database 2: Overrides some defaults
   - path: /tmp/db2.sqlite
@@ -4342,11 +4342,18 @@ dbs:
 		if got, want := replica1.Region, "us-west-2"; got != want {
 			t.Errorf("replica1.Region=%v, want %v", got, want)
 		}
+		client, err := main.NewS3ReplicaClientFromConfig(replica1, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := client.Region, "us-west-2"; got != want {
+			t.Errorf("client.Region=%v, want %v from global config", got, want)
+		}
 		if got, want := replica1.Endpoint, "custom.s3.endpoint.com"; got != want {
 			t.Errorf("replica1.Endpoint=%v, want %v", got, want)
 		}
-		if got, want := replica1.Bucket, "my-bucket-1"; got != want {
-			t.Errorf("replica1.Bucket=%v, want %v", got, want)
+		if got, want := client.Bucket, "my-bucket-1"; got != want {
+			t.Errorf("client.Bucket=%v, want %v", got, want)
 		}
 		if replica1.SyncInterval == nil || *replica1.SyncInterval != expectedSyncInterval {
 			t.Errorf("replica1.SyncInterval=%v, want %v", replica1.SyncInterval, expectedSyncInterval)

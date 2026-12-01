@@ -1074,6 +1074,108 @@ func TestReplicaClient_Init_BucketValidation(t *testing.T) {
 	})
 }
 
+func TestReplicaClient_Init_RegionPrecedence(t *testing.T) {
+	for _, env := range os.Environ() {
+		name, _, _ := strings.Cut(env, "=")
+		if strings.HasPrefix(name, "AWS_") {
+			t.Setenv(name, "")
+		}
+	}
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config")
+	if err := os.WriteFile(configPath, []byte("[profile selected]\nregion = ap-southeast-2\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AWS_CONFIG_FILE", configPath)
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(dir, "credentials"))
+	t.Setenv("AWS_ACCESS_KEY_ID", "test-access-key")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test-secret-key")
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+
+	for _, tt := range []struct {
+		name             string
+		region           string
+		awsRegion        string
+		awsDefaultRegion string
+		profile          string
+		customEndpoint   bool
+		location         string
+		denyLocation     bool
+		wantRegion       string
+		wantLookups      int32
+	}{
+		{name: "ExplicitOverEnvironment", region: "eu-central-1", awsRegion: "eu-west-1", wantRegion: "eu-central-1"},
+		{name: "AWSRegionOverDefaultRegion", awsRegion: "eu-west-1", awsDefaultRegion: "us-west-2", profile: "selected", wantRegion: "eu-west-1"},
+		{name: "AWSDefaultRegion", awsDefaultRegion: "us-west-2", wantRegion: "us-west-2"},
+		{name: "SelectedProfile", profile: "selected", wantRegion: "ap-southeast-2"},
+		{name: "CustomEndpointWithEnvironment", customEndpoint: true, awsRegion: "eu-west-1", wantRegion: "us-east-1"},
+		{name: "CustomEndpointWithProfile", customEndpoint: true, profile: "selected", wantRegion: "us-east-1"},
+		{name: "BucketLocation", location: "eu-west-2", wantRegion: "eu-west-2", wantLookups: 1},
+		{name: "EmptyBucketLocation", wantRegion: "us-east-1", wantLookups: 1},
+		{name: "BucketLocationDenied", denyLocation: true, wantLookups: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("AWS_REGION", tt.awsRegion)
+			t.Setenv("AWS_DEFAULT_REGION", tt.awsDefaultRegion)
+			t.Setenv("AWS_PROFILE", tt.profile)
+
+			var lookups atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/xml")
+				query := r.URL.Query()
+				switch {
+				case query.Has("location"):
+					lookups.Add(1)
+					if tt.wantLookups == 0 || tt.denyLocation {
+						w.WriteHeader(http.StatusForbidden)
+						fmt.Fprint(w, `<Error><Code>AccessDenied</Code><Message>Location lookup denied</Message></Error>`)
+						return
+					}
+					fmt.Fprintf(w, `<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">%s</LocationConstraint>`, tt.location)
+				case query.Get("list-type") == "2":
+					auth := r.Header.Get("Authorization")
+					if scope := "/" + tt.wantRegion + "/s3/aws4_request"; !strings.Contains(auth, scope) {
+						t.Errorf("Authorization = %q, want credential scope ending in %q", auth, scope)
+					}
+					fmt.Fprint(w, `<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>false</IsTruncated></ListBucketResult>`)
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+			t.Setenv("AWS_ENDPOINT_URL_S3", server.URL)
+
+			client := NewReplicaClient()
+			client.Bucket = "test-bucket"
+			client.Region = tt.region
+			client.ForcePathStyle = true
+			if tt.customEndpoint {
+				client.Endpoint = server.URL
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			err := client.Init(ctx)
+			if got := lookups.Load(); got != tt.wantLookups {
+				t.Errorf("GetBucketLocation calls = %d, want %d", got, tt.wantLookups)
+			}
+			if tt.denyLocation {
+				var apiErr smithy.APIError
+				if !errors.As(err, &apiErr) || apiErr.ErrorCode() != "AccessDenied" {
+					t.Fatalf("Init() error = %v, want AccessDenied", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Init(): %v", err)
+			}
+			if _, err := client.s3.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: aws.String(client.Bucket)}); err != nil {
+				t.Fatalf("ListObjectsV2(): %v", err)
+			}
+		})
+	}
+}
+
 // TestReplicaClient_UploaderConfiguration tests that uploader configuration is applied
 func TestReplicaClient_UploaderConfiguration(t *testing.T) {
 	t.Run("CustomPartSize", func(t *testing.T) {

@@ -780,8 +780,8 @@ func (c *ReplicaClient) findBucketRegion(ctx context.Context, bucket string) (st
 }
 
 func (c *ReplicaClient) findBucketRegionWithHTTPClient(ctx context.Context, bucket string, httpClient *http.Client) (string, error) {
-	// Build a config with credentials but no region. Keep the replica's custom
-	// HTTP/TLS client scoped to S3 service options so STS/IMDS keep default TLS.
+	// Build a config with credentials but no explicit region. Keep the replica's
+	// custom HTTP/TLS client scoped to S3 service options so STS/IMDS keep default TLS.
 	configOpts := []func(*config.LoadOptions) error{
 		config.WithRetryer(newTransportRetryer),
 	}
@@ -797,6 +797,8 @@ func (c *ReplicaClient) findBucketRegionWithHTTPClient(ctx context.Context, buck
 	cfg, err := config.LoadDefaultConfig(ctx, configOpts...)
 	if err != nil {
 		return "", fmt.Errorf("s3: cannot load aws config for region lookup: %w", err)
+	} else if c.Endpoint == "" && cfg.Region != "" {
+		return cfg.Region, nil
 	}
 
 	// Use default region for initial region lookup
