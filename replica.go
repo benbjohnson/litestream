@@ -1017,11 +1017,19 @@ func (r *Replica) follow(ctx context.Context, outputPath string, lastTXID ltx.TX
 	}
 }
 
+// onlyContextError reports whether every leaf in err matches ctxErr. Unlike
+// isShutdownError (which uses errors.Is and matches if any leaf in an
+// errors.Join tree is a context error), follow mode must not discard a joined
+// cleanup or UnlockFile error when ctx is cancelled.
 func onlyContextError(err, ctxErr error) bool {
 	for err != nil {
 		switch wrapped := err.(type) {
 		case interface{ Unwrap() []error }:
-			for _, cause := range wrapped.Unwrap() {
+			causes := wrapped.Unwrap()
+			if len(causes) == 0 {
+				return false
+			}
+			for _, cause := range causes {
 				if !onlyContextError(cause, ctxErr) {
 					return false
 				}
