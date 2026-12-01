@@ -1436,3 +1436,104 @@ func TestReplica_Follow_GapFillPartialProgress(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyLTXFile_CorruptOrTruncatedLeavesDBUntouched(t *testing.T) {
+	const pageSize = 4096
+
+	origPage1 := newSQLiteHeaderPage(pageSize)
+	binary.BigEndian.PutUint32(origPage1[24:28], 7)
+	binary.BigEndian.PutUint32(origPage1[28:32], 2)
+	binary.BigEndian.PutUint32(origPage1[92:96], 7)
+	origPage2 := bytes.Repeat([]byte{0x11}, pageSize)
+	origDB := append(bytes.Clone(origPage1), origPage2...)
+
+	newPage1 := newSQLiteHeaderPage(pageSize)
+	newPage2 := bytes.Repeat([]byte{0x99}, pageSize)
+	validLTX := mustBuildSnapshotLTX(t, 2, 2, pageSize, [][]byte{newPage1, newPage2})
+
+	corruptChecksum := bytes.Clone(validLTX)
+	corruptChecksum[len(corruptChecksum)-1] ^= 0xFF
+	truncated := bytes.Clone(validLTX[:len(validLTX)/2])
+
+	for _, tt := range []struct {
+		name string
+		data []byte
+	}{
+		{"CorruptChecksum", corruptChecksum},
+		{"TruncatedStream", truncated},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			dbPath := filepath.Join(dir, "follower.db")
+			if err := os.WriteFile(dbPath, origDB, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			f, err := os.OpenFile(dbPath, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+
+			client := &followTestReplicaClient{}
+			client.OpenLTXFileFunc = func(context.Context, int, ltx.TXID, ltx.TXID, int64, int64) (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(tt.data)), nil
+			}
+
+			r := NewReplicaWithClient(nil, client)
+			if err := r.applyLTXFile(t.Context(), f, &ltx.FileInfo{Level: 0, MinTXID: 2, MaxTXID: 2}, pageSize); err == nil {
+				t.Fatal("expected error applying invalid LTX file")
+			}
+
+			gotDB, err := os.ReadFile(dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(gotDB, origDB) {
+				t.Fatal("database file was modified despite corrupt/truncated LTX stream")
+			}
+
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 1 || entries[0].Name() != "follower.db" {
+				t.Fatalf("unexpected temp files left behind: %d entries", len(entries))
+			}
+		})
+	}
+}
+
+func TestReplica_Follow_NormalizesWALHeaderOnResume(t *testing.T) {
+	const pageSize = 4096
+
+	dbPath := filepath.Join(t.TempDir(), "follower.db")
+	page1 := newSQLiteHeaderPage(pageSize)
+	page1[18], page1[19] = 0x02, 0x02 // Simulate pre-fix follower DB in WAL mode.
+	if err := os.WriteFile(dbPath, page1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	client := &followTestReplicaClient{}
+	client.LTXFilesFunc = func(_ context.Context, level int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
+		cancel()
+		if level == 0 {
+			return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{{Level: 0, MinTXID: 1, MaxTXID: 1}}), nil
+		}
+		return ltx.NewFileInfoSliceIterator(nil), nil
+	}
+
+	if err := NewReplicaWithClient(nil, client).follow(ctx, dbPath, 1, time.Millisecond); err != nil {
+		t.Fatalf("follow error = %v, want nil", err)
+	}
+
+	got, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got[18] != 0x01 || got[19] != 0x01 {
+		t.Fatalf("journal mode bytes after resume = %#x,%#x, want 0x01,0x01", got[18], got[19])
+	}
+}

@@ -412,7 +412,7 @@ Arguments:
 	    Follow mode. After restoring, continuously poll for and apply
 	    new changes. Similar to tail -f. The restored database should
 	    only be opened in read-only mode by consumers.
-	    Follow exits with an error if it cannot acquire the database locks within 5s.
+	    Follow exits with an error if it cannot apply updates or acquire database locks within 5s.
 	    Keep read transactions short and use DELETE journal mode on the replica.
 	    WAL connections can retain locks until closed, even between queries.
 	    Cannot be used with -txid or -timestamp.
