@@ -1381,6 +1381,11 @@ func TestIsLocalEndpoint(t *testing.T) {
 		{"sfo3.digitaloceanspaces.com", false},
 		{"s3.filebase.com", false},
 
+		// Public addresses that share a prefix with private ranges
+		{"172.2.0.1", false},
+		{"172.217.14.100:9000", false},
+		{"10.example.com", false},
+
 		// Empty
 		{"", false},
 	}
