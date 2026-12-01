@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/url"
 	"os"
 	"path"
@@ -476,18 +477,11 @@ func IsLocalEndpoint(endpoint string) bool {
 		return false
 	}
 	host := u.Hostname()
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback() || ip.IsPrivate()
+	}
 	// Check for common local/development hostnames
 	return host == "localhost" ||
-		host == "127.0.0.1" ||
-		strings.HasPrefix(host, "192.168.") ||
-		strings.HasPrefix(host, "10.") ||
-		strings.HasPrefix(host, "172.16.") ||
-		strings.HasPrefix(host, "172.17.") ||
-		strings.HasPrefix(host, "172.18.") ||
-		strings.HasPrefix(host, "172.19.") ||
-		strings.HasPrefix(host, "172.2") || // 172.20-172.29
-		strings.HasPrefix(host, "172.30.") ||
-		strings.HasPrefix(host, "172.31.") ||
 		strings.HasSuffix(host, ".local") ||
 		strings.HasSuffix(host, ".localhost")
 }
