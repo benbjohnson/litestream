@@ -289,6 +289,22 @@ func (c *ReplicateCommand) Run(ctx context.Context) (err error) {
 		slog.Error("no databases specified in configuration")
 	}
 
+	// A directory can never be opened as a database, so fail before restoring
+	// or replicating rather than in the sync loop. A path that does not exist
+	// yet is still allowed.
+	for _, dbConfig := range c.Config.DBs {
+		if dbConfig.Path == "" {
+			continue
+		}
+		dbPath, err := expand(dbConfig.Path)
+		if err != nil {
+			return err
+		}
+		if fi, err := os.Stat(dbPath); err == nil && fi.IsDir() {
+			return fmt.Errorf("database path is a directory, not a SQLite database file: %s", dbPath)
+		}
+	}
+
 	// Attempt restore for databases that need it (before creating DB objects)
 	for _, dbConfig := range c.Config.DBs {
 		if dbConfig.RestoreIfDBNotExists && dbConfig.Path != "" {
