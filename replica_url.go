@@ -93,7 +93,7 @@ func fileReplicaURLPaths(u *url.URL) (filePath, legacyPath string, err error) {
 	if err != nil {
 		return "", "", err
 	}
-	return path.Clean(decoded), path.Clean(escaped), nil
+	return cleanFileURLPath(decoded), cleanFileURLPath(escaped), nil
 }
 
 // ResolveLegacyFileReplicaPath chooses between the decoded file replica path

@@ -24,7 +24,8 @@ File replica URLs use URL path escaping. For example,
 `file:///backups/daily%20backup` refers to `/backups/daily backup`. Unicode paths
 are supported as well. Encode a literal percent sign as `%25`: a directory
 named `/backups/daily%20backup` is addressed by
-`file:///backups/daily%2520backup`.
+`file:///backups/daily%2520backup`. On Windows, name the drive after three
+slashes: `file:///C:/backups/db` refers to `C:\backups\db`.
 
 Earlier versions wrote file replicas to the escaped form of the path, such as
 `/backups/daily%20backup`. If that directory exists and the decoded path does
