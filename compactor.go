@@ -130,12 +130,19 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, e
 	for itr.Next() {
 		info := itr.Item()
 
+		// Above L0, compact the contiguous prefix so the next run can start after the gap.
+		if srcLevel > 0 && len(rdrs) > 0 && info.MinTXID > maxTXID+1 {
+			c.logger.Warn("compacting contiguous inputs before TXID gap",
+				"ltx_level", srcLevel,
+				"prev_max_txid", maxTXID,
+				"next_min_txid", info.MinTXID)
+			break
+		}
+
 		if minTXID == 0 || info.MinTXID < minTXID {
 			minTXID = info.MinTXID
 		}
-		if maxTXID == 0 || info.MaxTXID > maxTXID {
-			maxTXID = info.MaxTXID
-		}
+		maxTXID = max(maxTXID, info.MaxTXID)
 
 		if c.LocalFileOpener != nil {
 			if f, err := c.LocalFileOpener(srcLevel, info.MinTXID, info.MaxTXID); err == nil {

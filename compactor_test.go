@@ -89,6 +89,51 @@ func TestCompactor_Compact(t *testing.T) {
 			t.Errorf("TXID range=%d-%d, want 1-3", info.MinTXID, info.MaxTXID)
 		}
 	})
+
+	t.Run("L1Gap", func(t *testing.T) {
+		client := file.NewReplicaClient(t.TempDir())
+		compactor := litestream.NewCompactor(client, slog.Default())
+		createTestLTXFile(t, client, 1, 1, 2)
+		createTestLTXFile(t, client, 1, 3, 4)
+		createTestLTXFile(t, client, 1, 7, 8)
+
+		for _, want := range []struct{ min, max ltx.TXID }{{1, 4}, {7, 8}} {
+			info, err := compactor.Compact(t.Context(), 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.MinTXID != want.min || info.MaxTXID != want.max {
+				t.Fatalf("TXID range=%d-%d, want %d-%d", info.MinTXID, info.MaxTXID, want.min, want.max)
+			}
+		}
+	})
+
+	t.Run("L1Overlap", func(t *testing.T) {
+		client := file.NewReplicaClient(t.TempDir())
+		compactor := litestream.NewCompactor(client, slog.Default())
+		createTestLTXFile(t, client, 1, 1, 5)
+		createTestLTXFile(t, client, 1, 3, 7)
+		createTestLTXFile(t, client, 1, 8, 9)
+
+		info, err := compactor.Compact(t.Context(), 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.MinTXID != 1 || info.MaxTXID != 9 {
+			t.Fatalf("TXID range=%d-%d, want 1-9", info.MinTXID, info.MaxTXID)
+		}
+	})
+
+	t.Run("L0Gap", func(t *testing.T) {
+		client := file.NewReplicaClient(t.TempDir())
+		compactor := litestream.NewCompactor(client, slog.Default())
+		createTestLTXFile(t, client, 0, 1, 1)
+		createTestLTXFile(t, client, 0, 3, 3)
+
+		if _, err := compactor.Compact(t.Context(), 1); err == nil || !strings.Contains(err.Error(), "non-contiguous transaction ids") {
+			t.Fatalf("expected non-contiguous transaction ids error, got %v", err)
+		}
+	})
 }
 
 func TestCompactor_CompactChecksumModes(t *testing.T) {
