@@ -93,31 +93,7 @@ func fileReplicaURLPaths(u *url.URL) (filePath, legacyPath string, err error) {
 	if err != nil {
 		return "", "", err
 	}
-	clean := func(p string) string { return fileURLPathForOS(runtime.GOOS, path.Clean(p)) }
-	return clean(decoded), clean(escaped), nil
-}
-
-// fileURLPathForOS drops the leading slash before a drive letter on Windows,
-// where the URL path of file:///C:/backups is "/C:/backups". A drive root
-// ("/C:") becomes "C:/", not "C:", which Windows reads as the drive's current
-// directory. A drive-relative path such as "/C:backups" is left unchanged.
-// Other systems keep the path unchanged. goos is a parameter so the Windows
-// rules can be tested on every platform.
-func fileURLPathForOS(goos, p string) string {
-	if goos != "windows" || len(p) < 3 || p[0] != '/' || p[2] != ':' {
-		return p
-	}
-	if c := p[1]; !('a' <= c && c <= 'z') && !('A' <= c && c <= 'Z') {
-		return p
-	}
-	switch {
-	case len(p) == 3:
-		return p[1:] + "/"
-	case p[3] == '/' || p[3] == '\\':
-		return p[1:]
-	default:
-		return p
-	}
+	return cleanFileURLPath(decoded), cleanFileURLPath(escaped), nil
 }
 
 // ResolveLegacyFileReplicaPath chooses between the decoded file replica path
