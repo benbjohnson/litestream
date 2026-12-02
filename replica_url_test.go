@@ -890,6 +890,60 @@ func TestParseReplicaURL_FilePath(t *testing.T) {
 	}
 }
 
+// On Windows, a file URL that names a drive (file:///C:/backups) replicates to
+// that drive's path, C:/backups. Elsewhere the URL path is used unchanged.
+func TestParseReplicaURL_WindowsDrivePath(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		url         string
+		wantWindows string
+		wantOther   string
+	}{
+		{name: "ThreeSlashes", url: "file:///C:/backups/db", wantWindows: "C:/backups/db", wantOther: "/C:/backups/db"},
+		{name: "DriveAsHost", url: "file://C:/backups/db", wantWindows: "C:/backups/db", wantOther: "/C:/backups/db"},
+		{name: "DriveRoot", url: "file:///D:/", wantWindows: "D:/", wantOther: "/D:"},
+		{name: "Escaped", url: "file:///C:/daily%20backup", wantWindows: "C:/daily backup", wantOther: "/C:/daily backup"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			want := tt.wantOther
+			if runtime.GOOS == "windows" {
+				want = tt.wantWindows
+			}
+			_, _, path, err := litestream.ParseReplicaURL(tt.url)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if path != want {
+				t.Fatalf("ParseReplicaURL(%q) path = %q, want %q", tt.url, path, want)
+			}
+			client, err := litestream.NewReplicaClientFromURL(tt.url)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := client.(*file.ReplicaClient).Path(); got != want {
+				t.Fatalf("file replica path = %q, want %q", got, want)
+			}
+		})
+	}
+
+	t.Run("CreatesDirectoryOnWindows", func(t *testing.T) {
+		if runtime.GOOS != "windows" {
+			t.Skip("a drive-letter path is only a real path on Windows")
+		}
+		dir := filepath.Join(t.TempDir(), "replica")
+		_, _, path, err := litestream.ParseReplicaURL("file:///" + filepath.ToSlash(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q): %v", path, err)
+		}
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatalf("replica directory not created at %q: %v", dir, err)
+		}
+	})
+}
+
 func TestResolveLegacyFileReplicaPath(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("file URLs in this test use POSIX paths")
