@@ -902,7 +902,6 @@ func TestParseReplicaURL_WindowsDrivePath(t *testing.T) {
 		{name: "ThreeSlashes", url: "file:///C:/backups/db", wantWindows: "C:/backups/db", wantOther: "/C:/backups/db"},
 		{name: "DriveAsHost", url: "file://C:/backups/db", wantWindows: "C:/backups/db", wantOther: "/C:/backups/db"},
 		{name: "DriveRoot", url: "file:///D:/", wantWindows: "D:/", wantOther: "/D:"},
-		{name: "Escaped", url: "file:///C:/daily%20backup", wantWindows: "C:/daily backup", wantOther: "/C:/daily backup"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			want := tt.wantOther
@@ -925,6 +924,30 @@ func TestParseReplicaURL_WindowsDrivePath(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("Escaped", func(t *testing.T) {
+		rawURL := "file:///C:/daily%20backup"
+		want := "/C:/daily backup"
+		if runtime.GOOS == "windows" {
+			base := filepath.ToSlash(t.TempDir())
+			rawURL = "file:///" + strings.ReplaceAll(base, " ", "%20") + "/daily%20backup"
+			want = base + "/daily backup"
+		}
+		_, _, path, err := litestream.ParseReplicaURL(rawURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if path != want {
+			t.Fatalf("ParseReplicaURL(%q) path = %q, want %q", rawURL, path, want)
+		}
+		client, err := litestream.NewReplicaClientFromURL(rawURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := client.(*file.ReplicaClient).Path(); got != want {
+			t.Fatalf("file replica path = %q, want %q", got, want)
+		}
+	})
 
 	t.Run("CreatesDirectoryOnWindows", func(t *testing.T) {
 		if runtime.GOOS != "windows" {
