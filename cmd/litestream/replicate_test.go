@@ -177,6 +177,14 @@ func TestReplicateCommand_ParseFlags_FlagPositioning(t *testing.T) {
 	})
 }
 
+func TestReplicateCommand_ParseFlags_EmptyDatabasePath(t *testing.T) {
+	cmd := main.NewReplicateCommand()
+	err := cmd.ParseFlags(t.Context(), []string{"", "file:///tmp/replica"})
+	if err == nil || err.Error() != "database path cannot be empty" {
+		t.Fatalf("expected an empty database path error, got %v", err)
+	}
+}
+
 func TestReplicateCommand_ParseFlags_LogLevel(t *testing.T) {
 	t.Run("LogLevelWithCLIArgs", func(t *testing.T) {
 		cmd := main.NewReplicateCommand()
@@ -337,6 +345,22 @@ func TestReplicateCommand_Run_PathIsDirectory(t *testing.T) {
 		replicaURL := "file://" + filepath.ToSlash(filepath.Join(t.TempDir(), "replica"))
 		err := run(t, dbPath, replicaURL)
 		expectDirectoryError(t, err, dbPath)
+	})
+
+	t.Run("MCPEnabled", func(t *testing.T) {
+		dbPath := t.TempDir()
+		cmd := main.NewReplicateCommand()
+		if err := cmd.ParseFlags(t.Context(), []string{"-config", writeConfig(t, dbPath)}); err != nil {
+			t.Fatal(err)
+		}
+		cmd.Config.MCPAddr = "127.0.0.1:0"
+		expectDirectoryError(t, cmd.Run(t.Context()), dbPath)
+		if cmd.MCP != nil {
+			t.Fatal("initialized MCP with an invalid database path")
+		}
+		if err := cmd.Close(t.Context()); err != nil {
+			t.Fatal(err)
+		}
 	})
 
 	t.Run("ExistingFile", func(t *testing.T) {

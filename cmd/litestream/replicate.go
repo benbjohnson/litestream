@@ -202,6 +202,9 @@ func (c *ReplicateCommand) ParseFlags(_ context.Context, args []string) (err err
 		if *configPath != "" {
 			return fmt.Errorf("cannot specify a replica URL and the -config flag")
 		}
+		if fs.Arg(0) == "" {
+			return fmt.Errorf("database path cannot be empty")
+		}
 
 		// Initialize config with defaults when using command-line arguments
 		c.Config = DefaultConfig()
@@ -275,15 +278,6 @@ func (c *ReplicateCommand) Run(ctx context.Context) (err error) {
 	// Display version information.
 	slog.Info("litestream", "version", Version, "log_level", c.Config.Logging.Level)
 
-	// Start MCP server if enabled
-	if c.Config.MCPAddr != "" {
-		c.MCP, err = NewMCP(ctx, c.Config.ConfigPath)
-		if err != nil {
-			return err
-		}
-		go c.MCP.Start(c.Config.MCPAddr)
-	}
-
 	// Setup databases.
 	if len(c.Config.DBs) == 0 {
 		slog.Error("no databases specified in configuration")
@@ -303,6 +297,15 @@ func (c *ReplicateCommand) Run(ctx context.Context) (err error) {
 		if fi, err := os.Stat(dbPath); err == nil && fi.IsDir() {
 			return fmt.Errorf("database path is a directory, not a SQLite database file: %s", dbPath)
 		}
+	}
+
+	// Start MCP server if enabled
+	if c.Config.MCPAddr != "" {
+		c.MCP, err = NewMCP(ctx, c.Config.ConfigPath)
+		if err != nil {
+			return err
+		}
+		go c.MCP.Start(c.Config.MCPAddr)
 	}
 
 	// Attempt restore for databases that need it (before creating DB objects)
