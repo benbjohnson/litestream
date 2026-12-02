@@ -108,6 +108,22 @@ func TestCompactor_Compact(t *testing.T) {
 		}
 	})
 
+	t.Run("L1Overlap", func(t *testing.T) {
+		client := file.NewReplicaClient(t.TempDir())
+		compactor := litestream.NewCompactor(client, slog.Default())
+		createTestLTXFile(t, client, 1, 1, 5)
+		createTestLTXFile(t, client, 1, 3, 7)
+		createTestLTXFile(t, client, 1, 8, 9)
+
+		info, err := compactor.Compact(t.Context(), 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.MinTXID != 1 || info.MaxTXID != 9 {
+			t.Fatalf("TXID range=%d-%d, want 1-9", info.MinTXID, info.MaxTXID)
+		}
+	})
+
 	t.Run("L0Gap", func(t *testing.T) {
 		client := file.NewReplicaClient(t.TempDir())
 		compactor := litestream.NewCompactor(client, slog.Default())
