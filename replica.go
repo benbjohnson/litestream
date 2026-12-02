@@ -2,7 +2,9 @@ package litestream
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
 	"errors"
@@ -958,10 +960,46 @@ func (r *Replica) restorePlan(ctx context.Context, f *os.File, infos []*ltx.File
 	return nil
 }
 
+const followMemorySpoolLimit = 1 << 20
+
+func followSpoolPrefix(outputPath string) string {
+	return fmt.Sprintf(".litestream-follow-%x-", sha256.Sum256([]byte(filepath.Base(outputPath))))
+}
+
+func sweepFollowSpools(outputPath string) error {
+	dir := filepath.Dir(outputPath)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	prefix := followSpoolPrefix(outputPath)
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() || !strings.HasPrefix(entry.Name(), prefix) || !strings.HasSuffix(entry.Name(), ".ltx") {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
 // follow enters a continuous restore loop, polling for new LTX files and
 // applying them to the restored database. It blocks until the context is
 // cancelled (e.g. Ctrl+C). Returns nil on clean shutdown.
 func (r *Replica) follow(ctx context.Context, outputPath string, lastTXID ltx.TXID, interval, lockTimeout time.Duration) error {
+	walPath := outputPath + "-wal"
+	if info, err := os.Stat(walPath); err == nil {
+		if info.Size() > 0 {
+			return fmt.Errorf("cannot follow database with non-empty WAL %q: WAL frames may diverge from the saved TXID", walPath)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat follower WAL: %w", err)
+	}
+	if err := sweepFollowSpools(outputPath); err != nil {
+		return fmt.Errorf("sweep follower spool files: %w", err)
+	}
+
 	f, err := os.OpenFile(outputPath, os.O_RDWR, 0)
 	if err != nil {
 		return fmt.Errorf("open database for follow: %w", err)
@@ -1174,19 +1212,29 @@ func (r *Replica) applyLTXFile(ctx context.Context, f *os.File, info *ltx.FileIn
 	// Spool and checksum-verify the LTX file locally before acquiring the
 	// exclusive database lock so network latency never extends lock hold time
 	// and a truncated or corrupt stream cannot leave a partially written DB.
-	tmpFile, err := os.CreateTemp(filepath.Dir(f.Name()), ".litestream-follow-*.ltx")
+	prefix, err := io.ReadAll(io.LimitReader(rc, followMemorySpoolLimit+1))
 	if err != nil {
-		return fmt.Errorf("create temp ltx file: %w", err)
+		return fmt.Errorf("read ltx stream: %w", err)
 	}
-	tmpPath := tmpFile.Name()
-	defer func() {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
-	}()
+	var spool io.ReadSeeker = bytes.NewReader(prefix)
+	var verifyReader io.Reader = spool
+	var bw *bufio.Writer
+	if len(prefix) > followMemorySpoolLimit {
+		tmpFile, err := os.CreateTemp(filepath.Dir(f.Name()), followSpoolPrefix(f.Name())+"*.ltx")
+		if err != nil {
+			return fmt.Errorf("create temp ltx file: %w", err)
+		}
+		defer func() {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpFile.Name())
+		}()
+		bw = bufio.NewWriter(tmpFile)
+		verifyReader = io.TeeReader(io.MultiReader(spool, rc), bw)
+		spool = tmpFile
+	}
 
 	data := make([]byte, pageSize)
-	bw := bufio.NewWriter(tmpFile)
-	verifyDec := newRestoreDecoder(io.TeeReader(rc, bw))
+	verifyDec := newRestoreDecoder(verifyReader)
 	if err := verifyDec.DecodeHeader(); err != nil {
 		return fmt.Errorf("decode header: %w", err)
 	}
@@ -1205,14 +1253,16 @@ func (r *Replica) applyLTXFile(ctx context.Context, f *os.File, info *ltx.FileIn
 	if err := rc.Close(); err != nil {
 		return fmt.Errorf("close ltx reader: %w", err)
 	}
-	if err := bw.Flush(); err != nil {
-		return fmt.Errorf("flush temp ltx file: %w", err)
+	if bw != nil {
+		if err := bw.Flush(); err != nil {
+			return fmt.Errorf("flush temp ltx file: %w", err)
+		}
 	}
-	if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
-		return fmt.Errorf("seek temp ltx file: %w", err)
+	if _, err := spool.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("rewind ltx spool: %w", err)
 	}
 
-	dec := newRestoreDecoder(bufio.NewReader(tmpFile))
+	dec := newRestoreDecoder(bufio.NewReader(spool))
 	if err := dec.DecodeHeader(); err != nil {
 		return fmt.Errorf("decode spooled header: %w", err)
 	}
