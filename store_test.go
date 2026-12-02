@@ -62,6 +62,39 @@ func TestStore_EnforceSnapshotRetention_PreservesCompactionInputs(t *testing.T) 
 	}
 }
 
+func TestStore_EnforceSnapshotRetention_ExistingGap(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	db := testingutil.NewDB(t, filepath.Join(dir, "db"))
+	db.MonitorInterval = 0
+	db.ShutdownSyncTimeout = 0
+	client := file.NewReplicaClient(filepath.Join(dir, "replica"))
+	db.Replica = litestream.NewReplicaWithClient(db, client)
+	db.Replica.MonitorEnabled = false
+	require.NoError(t, db.Open())
+	defer testingutil.MustCloseDB(t, db)
+	store := litestream.NewStore([]*litestream.DB{db}, litestream.DefaultCompactionLevels)
+	store.SnapshotRetention = time.Minute
+
+	// L3 has consumed TXIDs 1-10, and L2 is missing TXIDs 21-30.
+	old := time.Now().Add(-time.Hour)
+	createTestLTXFile(t, client, 3, 1, 10)
+	createTestLTXFile(t, client, 2, 11, 20)
+	createTestLTXFile(t, client, 2, 31, 40)
+	createTestLTXFileWithTimestamp(t, client, litestream.SnapshotLevel, 1, 40, old)
+
+	// Each round adds an L2 file and expires the previous snapshot before L3 compacts.
+	for i, wantMaxTXID := range []ltx.TXID{20, 60, 70} {
+		maxTXID := ltx.TXID(50 + 10*i)
+		createTestLTXFile(t, client, 2, maxTXID-9, maxTXID)
+		createTestLTXFileWithTimestamp(t, client, litestream.SnapshotLevel, 1, maxTXID, old)
+		require.NoError(t, store.EnforceSnapshotRetention(ctx, db))
+		info, err := db.Compact(ctx, 3)
+		require.NoError(t, err)
+		require.Equal(t, wantMaxTXID, info.MaxTXID)
+	}
+}
+
 func TestStore_EnforceSnapshotRetention_ConsumedBoundary(t *testing.T) {
 	for _, tt := range []struct {
 		name      string
