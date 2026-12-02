@@ -71,7 +71,7 @@ func TestReplica_ApplyNewLTXFiles_FillGapWithOverlappingCompactedFile(t *testing
 	f := mustCreateWritableDBFile(t)
 	defer func() { _ = f.Close() }()
 
-	got, err := r.applyNewLTXFiles(context.Background(), f, 150, pageSize)
+	got, err := r.applyNewLTXFiles(context.Background(), f, 150, pageSize, 0)
 	if err != nil {
 		t.Fatalf("apply new ltx files: %v", err)
 	}
@@ -115,7 +115,7 @@ func TestReplica_ApplyNewLTXFiles_LevelZeroEmptyFallsBackToCompaction(t *testing
 	f := mustCreateWritableDBFile(t)
 	defer func() { _ = f.Close() }()
 
-	got, err := r.applyNewLTXFiles(context.Background(), f, 10, pageSize)
+	got, err := r.applyNewLTXFiles(context.Background(), f, 10, pageSize, 0)
 	if err != nil {
 		t.Fatalf("apply new ltx files: %v", err)
 	}
@@ -159,7 +159,7 @@ func TestReplica_ApplyNewLTXFiles_IdleSkipsHigherLevels(t *testing.T) {
 	f := mustCreateWritableDBFile(t)
 	defer func() { _ = f.Close() }()
 
-	got, err := r.applyNewLTXFiles(context.Background(), f, 10, 4096)
+	got, err := r.applyNewLTXFiles(context.Background(), f, 10, 4096, 0)
 	if err != nil {
 		t.Fatalf("apply new ltx files: %v", err)
 	}
@@ -187,7 +187,7 @@ func TestReplica_ApplyNewLTXFiles_IteratorCloseError(t *testing.T) {
 	f := mustCreateWritableDBFile(t)
 	defer func() { _ = f.Close() }()
 
-	_, err := r.applyNewLTXFiles(context.Background(), f, 10, 4096)
+	_, err := r.applyNewLTXFiles(context.Background(), f, 10, 4096, 0)
 	if err == nil {
 		t.Fatal("expected error")
 	}
@@ -263,7 +263,7 @@ func TestReplica_ApplyLTXFile_VerifiesChecksumOnClose(t *testing.T) {
 	f := mustCreateWritableDBFile(t)
 	defer func() { _ = f.Close() }()
 
-	err := r.applyLTXFile(context.Background(), f, info, pageSize)
+	err := r.applyLTXFile(context.Background(), f, info, pageSize, 0)
 	if err == nil {
 		t.Fatal("expected checksum validation error")
 	}
@@ -556,7 +556,7 @@ func TestApplyLTXFile_ChangeCounter(t *testing.T) {
 				}
 				r := NewReplicaWithClient(nil, client)
 				for i := uint32(1); i <= 2; i++ {
-					if err := r.applyLTXFile(context.Background(), f, info, pageSize); err != nil {
+					if err := r.applyLTXFile(context.Background(), f, info, pageSize, 0); err != nil {
 						t.Fatal(err)
 					}
 					if _, err := f.ReadAt(header, 0); err != nil {
@@ -662,7 +662,7 @@ func TestApplyLTXFile_OpenConnection(t *testing.T) {
 		return io.NopCloser(bytes.NewReader(buf.Bytes())), nil
 	}
 	r := NewReplicaWithClient(nil, client)
-	if err := r.applyLTXFile(ctx, f, &ltx.FileInfo{MinTXID: 2, MaxTXID: 2}, 4096); err != nil {
+	if err := r.applyLTXFile(ctx, f, &ltx.FileInfo{MinTXID: 2, MaxTXID: 2}, 4096, 0); err != nil {
 		t.Fatal(err)
 	}
 	if err := conn.QueryRowContext(ctx, "SELECT value FROM test").Scan(&value); err != nil {
@@ -692,7 +692,7 @@ func TestApplyLTXFile_TruncatesAfterWrite(t *testing.T) {
 	f := mustCreateWritableDBFile(t)
 	defer func() { _ = f.Close() }()
 
-	if err := r.applyLTXFile(context.Background(), f, info, pageSize); err != nil {
+	if err := r.applyLTXFile(context.Background(), f, info, pageSize, 0); err != nil {
 		t.Fatalf("applyLTXFile: %v", err)
 	}
 
@@ -735,7 +735,7 @@ func TestApplyLTXFile_MultiplePages(t *testing.T) {
 	f := mustCreateWritableDBFile(t)
 	defer func() { _ = f.Close() }()
 
-	if err := r.applyLTXFile(context.Background(), f, info, pageSize); err != nil {
+	if err := r.applyLTXFile(context.Background(), f, info, pageSize, 0); err != nil {
 		t.Fatalf("applyLTXFile: %v", err)
 	}
 
@@ -1105,7 +1105,7 @@ func TestApplyLTXFile_Readers(t *testing.T) {
 		}
 		return
 	}
-	for _, mode := range []string{"drain", "timeout", "cancel", "pool", "wal", "pending", "deadline"} {
+	for _, mode := range []string{"drain", "timeout", "cancel", "pool", "wal", "pending", "deadline", "custom_timeout"} {
 		t.Run(mode, func(t *testing.T) {
 			if mode == "pool" && runtime.GOOS == "windows" {
 				t.Skip("Unix process-wide shared-lock reuse")
@@ -1211,9 +1211,15 @@ func TestApplyLTXFile_Readers(t *testing.T) {
 				applyCtx, cancelDeadline = context.WithTimeout(applyCtx, 200*time.Millisecond)
 				defer cancelDeadline()
 			}
+			var lockTimeout time.Duration
+			if mode == "custom_timeout" {
+				lockTimeout = 250 * time.Millisecond
+			}
 			done := make(chan error, 1)
 			start := time.Now()
-			go func() { done <- r.applyLTXFile(applyCtx, f, &ltx.FileInfo{MinTXID: 2, MaxTXID: 2}, 4096) }()
+			go func() {
+				done <- r.applyLTXFile(applyCtx, f, &ltx.FileInfo{MinTXID: 2, MaxTXID: 2}, 4096, lockTimeout)
+			}()
 			time.Sleep(100 * time.Millisecond)
 			if mode == "drain" {
 				request("read", 0, 0)
@@ -1275,10 +1281,10 @@ func TestApplyLTXFile_Readers(t *testing.T) {
 				t.Fatalf("apply error=%v, want %v", applyErr, want)
 			}
 			elapsed := time.Since(start)
-			if (mode == "cancel" || mode == "deadline") && elapsed > time.Second {
-				t.Fatalf("cancellation took %s", elapsed)
+			if (mode == "cancel" || mode == "deadline" || mode == "custom_timeout") && elapsed > time.Second {
+				t.Fatalf("cancellation/custom timeout took %s", elapsed)
 			}
-			if mode != "cancel" && mode != "deadline" && (elapsed < 4*time.Second || elapsed > 7*time.Second) {
+			if mode != "cancel" && mode != "deadline" && mode != "custom_timeout" && (elapsed < 4*time.Second || elapsed > 7*time.Second) {
 				t.Fatalf("lock timeout took %s", elapsed)
 			}
 			if mode == "pending" {
@@ -1291,7 +1297,7 @@ func TestApplyLTXFile_Readers(t *testing.T) {
 			request("begin", 0, 0)
 			request("end", 0, 0)
 			if mode != "wal" {
-				if err := r.applyLTXFile(ctx, f, &ltx.FileInfo{MinTXID: 2, MaxTXID: 2}, 4096); err != nil {
+				if err := r.applyLTXFile(ctx, f, &ltx.FileInfo{MinTXID: 2, MaxTXID: 2}, 4096, 0); err != nil {
 					t.Fatalf("retry after releasing readers: %v", err)
 				}
 				request("read", 0, 1)
@@ -1315,7 +1321,7 @@ func TestReplica_Follow_ApplyError(t *testing.T) {
 	r := NewReplicaWithClient(nil, client)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if err := r.follow(ctx, f.Name(), 1, time.Millisecond); !errors.Is(err, want) {
+	if err := r.follow(ctx, f.Name(), 1, time.Millisecond, 0); !errors.Is(err, want) {
 		t.Fatalf("follow error=%v, want %v", err, want)
 	}
 }
@@ -1376,7 +1382,7 @@ func TestReplica_Follow_PartialProgressPersisted(t *testing.T) {
 				}
 				return nil, applyErr
 			}
-			err := NewReplicaWithClient(nil, client).follow(ctx, dbPath, 1, time.Millisecond)
+			err := NewReplicaWithClient(nil, client).follow(ctx, dbPath, 1, time.Millisecond, 0)
 			switch {
 			case !tt.cancelOnOpen && !errors.Is(err, applyErr):
 				t.Fatalf("follow error = %v, want %v", err, applyErr)
@@ -1427,7 +1433,7 @@ func TestReplica_Follow_GapFillPartialProgress(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
-			if err := NewReplicaWithClient(nil, client).follow(ctx, dbPath, 1, time.Millisecond); !errors.Is(err, closeErr) {
+			if err := NewReplicaWithClient(nil, client).follow(ctx, dbPath, 1, time.Millisecond, 0); !errors.Is(err, closeErr) {
 				t.Fatalf("follow error = %v, want %v", err, closeErr)
 			}
 			if got, err := ReadTXIDFile(dbPath); err != nil || got != 3 {
@@ -1480,7 +1486,7 @@ func TestApplyLTXFile_CorruptOrTruncatedLeavesDBUntouched(t *testing.T) {
 			}
 
 			r := NewReplicaWithClient(nil, client)
-			if err := r.applyLTXFile(t.Context(), f, &ltx.FileInfo{Level: 0, MinTXID: 2, MaxTXID: 2}, pageSize); err == nil {
+			if err := r.applyLTXFile(t.Context(), f, &ltx.FileInfo{Level: 0, MinTXID: 2, MaxTXID: 2}, pageSize, 0); err == nil {
 				t.Fatal("expected error applying invalid LTX file")
 			}
 
@@ -1525,7 +1531,7 @@ func TestReplica_Follow_NormalizesWALHeaderOnResume(t *testing.T) {
 		return ltx.NewFileInfoSliceIterator(nil), nil
 	}
 
-	if err := NewReplicaWithClient(nil, client).follow(ctx, dbPath, 1, time.Millisecond); err != nil {
+	if err := NewReplicaWithClient(nil, client).follow(ctx, dbPath, 1, time.Millisecond, 0); err != nil {
 		t.Fatalf("follow error = %v, want nil", err)
 	}
 
