@@ -75,6 +75,59 @@ func TestRestoreCommand_FollowIntervalFlag(t *testing.T) {
 	}
 }
 
+func TestRestoreCommand_FollowLockTimeoutFlag(t *testing.T) {
+	tests := []struct {
+		name    string
+		args    []string
+		wantVal time.Duration
+		wantErr bool
+	}{
+		{
+			name:    "Default",
+			args:    []string{"/tmp/db"},
+			wantVal: litestream.DefaultFollowLockTimeout,
+		},
+		{
+			name:    "CustomValue",
+			args:    []string{"-follow-lock-timeout", "500ms", "/tmp/db"},
+			wantVal: 500 * time.Millisecond,
+		},
+		{
+			name:    "LongerTimeout",
+			args:    []string{"-follow-lock-timeout", "30s", "/tmp/db"},
+			wantVal: 30 * time.Second,
+		},
+		{
+			name:    "InvalidDuration",
+			args:    []string{"-follow-lock-timeout", "notaduration", "/tmp/db"},
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opt := litestream.NewRestoreOptions()
+			fs := flag.NewFlagSet("test", flag.ContinueOnError)
+			fs.DurationVar(&opt.FollowLockTimeout, "follow-lock-timeout", opt.FollowLockTimeout, "maximum wait for database locks in follow mode")
+
+			err := fs.Parse(tt.args)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if opt.FollowLockTimeout != tt.wantVal {
+				t.Fatalf("FollowLockTimeout=%v, want %v", opt.FollowLockTimeout, tt.wantVal)
+			}
+		})
+	}
+}
+
 func TestRestoreCommand_RunMissingOutputPathForReplicaURL(t *testing.T) {
 	cmd := &RestoreCommand{}
 	err := cmd.Run(context.Background(), []string{"s3://bucket/prefix"})

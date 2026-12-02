@@ -13,46 +13,43 @@ import (
 )
 
 const (
-	sqlitePendingByte = 0x40000000
-	sqliteSharedFirst = sqlitePendingByte + 2
-	sqliteSharedSize  = 510
+	sqlitePendingByte      = 0x40000000
+	sqliteSharedFirst      = sqlitePendingByte + 2
+	sqliteSharedSize       = 510
+	sqliteLockPollInterval = 10 * time.Millisecond
 )
 
+// LockFileExclusive acquires SQLite's PENDING and SHARED-range exclusive byte
+// locks on f, polling until the locks are acquired or ctx is done.
 func LockFileExclusive(ctx context.Context, f *os.File) error {
-	deadline := time.Now().Add(5 * time.Second)
-	var ticker *time.Ticker
 	fd := int(f.Fd())
 	for _, region := range []struct{ start, size int64 }{{sqlitePendingByte, 1}, {sqliteSharedFirst, sqliteSharedSize}} {
 		for {
-			err := ctx.Err()
-			if err == nil {
-				err = setFcntlLock(fd, unix.F_WRLCK, region.start, region.size)
+			if err := ctx.Err(); err != nil {
+				return lockRegionError(fd, region.start, region.size, err)
 			}
+			err := setFcntlLock(fd, unix.F_WRLCK, region.start, region.size)
 			if err == nil {
 				break
 			}
-			if errors.Is(err, unix.EACCES) || errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EINTR) {
-				if ticker == nil {
-					var cancel context.CancelFunc
-					ctx, cancel = context.WithDeadline(ctx, deadline)
-					defer cancel()
-					ticker = time.NewTicker(10 * time.Millisecond)
-					defer ticker.Stop()
-				}
-				select {
-				case <-ctx.Done():
-					err = ctx.Err()
-				case <-ticker.C:
-					continue
-				}
+			if !errors.Is(err, unix.EACCES) && !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.EINTR) {
+				return lockRegionError(fd, region.start, region.size, err)
 			}
-			if region.start == sqliteSharedFirst {
-				err = errors.Join(err, setFcntlLock(fd, unix.F_UNLCK, sqlitePendingByte, 1))
+			select {
+			case <-ctx.Done():
+				return lockRegionError(fd, region.start, region.size, ctx.Err())
+			case <-time.After(sqliteLockPollInterval):
 			}
-			return fmt.Errorf("lock database byte range %d..%d: %w", region.start, region.start+region.size-1, err)
 		}
 	}
 	return nil
+}
+
+func lockRegionError(fd int, start, size int64, err error) error {
+	if start == sqliteSharedFirst {
+		err = errors.Join(err, setFcntlLock(fd, unix.F_UNLCK, sqlitePendingByte, 1))
+	}
+	return fmt.Errorf("lock database byte range %d..%d: %w", start, start+size-1, err)
 }
 
 func UnlockFile(f *os.File) error {
