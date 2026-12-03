@@ -2,9 +2,12 @@ package main_test
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	main "github.com/benbjohnson/litestream/cmd/litestream"
 )
@@ -174,6 +177,14 @@ func TestReplicateCommand_ParseFlags_FlagPositioning(t *testing.T) {
 	})
 }
 
+func TestReplicateCommand_ParseFlags_EmptyDatabasePath(t *testing.T) {
+	cmd := main.NewReplicateCommand()
+	err := cmd.ParseFlags(t.Context(), []string{"", "file:///tmp/replica"})
+	if err == nil || err.Error() != "database path cannot be empty" {
+		t.Fatalf("expected an empty database path error, got %v", err)
+	}
+}
+
 func TestReplicateCommand_ParseFlags_LogLevel(t *testing.T) {
 	t.Run("LogLevelWithCLIArgs", func(t *testing.T) {
 		cmd := main.NewReplicateCommand()
@@ -273,6 +284,97 @@ func TestReplicateCommand_ParseFlags_LogLevel(t *testing.T) {
 		}
 		if cmd.Config.Logging.Level != "debug" {
 			t.Errorf("expected config log level to be %q, got %q", "debug", cmd.Config.Logging.Level)
+		}
+	})
+}
+
+func TestReplicateCommand_Run_PathIsDirectory(t *testing.T) {
+	// run parses args and runs the replicate command, closing it at the end
+	// of the test if it started.
+	run := func(t *testing.T, args ...string) error {
+		t.Helper()
+		cmd := main.NewReplicateCommand()
+		if err := cmd.ParseFlags(context.Background(), args); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if err := cmd.Run(context.Background()); err != nil {
+			return err
+		}
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := cmd.Close(ctx); err != nil {
+				t.Errorf("close: %v", err)
+			}
+		})
+		return nil
+	}
+
+	writeConfig := func(t *testing.T, dbPath string) string {
+		t.Helper()
+		dir := t.TempDir()
+		configPath := filepath.Join(dir, "litestream.yml")
+		config := fmt.Sprintf("dbs:\n  - path: %q\n    replica:\n      type: file\n      path: %q\n", dbPath, filepath.Join(dir, "replica"))
+		if err := os.WriteFile(configPath, []byte(config), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return configPath
+	}
+
+	expectDirectoryError := func(t *testing.T, err error, dbPath string) {
+		t.Helper()
+		if err == nil {
+			t.Fatal("expected error when the database path is a directory")
+		}
+		if !strings.Contains(err.Error(), "database path is a directory, not a SQLite database file") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.Contains(err.Error(), dbPath) {
+			t.Fatalf("expected error to contain path %s, got %v", dbPath, err)
+		}
+	}
+
+	t.Run("ConfigPathIsDirectory", func(t *testing.T) {
+		dbPath := t.TempDir()
+		err := run(t, "-config", writeConfig(t, dbPath))
+		expectDirectoryError(t, err, dbPath)
+	})
+
+	t.Run("CLIPathIsDirectory", func(t *testing.T) {
+		dbPath := t.TempDir()
+		replicaURL := "file://" + filepath.ToSlash(filepath.Join(t.TempDir(), "replica"))
+		err := run(t, dbPath, replicaURL)
+		expectDirectoryError(t, err, dbPath)
+	})
+
+	t.Run("MCPEnabled", func(t *testing.T) {
+		dbPath := t.TempDir()
+		cmd := main.NewReplicateCommand()
+		if err := cmd.ParseFlags(t.Context(), []string{"-config", writeConfig(t, dbPath)}); err != nil {
+			t.Fatal(err)
+		}
+		cmd.Config.MCPAddr = "127.0.0.1:0"
+		expectDirectoryError(t, cmd.Run(t.Context()), dbPath)
+		if cmd.MCP != nil {
+			t.Fatal("initialized MCP with an invalid database path")
+		}
+		if err := cmd.Close(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("ExistingFile", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "db.sqlite")
+		createWALSQLiteDB(t, dbPath, "x")
+		if err := run(t, "-config", writeConfig(t, dbPath)); err != nil {
+			t.Fatalf("unexpected error for an existing database file: %v", err)
+		}
+	})
+
+	t.Run("NonexistentPath", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "db.sqlite")
+		if err := run(t, "-config", writeConfig(t, dbPath)); err != nil {
+			t.Fatalf("unexpected error for a database that does not exist yet: %v", err)
 		}
 	})
 }
