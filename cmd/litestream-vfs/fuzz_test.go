@@ -1,5 +1,4 @@
 //go:build vfs
-// +build vfs
 
 package main_test
 
@@ -70,7 +69,7 @@ func runVFSFuzzWorkload(tb testing.TB, corpus []byte) {
 	}
 
 	// Deterministic seed data so we have plenty of rows/pages to hydrate.
-	for i := 0; i < 128; i++ {
+	for i := range 128 {
 		payload := fmt.Sprintf("row-%03d-%s", i, strings.Repeat("x", (i%17)+8))
 		if _, err := primary.Exec("INSERT INTO fuzz (value, grp) VALUES (?, ?)", payload, i%11); err != nil {
 			tb.Fatalf("seed insert: %v", err)

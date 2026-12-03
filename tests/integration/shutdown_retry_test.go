@@ -172,7 +172,7 @@ dbs:
 	if err != nil {
 		t.Fatalf("Failed to reopen database: %v", err)
 	}
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		if _, err := sqlDB.Exec("INSERT INTO test (data) VALUES (?)", fmt.Sprintf("data-%d", i)); err != nil {
 			t.Fatalf("Failed to insert data: %v", err)
 		}

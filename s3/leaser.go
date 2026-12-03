@@ -113,8 +113,7 @@ func (l *Leaser) AcquireLease(ctx context.Context) (*litestream.Lease, error) {
 
 	newETag, err := l.writeLease(ctx, newLease, etag)
 	if err != nil {
-		var leaseErr *litestream.LeaseExistsError
-		if errors.As(err, &leaseErr) {
+		if _, ok := errors.AsType[*litestream.LeaseExistsError](err); ok {
 			if current, _, readErr := l.readLease(ctx); readErr == nil && current != nil {
 				return nil, &litestream.LeaseExistsError{
 					Owner:     current.Owner,
@@ -151,8 +150,7 @@ func (l *Leaser) RenewLease(ctx context.Context, lease *litestream.Lease) (*lite
 
 	newETag, err := l.writeLease(ctx, newLease, lease.ETag)
 	if err != nil {
-		var leaseErr *litestream.LeaseExistsError
-		if errors.As(err, &leaseErr) {
+		if _, ok := errors.AsType[*litestream.LeaseExistsError](err); ok {
 			return nil, litestream.ErrLeaseNotHeld
 		}
 		return nil, err
@@ -266,14 +264,12 @@ func (l *Leaser) writeLease(ctx context.Context, lease *litestream.Lease, etag s
 }
 
 func isPreconditionFailed(err error) bool {
-	var apiErr smithy.APIError
-	if errors.As(err, &apiErr) {
+	if apiErr, ok := errors.AsType[smithy.APIError](err); ok {
 		code := apiErr.ErrorCode()
 		return code == "PreconditionFailed" || code == "412"
 	}
 
-	var respErr *smithy.OperationError
-	if errors.As(err, &respErr) {
+	if respErr, ok := errors.AsType[*smithy.OperationError](err); ok {
 		if httpErr, ok := respErr.Err.(interface{ HTTPStatusCode() int }); ok {
 			return httpErr.HTTPStatusCode() == 412
 		}
@@ -283,19 +279,16 @@ func isPreconditionFailed(err error) bool {
 }
 
 func isNotFoundError(err error) bool {
-	var apiErr smithy.APIError
-	if errors.As(err, &apiErr) {
+	if apiErr, ok := errors.AsType[smithy.APIError](err); ok {
 		code := apiErr.ErrorCode()
 		return code == "NoSuchKey" || code == "NotFound" || code == "404"
 	}
 
-	var noSuchKey *types.NoSuchKey
-	if errors.As(err, &noSuchKey) {
+	if _, ok := errors.AsType[*types.NoSuchKey](err); ok {
 		return true
 	}
 
-	var respErr *smithy.OperationError
-	if errors.As(err, &respErr) {
+	if respErr, ok := errors.AsType[*smithy.OperationError](err); ok {
 		if httpErr, ok := respErr.Err.(interface{ HTTPStatusCode() int }); ok {
 			return httpErr.HTTPStatusCode() == 404
 		}

@@ -116,8 +116,7 @@ func (r *Replica) Start(ctx context.Context) error {
 	ctx, r.cancel = context.WithCancel(ctx)
 
 	// Start goroutine to replicate data.
-	r.wg.Add(1)
-	go func() { defer r.wg.Done(); r.monitor(ctx) }()
+	r.wg.Go(func() { ; r.monitor(ctx) })
 
 	return nil
 }
@@ -459,8 +458,7 @@ func (r *Replica) monitor(ctx context.Context) {
 				}
 
 				// Check for LTX errors and include recovery hints
-				var ltxErr *LTXError
-				if errors.As(err, &ltxErr) {
+				if ltxErr, ok := errors.AsType[*LTXError](err); ok {
 					// Log with rate limiting to avoid log spam during persistent errors.
 					if time.Since(lastLogTime) >= SyncErrorLogInterval {
 						if ltxErr.Hint != "" {

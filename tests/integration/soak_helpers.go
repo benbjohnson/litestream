@@ -352,8 +352,8 @@ func GetS3StorageSize(t *testing.T, s3URL string) int64 {
 	}
 
 	output := combinedOutput(stdoutBuf, stderrBuf)
-	lines := strings.Split(output, "\n")
-	for _, line := range lines {
+	lines := strings.SplitSeq(output, "\n")
+	for line := range lines {
 		if strings.Contains(line, "Total Size:") {
 			var size int64
 			fmt.Sscanf(line, "Total Size: %d", &size)
@@ -678,10 +678,7 @@ func printProgress(t *testing.T, elapsed, total time.Duration, errorStats ErrorS
 		pct = 0
 	}
 
-	remaining := total - elapsed
-	if remaining < 0 {
-		remaining = 0
-	}
+	remaining := max(total-elapsed, 0)
 
 	// Progress bar
 	barWidth := 40
@@ -826,10 +823,7 @@ func MonitorSoakTest(t *testing.T, db *TestDB, ctx context.Context, info *TestIn
 				refresh()
 			}
 
-			elapsed := time.Since(info.StartTime)
-			if elapsed < 0 {
-				elapsed = 0
-			}
+			elapsed := max(time.Since(info.StartTime), 0)
 
 			errorStats := getErrorStats(db)
 

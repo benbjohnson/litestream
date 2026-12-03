@@ -139,7 +139,7 @@ func CreateDatabaseWithData(t *testing.T, dbPath string, rowCount int) error {
 		return fmt.Errorf("prepare statement: %w", err)
 	}
 
-	for i := 0; i < rowCount; i++ {
+	for i := range rowCount {
 		if _, err := stmt.Exec(fmt.Sprintf("test data %d", i)); err != nil {
 			tx.Rollback()
 			return fmt.Errorf("insert row %d: %w", i, err)
@@ -282,10 +282,8 @@ func StartContinuousWrites(ctx context.Context, t *testing.T, dbPath string, wri
 
 	ctx, cancel := context.WithCancel(ctx)
 	wg := &sync.WaitGroup{}
-	wg.Add(1)
 
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		defer sqlDB.Close()
 
 		ticker := time.NewTicker(time.Second / time.Duration(writesPerSec))
@@ -305,7 +303,7 @@ func StartContinuousWrites(ctx context.Context, t *testing.T, dbPath string, wri
 				}
 			}
 		}
-	}()
+	})
 
 	return wg, cancel, nil
 }
@@ -318,7 +316,7 @@ func CreateMultipleDatabasesConcurrently(t *testing.T, dirPath string, count int
 	var mu sync.Mutex
 	paths := make([]string, 0, count)
 
-	for i := 0; i < count; i++ {
+	for i := range count {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()

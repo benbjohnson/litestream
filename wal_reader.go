@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 
 	"github.com/benbjohnson/litestream/internal"
 )
@@ -247,9 +248,7 @@ func (r *WALReader) pageMap(ctx context.Context, maxBytes, endOffset int64) (m m
 
 		// For commit records, transfer offsets to full map and update db size.
 		if fcommit != 0 {
-			for pgno, offset := range txMap {
-				m[pgno] = offset
-			}
+			maps.Copy(m, txMap)
 			txMap = make(map[uint32]int64)
 			commit = fcommit
 

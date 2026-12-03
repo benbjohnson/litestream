@@ -192,7 +192,6 @@ func (s *Store) Open(ctx context.Context) error {
 	initGroup, initCtx := errgroup.WithContext(ctx)
 	initGroup.SetLimit(50)
 	for _, db := range s.dbs {
-		db := db
 		initGroup.Go(func() error {
 			select {
 			case <-initCtx.Done():
@@ -215,7 +214,6 @@ func (s *Store) Open(ctx context.Context) error {
 	openGroup, openCtx := errgroup.WithContext(ctx)
 	openGroup.SetLimit(50)
 	for _, db := range s.dbs {
-		db := db
 		openGroup.Go(func() error {
 			select {
 			case <-openCtx.Done():
@@ -233,32 +231,25 @@ func (s *Store) Open(ctx context.Context) error {
 	if s.CompactionMonitorEnabled {
 		// Start compaction monitors for all levels except L0.
 		for _, lvl := range s.levels {
-			lvl := lvl
 			if lvl.Level == 0 {
 				continue
 			}
 
-			s.wg.Add(1)
-			go func() {
-				defer s.wg.Done()
+			s.wg.Go(func() {
 				s.monitorCompactionLevel(s.ctx, lvl)
-			}()
+			})
 		}
 
 		// Start snapshot monitor for snapshots.
-		s.wg.Add(1)
-		go func() {
-			defer s.wg.Done()
+		s.wg.Go(func() {
 			s.monitorCompactionLevel(s.ctx, s.SnapshotLevel())
-		}()
+		})
 	}
 
 	if s.L0Retention > 0 && s.L0RetentionCheckInterval > 0 {
-		s.wg.Add(1)
-		go func() {
-			defer s.wg.Done()
+		s.wg.Go(func() {
 			s.monitorL0Retention(s.ctx)
-		}()
+		})
 	}
 
 	// Start heartbeat monitor if any database has heartbeat configured.
@@ -266,11 +257,9 @@ func (s *Store) Open(ctx context.Context) error {
 
 	// Start validation monitor if configured.
 	if s.ValidationInterval > 0 {
-		s.wg.Add(1)
-		go func() {
-			defer s.wg.Done()
+		s.wg.Go(func() {
 			s.monitorValidation(s.ctx)
-		}()
+		})
 	}
 
 	return nil
@@ -702,11 +691,9 @@ func (s *Store) startHeartbeatMonitorIfNeeded() {
 	}
 
 	s.heartbeatMonitorRunning = true
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
+	s.wg.Go(func() {
 		s.monitorHeartbeats(s.ctx)
-	}()
+	})
 }
 
 // hasHeartbeatConfigLocked returns true if heartbeat is configured on the Store.

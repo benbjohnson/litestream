@@ -99,7 +99,7 @@ func TestS3AccessPointLocalStack(t *testing.T) {
 func newMinioS3Client(t *testing.T, endpoint string, forcePathStyle bool) *awss3.Client {
 	t.Helper()
 
-	resolver := aws.EndpointResolverWithOptionsFunc(func(service, region string, options ...interface{}) (aws.Endpoint, error) {
+	resolver := aws.EndpointResolverWithOptionsFunc(func(service, region string, options ...any) (aws.Endpoint, error) {
 		return aws.Endpoint{
 			PartitionID:       "aws",
 			URL:               endpoint,

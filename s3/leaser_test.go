@@ -505,7 +505,7 @@ func TestLeaser_ConcurrentAcquisition(t *testing.T) {
 	var successCount atomic.Int32
 	var failCount atomic.Int32
 
-	for i := 0; i < numClients; i++ {
+	for i := range numClients {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()

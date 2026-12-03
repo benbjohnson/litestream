@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -1763,7 +1764,6 @@ func (itr *fileIterator) fetchMetadataBatch(keys []string) error {
 	g, ctx := errgroup.WithContext(itr.ctx)
 
 	for _, key := range keys {
-		key := key // capture for goroutine
 
 		g.Go(func() error {
 			// Acquire semaphore slot (blocking with context cancellation)
@@ -1809,9 +1809,7 @@ func (itr *fileIterator) fetchMetadataBatch(keys []string) error {
 	}
 
 	// Merge results into cache
-	for k, v := range results {
-		itr.metadataCache[k] = v
-	}
+	maps.Copy(itr.metadataCache, results)
 	return nil
 }
 
@@ -2036,8 +2034,7 @@ var (
 )
 
 func isNotExists(err error) bool {
-	var apiErr smithy.APIError
-	if errors.As(err, &apiErr) {
+	if apiErr, ok := errors.AsType[smithy.APIError](err); ok {
 		return apiErr.ErrorCode() == "NoSuchKey"
 	}
 	return false
@@ -2066,7 +2063,7 @@ func parseS3DebugEnv() aws.ClientLogMode {
 	}
 
 	var logMode aws.ClientLogMode
-	for _, mode := range strings.Split(v, ",") {
+	for mode := range strings.SplitSeq(v, ",") {
 		switch strings.ToLower(strings.TrimSpace(mode)) {
 		case "signing":
 			logMode |= aws.LogSigning

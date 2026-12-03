@@ -152,7 +152,7 @@ func TestVFSFile_PendingIndexRace(t *testing.T) {
 	}()
 
 	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
+	for i := range 8 {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
@@ -181,8 +181,7 @@ func TestVFSFileMonitorStopsOnCancel(t *testing.T) {
 	f := &VFSFile{client: client, logger: slog.Default(), PollInterval: 5 * time.Millisecond}
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() { defer wg.Done(); f.monitorReplicaClient(ctx) }()
+	wg.Go(func() { ; f.monitorReplicaClient(ctx) })
 
 	deadline := time.Now().Add(200 * time.Millisecond)
 	for time.Now().Before(deadline) {
@@ -237,7 +236,7 @@ func TestVFSFile_IndexMemoryDoesNotGrowUnbounded(t *testing.T) {
 		t.Fatalf("open vfs file: %v", err)
 	}
 
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		pgno := uint32(i%pageLimit) + 2
 		client.addFixture(t, buildLTXFixtureWithPages(t, ltx.TXID(i+2), 4096, []uint32{pgno}, byte('b'+byte(i%26))))
 		if err := f.pollReplicaClient(context.Background()); err != nil {
@@ -409,7 +408,6 @@ func TestVFSFile_HeaderForcesDeleteJournal(t *testing.T) {
 func TestVFSFile_ReadAtLockPageBoundary(t *testing.T) {
 	pageSizes := []uint32{512, 1024, 2048, 4096, 8192, 16384, 32768, 65536}
 	for _, pageSize := range pageSizes {
-		pageSize := pageSize
 		t.Run(fmt.Sprintf("page_%d", pageSize), func(t *testing.T) {
 			client := newMockReplicaClient()
 			lockPgno := ltx.LockPgno(pageSize)
@@ -462,12 +460,9 @@ func TestVFS_TempFileLifecycleStress(t *testing.T) {
 
 	var wg sync.WaitGroup
 	errCh := make(chan error, workers)
-	for w := 0; w < workers; w++ {
-		w := w
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := 0; i < iterations; i++ {
+	for w := range workers {
+		wg.Go(func() {
+			for i := range iterations {
 				name := fmt.Sprintf("temp-%02d-%02d.db", w, i)
 				flags := sqlite3vfs.OpenTempDB | sqlite3vfs.OpenReadWrite | sqlite3vfs.OpenCreate
 				deleteOnClose := (w+i)%2 == 0
@@ -519,7 +514,7 @@ func TestVFS_TempFileLifecycleStress(t *testing.T) {
 					}
 				}
 			}
-		}()
+		})
 	}
 
 	wg.Wait()

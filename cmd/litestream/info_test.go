@@ -12,11 +12,11 @@ import (
 	"github.com/benbjohnson/litestream/internal/testingutil"
 )
 
-var testSocketCounter uint64
+var testSocketCounter atomic.Uint64
 
 func testSocketPath(t *testing.T) string {
 	t.Helper()
-	n := atomic.AddUint64(&testSocketCounter, 1)
+	n := testSocketCounter.Add(1)
 	path := fmt.Sprintf("/tmp/ls-cmd-test-%d.sock", n)
 	t.Cleanup(func() { os.Remove(path) })
 	return path

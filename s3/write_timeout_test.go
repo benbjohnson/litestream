@@ -32,7 +32,7 @@ func (c *deadlineTestConn) Write(p []byte) (int, error) {
 func TestS3WriteTimeoutRefreshesEachWrite(t *testing.T) {
 	underlying := &deadlineTestConn{}
 	conn := &writeTimeoutConn{Conn: underlying}
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		before := time.Now()
 		n, err := conn.Write([]byte("part"))
 		after := time.Now()

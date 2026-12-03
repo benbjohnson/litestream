@@ -115,10 +115,7 @@ func FetchLTXHeader(ctx context.Context, client ReplicaClient, info *ltx.FileInf
 // If the fetch was smaller than the actual page index, another call is made to fetch the rest.
 func fetchPageIndexData(ctx context.Context, client ReplicaClient, info *ltx.FileInfo) (io.ReadCloser, error) {
 	// Fetch the end of the file to get the page index.
-	offset := info.Size - DefaultEstimatedPageIndexSize
-	if offset < 0 {
-		offset = 0
-	}
+	offset := max(info.Size-DefaultEstimatedPageIndexSize, 0)
 
 	f, err := client.OpenLTXFile(ctx, info.Level, info.MinTXID, info.MaxTXID, offset, 0)
 	if err != nil {

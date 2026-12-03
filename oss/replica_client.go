@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/url"
 	"os"
 	"regexp"
@@ -186,8 +187,8 @@ func (c *ReplicaClient) initWithPrefix(ctx context.Context) (string, error) {
 
 func (c *ReplicaClient) listKeys(ctx context.Context, prefix string, maxKeys int32, fn func(key string) bool) error {
 	req := &oss.ListObjectsV2Request{
-		Bucket: oss.Ptr(c.Bucket),
-		Prefix: oss.Ptr(prefix),
+		Bucket: new(c.Bucket),
+		Prefix: new(prefix),
 	}
 	if maxKeys > 0 {
 		req.MaxKeys = maxKeys
@@ -236,17 +237,17 @@ func (c *ReplicaClient) OpenLTXFile(ctx context.Context, level int, minTXID, max
 	key := internal.LTXObjectKey(pathPrefix, level, filename)
 
 	request := &oss.GetObjectRequest{
-		Bucket: oss.Ptr(c.Bucket),
-		Key:    oss.Ptr(key),
+		Bucket: new(c.Bucket),
+		Key:    new(key),
 	}
 
 	// Set range header if offset is specified
 	if size > 0 {
-		request.RangeBehavior = oss.Ptr("standard")
-		request.Range = oss.Ptr(fmt.Sprintf("bytes=%d-%d", offset, offset+size-1))
+		request.RangeBehavior = new("standard")
+		request.Range = new(fmt.Sprintf("bytes=%d-%d", offset, offset+size-1))
 	} else if offset > 0 {
-		request.RangeBehavior = oss.Ptr("standard")
-		request.Range = oss.Ptr(fmt.Sprintf("bytes=%d-", offset))
+		request.RangeBehavior = new("standard")
+		request.Range = new(fmt.Sprintf("bytes=%d-", offset))
 	}
 
 	result, err := c.client.GetObject(ctx, request)
@@ -295,8 +296,8 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 
 	// Use uploader for automatic multipart handling (files >5GB)
 	result, err := c.uploader.UploadFrom(ctx, &oss.PutObjectRequest{
-		Bucket:   oss.Ptr(c.Bucket),
-		Key:      oss.Ptr(key),
+		Bucket:   new(c.Bucket),
+		Key:      new(key),
 		Metadata: metadata,
 	}, rc)
 	if err != nil {
@@ -339,7 +340,7 @@ func (c *ReplicaClient) DeleteLTXFiles(ctx context.Context, a []*ltx.FileInfo) e
 	for _, info := range a {
 		filename := ltx.FormatFilename(info.MinTXID, info.MaxTXID)
 		key := internal.LTXObjectKey(pathPrefix, info.Level, filename)
-		objects = append(objects, oss.DeleteObject{Key: oss.Ptr(key)})
+		objects = append(objects, oss.DeleteObject{Key: new(key)})
 
 		c.logger.Debug("deleting ltx file", "level", info.Level, "minTXID", info.MinTXID, "maxTXID", info.MaxTXID, "key", key)
 	}
@@ -350,7 +351,7 @@ func (c *ReplicaClient) DeleteLTXFiles(ctx context.Context, a []*ltx.FileInfo) e
 		batch := objects[:n]
 
 		request := &oss.DeleteMultipleObjectsRequest{
-			Bucket:  oss.Ptr(c.Bucket),
+			Bucket:  new(c.Bucket),
 			Objects: batch,
 		}
 
@@ -383,7 +384,7 @@ func (c *ReplicaClient) DeleteAll(ctx context.Context) error {
 	}
 	objects := make([]oss.DeleteObject, len(keys))
 	for i, key := range keys {
-		objects[i] = oss.DeleteObject{Key: oss.Ptr(key)}
+		objects[i] = oss.DeleteObject{Key: new(key)}
 	}
 
 	// Delete all collected objects in batches
@@ -392,7 +393,7 @@ func (c *ReplicaClient) DeleteAll(ctx context.Context) error {
 		batch := objects[:n]
 
 		request := &oss.DeleteMultipleObjectsRequest{
-			Bucket:  oss.Ptr(c.Bucket),
+			Bucket:  new(c.Bucket),
 			Objects: batch,
 		}
 
@@ -476,7 +477,6 @@ func (itr *fileIterator) fetchMetadataBatch(keys []string) error {
 	g, ctx := errgroup.WithContext(itr.ctx)
 
 	for _, key := range keys {
-		key := key // capture for goroutine
 
 		g.Go(func() error {
 			// Acquire semaphore slot (blocking with context cancellation)
@@ -486,8 +486,8 @@ func (itr *fileIterator) fetchMetadataBatch(keys []string) error {
 			defer sem.Release(1)
 
 			head, err := itr.client.client.HeadObject(ctx, &oss.HeadObjectRequest{
-				Bucket: oss.Ptr(itr.client.Bucket),
-				Key:    oss.Ptr(key),
+				Bucket: new(itr.client.Bucket),
+				Key:    new(key),
 			})
 			if err != nil {
 				// Non-fatal: file might not have metadata, use LastModified
@@ -512,9 +512,7 @@ func (itr *fileIterator) fetchMetadataBatch(keys []string) error {
 	}
 
 	// Merge results into cache
-	for k, v := range results {
-		itr.metadataCache[k] = v
-	}
+	maps.Copy(itr.metadataCache, results)
 	return nil
 }
 
@@ -528,8 +526,8 @@ func (itr *fileIterator) initPaginator() {
 	// Create paginator for listing objects with level prefix
 	itr.prefix = internal.LTXObjectKey(itr.pathPrefix, itr.level, "")
 	itr.paginator = itr.client.client.NewListObjectsV2Paginator(&oss.ListObjectsV2Request{
-		Bucket: oss.Ptr(itr.client.Bucket),
-		Prefix: oss.Ptr(itr.prefix),
+		Bucket: new(itr.client.Bucket),
+		Prefix: new(itr.prefix),
 	})
 }
 
@@ -714,8 +712,7 @@ var (
 )
 
 func isNotExists(err error) bool {
-	var serviceErr *oss.ServiceError
-	if errors.As(err, &serviceErr) {
+	if serviceErr, ok := errors.AsType[*oss.ServiceError](err); ok {
 		return serviceErr.Code == "NoSuchKey"
 	}
 	return false

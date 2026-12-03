@@ -1465,7 +1465,7 @@ func TestMarshalDeleteObjects_EdgeCases(t *testing.T) {
 	t.Run("LargeBatch", func(t *testing.T) {
 		const count = 1000
 		objects := make([]types.ObjectIdentifier, count)
-		for i := 0; i < count; i++ {
+		for i := range count {
 			objects[i] = types.ObjectIdentifier{
 				Key: aws.String(string(rune('a' + (i % 26)))),
 			}
@@ -3011,7 +3011,7 @@ func TestTransportRetryer_SurvivesSustainedFailures(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	for i := 0; i < 200; i++ {
+	for i := range 200 {
 		release, err := retryer.GetRetryToken(ctx, io.ErrUnexpectedEOF)
 		if err != nil {
 			t.Fatalf("retry token denied after %d consecutive transport failures: %v", i, err)
@@ -3041,7 +3041,7 @@ func TestReplicaClient_RetryerSurvivesSustainedFailures(t *testing.T) {
 	}
 
 	retryer := client.s3.Options().Retryer
-	for i := 0; i < 200; i++ {
+	for i := range 200 {
 		release, err := retryer.GetRetryToken(ctx, io.ErrUnexpectedEOF)
 		if err != nil {
 			t.Fatalf("configured client denied retry token after %d consecutive failures: %v", i, err)
@@ -3623,8 +3623,7 @@ func TestReplicaClient_TLSConfigAndCAFile(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected TLS verification error without CA or TLSConfig, got nil")
 		}
-		var unknownAuthErr x509.UnknownAuthorityError
-		if !errors.As(err, &unknownAuthErr) {
+		if _, ok := errors.AsType[x509.UnknownAuthorityError](err); !ok {
 			t.Errorf("expected x509.UnknownAuthorityError, got %T: %v", err, err)
 		}
 	})
@@ -3851,8 +3850,7 @@ func TestReplicaClient_TLSConfigDoesNotLeakToSTS(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected STS TLS verification failure, got nil")
 	}
-	var unknownAuthErr x509.UnknownAuthorityError
-	if !errors.As(err, &unknownAuthErr) {
+	if _, ok := errors.AsType[x509.UnknownAuthorityError](err); !ok {
 		t.Errorf("expected x509.UnknownAuthorityError from STS default TLS, got %T: %v", err, err)
 	}
 	if got := stsRequests.Load(); got != 0 {

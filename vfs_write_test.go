@@ -1,5 +1,4 @@
 //go:build vfs
-// +build vfs
 
 package litestream
 
@@ -13,7 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -176,7 +175,7 @@ func createTestLTXFile(t *testing.T, client *writeTestReplicaClient, txid ltx.TX
 	for pgno := range pages {
 		pgnos = append(pgnos, pgno)
 	}
-	sort.Slice(pgnos, func(i, j int) bool { return pgnos[i] < pgnos[j] })
+	slices.Sort(pgnos)
 
 	for _, pgno := range pgnos {
 		if err := enc.EncodePage(ltx.PageHeader{Pgno: pgno}, pages[pgno]); err != nil {
@@ -1799,7 +1798,7 @@ func TestSetWriteEnabled_ConcurrentEnableDisable(t *testing.T) {
 	var wg sync.WaitGroup
 	errCh := make(chan error, 20)
 
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
@@ -1984,18 +1983,16 @@ func TestLock_BlocksDuringDisable_MultipleWaiters(t *testing.T) {
 	errCh := make(chan error, numWaiters)
 	started := make(chan struct{}, numWaiters)
 
-	for i := 0; i < numWaiters; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range numWaiters {
+		wg.Go(func() {
 			started <- struct{}{}
 			errCh <- f.Lock(2)
-		}()
+		})
 	}
 
 	// Wait for all goroutines to start, then verify none have completed yet
 	// (they should be blocked in cond.Wait() while disabling is true).
-	for i := 0; i < numWaiters; i++ {
+	for range numWaiters {
 		<-started
 	}
 	time.Sleep(10 * time.Millisecond)

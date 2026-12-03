@@ -67,7 +67,7 @@ var (
 type ConfigValidationError struct {
 	Err   error
 	Field string
-	Value interface{}
+	Value any
 }
 
 func (e *ConfigValidationError) Error() string {
@@ -665,7 +665,7 @@ func ParseConfig(r io.Reader, expandEnv bool) (_ Config, err error) {
 
 	var raw struct {
 		Snapshot        *SnapshotConfig `yaml:"snapshot"`
-		ShutdownTimeout interface{}     `yaml:"shutdown-timeout"`
+		ShutdownTimeout any             `yaml:"shutdown-timeout"`
 	}
 	if err := yaml.Unmarshal(buf, &raw); err != nil {
 		return config, err
@@ -1132,7 +1132,7 @@ func IsSQLiteDatabase(path string) bool {
 type ByteSize int64
 
 // UnmarshalYAML implements yaml.Unmarshaler for ByteSize.
-func (b *ByteSize) UnmarshalYAML(unmarshal func(interface{}) error) error {
+func (b *ByteSize) UnmarshalYAML(unmarshal func(any) error) error {
 	var s string
 	if err := unmarshal(&s); err != nil {
 		return err
@@ -2270,8 +2270,8 @@ func StripSQLitePrefix(s string) string {
 		return s
 	}
 	for _, prefix := range []string{"sqlite3://", "sqlite://"} {
-		if strings.HasPrefix(s, prefix) {
-			return strings.TrimPrefix(s, prefix)
+		if after, ok := strings.CutPrefix(s, prefix); ok {
+			return after
 		}
 	}
 	return s

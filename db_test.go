@@ -308,7 +308,7 @@ func TestDB_Sync(t *testing.T) {
 		// Insert into table multiple times to move past old offset
 		sqldb = testingutil.MustOpenSQLDB(t, db.Path())
 		defer testingutil.MustCloseSQLDB(t, sqldb)
-		for i := 0; i < 100; i++ {
+		for range 100 {
 			if _, err := sqldb.ExecContext(t.Context(), `INSERT INTO foo (bar) VALUES ('baz');`); err != nil {
 				t.Fatal(err)
 			}
@@ -748,7 +748,7 @@ func TestDB_EnforceRetention(t *testing.T) {
 	}
 
 	// Create multiple snapshots with delays to test retention
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if _, err := sqldb.ExecContext(t.Context(), `INSERT INTO t (id) VALUES (?)`, i); err != nil {
 			t.Fatal(err)
 		} else if err := db.Sync(t.Context()); err != nil {
@@ -840,7 +840,7 @@ func TestDB_EnforceSnapshotRetention_RetentionDisabled(t *testing.T) {
 	}
 
 	// Create multiple snapshots with delays.
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if _, err := sqldb.ExecContext(t.Context(), `INSERT INTO t (id) VALUES (?)`, i); err != nil {
 			t.Fatal(err)
 		} else if err := db.Sync(t.Context()); err != nil {
@@ -955,7 +955,7 @@ func TestDB_EnforceL0RetentionByTime_RetentionDisabled(t *testing.T) {
 	} else if err := db.Sync(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if _, err := sqldb.ExecContext(t.Context(), `INSERT INTO t (id) VALUES (?)`, i); err != nil {
 			t.Fatal(err)
 		} else if err := db.Sync(t.Context()); err != nil {
@@ -1035,7 +1035,7 @@ func TestDB_ConcurrentMapWrite(t *testing.T) {
 	// Channel to signal start
 	start := make(chan struct{})
 
-	for i := 0; i < numGoroutines; i++ {
+	for i := range numGoroutines {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
@@ -1044,7 +1044,7 @@ func TestDB_ConcurrentMapWrite(t *testing.T) {
 			<-start
 
 			// Perform operations that trigger map access
-			for j := 0; j < 5; j++ {
+			for range 5 {
 				// This triggers sync() which had unprotected map access
 				if _, err := sqldb.ExecContext(t.Context(), `INSERT INTO t (value) VALUES (?)`, "test"); err != nil {
 					t.Logf("Goroutine %d: insert error: %v", id, err)
@@ -1062,19 +1062,17 @@ func TestDB_ConcurrentMapWrite(t *testing.T) {
 	}
 
 	// Additional goroutine for snapshot operations
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		<-start
 
-		for i := 0; i < 3; i++ {
+		for range 3 {
 			// This triggers Snapshot() which has protected map access
 			if _, err := db.Snapshot(t.Context()); err != nil {
 				t.Logf("Snapshot error: %v", err)
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
-	}()
+	})
 
 	// Start all goroutines
 	close(start)
@@ -1107,7 +1105,7 @@ func TestCompaction_PreservesLastTimestamp(t *testing.T) {
 	defer testingutil.MustCloseDBs(t, db, sqldb)
 
 	// Create some transactions
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		if _, err := sqldb.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY, val TEXT)`); err != nil {
 			t.Fatalf("create table: %v", err)
 		}
@@ -1231,7 +1229,7 @@ func TestDB_EnforceRetentionByTXID_LocalCleanup(t *testing.T) {
 	}
 	var firstBatchL0Files []localFile
 
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if _, err := sqldb.ExecContext(ctx, `INSERT INTO t (val) VALUES (?)`, fmt.Sprintf("batch1-value-%d", i)); err != nil {
 			t.Fatalf("insert batch1 %d: %v", i, err)
 		}
@@ -1265,7 +1263,7 @@ func TestDB_EnforceRetentionByTXID_LocalCleanup(t *testing.T) {
 		t.Fatalf("compact batch1 to L1: %v", err)
 	}
 
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if _, err := sqldb.ExecContext(ctx, `INSERT INTO t (val) VALUES (?)`, fmt.Sprintf("batch2-value-%d", i)); err != nil {
 			t.Fatalf("insert batch2 %d: %v", i, err)
 		}
@@ -1322,7 +1320,7 @@ func TestDB_EnforceL0RetentionByTime(t *testing.T) {
 		t.Fatalf("create table: %v", err)
 	}
 
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if _, err := sqldb.ExecContext(ctx, `INSERT INTO t (val) VALUES (?)`, fmt.Sprintf("value-%d", i)); err != nil {
 			t.Fatalf("insert %d: %v", i, err)
 		}
@@ -1418,7 +1416,7 @@ func TestDB_SyncAfterVacuum(t *testing.T) {
 	}
 
 	// Insert enough rows to create many pages
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		if _, err := sqldb.ExecContext(t.Context(), `INSERT INTO t (data) VALUES (?)`, strings.Repeat("x", 4000)); err != nil {
 			t.Fatal(err)
 		}
@@ -1516,7 +1514,7 @@ func TestDB_NoLTXFilesOnIdleSync(t *testing.T) {
 	// Now sync multiple times without any external database changes
 	// This is the key part of the test - with the bug, each sync would create
 	// a new LTX file because the time-based checkpoint would trigger
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if err := db.Sync(t.Context()); err != nil {
 			t.Fatalf("sync %d failed: %v", i, err)
 		}

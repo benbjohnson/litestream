@@ -92,7 +92,7 @@ func TestReplicaClient_WriteLTXFile_ErrorCleanup(t *testing.T) {
 		c := file.NewReplicaClient(tmpDir)
 
 		// Simulate multiple failed writes
-		for i := 0; i < 5; i++ {
+		for i := range 5 {
 			failReader := &failAfterReader{
 				data: createLTXHeader(ltx.TXID(i+1), ltx.TXID(i+1)),
 				n:    30,
@@ -126,13 +126,7 @@ func (r *failAfterReader) Read(p []byte) (n int, err error) {
 		return 0, r.err
 	}
 	remaining := r.n - r.pos
-	toRead := len(p)
-	if toRead > remaining {
-		toRead = remaining
-	}
-	if toRead > len(r.data)-r.pos {
-		toRead = len(r.data) - r.pos
-	}
+	toRead := min(min(len(p), remaining), len(r.data)-r.pos)
 	if toRead == 0 {
 		return 0, r.err
 	}

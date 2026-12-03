@@ -411,7 +411,7 @@ dbs:
 			}
 
 			var got []string
-			for _, line := range strings.Split(output, "\n") {
+			for line := range strings.SplitSeq(output, "\n") {
 				if !strings.Contains(line, warnMsg) {
 					continue
 				}

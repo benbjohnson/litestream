@@ -130,13 +130,11 @@ func (s *Server) Start() error {
 
 	s.logger.Info("control socket listening", "path", s.SocketPath)
 
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
+	s.wg.Go(func() {
 		if err := s.httpServer.Serve(listener); err != nil && err != http.ErrServerClosed {
 			s.logger.Error("http server error", "error", err)
 		}
-	}()
+	})
 
 	return nil
 }
@@ -343,13 +341,13 @@ func (s *Server) handleSyncStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, SyncDiagnosticsResponse{Databases: diagnostics})
 }
 
-func writeJSON(w http.ResponseWriter, status int, v interface{}) {
+func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(v)
 }
 
-func writeJSONError(w http.ResponseWriter, status int, message string, details interface{}) {
+func writeJSONError(w http.ResponseWriter, status int, message string, details any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(ErrorResponse{
@@ -386,8 +384,8 @@ type StopResponse struct {
 
 // ErrorResponse is returned when an error occurs.
 type ErrorResponse struct {
-	Error   string      `json:"error"`
-	Details interface{} `json:"details,omitempty"`
+	Error   string `json:"error"`
+	Details any    `json:"details,omitempty"`
 }
 
 // TXIDResponse is the response body for the /txid endpoint.
