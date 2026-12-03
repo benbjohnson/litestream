@@ -183,14 +183,9 @@ func (r *Replica) syncOnce(ctx context.Context, maxSyncLTXFiles int) (result rep
 		return result, context.Cause(ctx)
 	}
 
-	// Recalculate the position when it has been invalidated externally,
-	// such as when compaction detects a TXID gap in remote L0 files.
-	if r.posInvalid.Swap(false) {
-		r.SetPos(ltx.Pos{})
-	}
-
-	// Calculate current replica position, if unknown.
-	if r.Pos().IsZero() {
+	// Calculate current replica position if unknown or externally invalidated
+	// (e.g., when compaction detects a TXID gap in remote L0 files).
+	if r.posInvalid.Swap(false) || r.Pos().IsZero() {
 		pos, err := r.calcPos(ctx)
 		if err != nil {
 			return result, fmt.Errorf("calc pos: %w", err)
@@ -290,7 +285,12 @@ func (r *Replica) calcPos(ctx context.Context) (pos ltx.Pos, err error) {
 		return pos, fmt.Errorf("max l1 ltx file: %w", err)
 	}
 
-	itr, err := r.Client.LTXFiles(ctx, 0, 0, false)
+	var seekTXID ltx.TXID
+	if l1Info.MaxTXID > 0 {
+		seekTXID = l1Info.MaxTXID + 1
+	}
+
+	itr, err := r.Client.LTXFiles(ctx, 0, seekTXID, false)
 	if err != nil {
 		return pos, fmt.Errorf("l0 ltx files: %w", err)
 	}
@@ -304,8 +304,9 @@ func (r *Replica) calcPos(ctx context.Context) (pos ltx.Pos, err error) {
 		}
 		if txID != 0 && info.MinTXID > txID+1 {
 			r.Logger().Warn("txid gap detected in remote L0 files, resuming replication before gap",
-				"expected", (txID + 1).String(),
-				"actual", info.MinTXID.String())
+				"ltx_level", 0,
+				"expected_min_txid", txID+1,
+				"actual_min_txid", info.MinTXID)
 			break
 		}
 		txID = info.MaxTXID

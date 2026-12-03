@@ -477,28 +477,9 @@ func TestStore_CompactDB(t *testing.T) {
 		s := litestream.NewStore([]*litestream.DB{db0}, levels)
 		s.CompactionMonitorEnabled = false
 		require.NoError(t, s.Open(t.Context()))
-		defer s.Close(t.Context())
+		defer s.Close(context.Background())
 
-		require.NoError(t, db0.Sync(t.Context()))
-		_, err := sqldb0.ExecContext(t.Context(), `CREATE TABLE t (id INT)`)
-		require.NoError(t, err)
-		require.NoError(t, db0.Sync(t.Context()))
-		for i := range 2 {
-			_, err := sqldb0.ExecContext(t.Context(), `INSERT INTO t (id) VALUES (?)`, i)
-			require.NoError(t, err)
-			require.NoError(t, db0.Sync(t.Context()))
-		}
-		require.NoError(t, db0.Replica.Sync(t.Context()))
-
-		dpos, err := db0.Pos()
-		require.NoError(t, err)
-		require.GreaterOrEqual(t, dpos.TXID, ltx.TXID(4))
-
-		// Delete an interior remote L0 file so compaction hits a gap.
-		gapTXID := dpos.TXID - 1
-		require.NoError(t, db0.Replica.Client.DeleteLTXFiles(t.Context(), []*ltx.FileInfo{
-			{Level: 0, MinTXID: gapTXID, MaxTXID: gapTXID},
-		}))
+		gapTXID, maxTXID := setupRemoteL0Gap(t, db0, sqldb0)
 
 		// First Store.CompactDB must not be skipped by idle checks; it compacts
 		// the contiguous prefix before the gap and invalidates replica pos.
@@ -515,7 +496,7 @@ func TestStore_CompactDB(t *testing.T) {
 		info, err = s.CompactDB(t.Context(), db0, levels[1])
 		require.NoError(t, err)
 		require.Equal(t, gapTXID, info.MinTXID)
-		require.Equal(t, dpos.TXID, info.MaxTXID)
+		require.Equal(t, maxTXID, info.MaxTXID)
 	})
 }
 

@@ -3,6 +3,7 @@ package litestream_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -24,9 +25,11 @@ import (
 	"github.com/benbjohnson/litestream/mock"
 )
 
-func TestReplica_InvalidatePos_HealsL0Gap(t *testing.T) {
-	db, sqldb := testingutil.MustOpenDBs(t)
-	defer testingutil.MustCloseDBs(t, db, sqldb)
+// setupRemoteL0Gap writes four transactions, syncs them to the replica, and
+// deletes an interior remote L0 file to simulate an upload that never became
+// durable. It returns the deleted TXID and the current database TXID.
+func setupRemoteL0Gap(t *testing.T, db *litestream.DB, sqldb *sql.DB) (gapTXID, maxTXID ltx.TXID) {
+	t.Helper()
 
 	if err := db.Sync(t.Context()); err != nil {
 		t.Fatal(err)
@@ -57,13 +60,20 @@ func TestReplica_InvalidatePos_HealsL0Gap(t *testing.T) {
 		t.Fatalf("expected at least 4 transactions, got %s", dpos.TXID)
 	}
 
-	// Remove an interior L0 file to simulate an upload that never became durable.
-	gapTXID := dpos.TXID - 1
+	gapTXID = dpos.TXID - 1
 	if err := db.Replica.Client.DeleteLTXFiles(t.Context(), []*ltx.FileInfo{
 		{Level: 0, MinTXID: gapTXID, MaxTXID: gapTXID},
 	}); err != nil {
 		t.Fatal(err)
 	}
+	return gapTXID, dpos.TXID
+}
+
+func TestReplica_InvalidatePos_HealsL0Gap(t *testing.T) {
+	db, sqldb := testingutil.MustOpenDBs(t)
+	defer testingutil.MustCloseDBs(t, db, sqldb)
+
+	gapTXID, maxTXID := setupRemoteL0Gap(t, db, sqldb)
 
 	db.Replica.InvalidatePos()
 	if err := db.Replica.Sync(t.Context()); err != nil {
@@ -76,7 +86,7 @@ func TestReplica_InvalidatePos_HealsL0Gap(t *testing.T) {
 	}
 	_ = rd.Close()
 
-	if got, want := db.Replica.Pos().TXID, dpos.TXID; got != want {
+	if got, want := db.Replica.Pos().TXID, maxTXID; got != want {
 		t.Fatalf("replica pos=%s, want %s", got, want)
 	}
 }
@@ -88,59 +98,25 @@ func TestReplica_InvalidatePos_MissingLocalFileReturnsLTXError(t *testing.T) {
 			t.Errorf("close sqldb: %v", err)
 		}
 		if err := db.Close(context.Background()); err != nil {
-			var closeLTXErr *litestream.LTXError
-			if !errors.As(err, &closeLTXErr) {
+			if _, ok := errors.AsType[*litestream.LTXError](err); !ok {
 				t.Errorf("unexpected close error: %v", err)
 			}
 		}
 	}()
 
-	if err := db.Sync(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := sqldb.ExecContext(t.Context(), `CREATE TABLE t (id INT)`); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Sync(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	for i := range 2 {
-		if _, err := sqldb.ExecContext(t.Context(), `INSERT INTO t (id) VALUES (?)`, i); err != nil {
-			t.Fatal(err)
-		}
-		if err := db.Sync(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := db.Replica.Sync(t.Context()); err != nil {
-		t.Fatal(err)
-	}
+	gapTXID, _ := setupRemoteL0Gap(t, db, sqldb)
 
-	dpos, err := db.Pos()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if dpos.TXID < 4 {
-		t.Fatalf("expected at least 4 transactions, got %s", dpos.TXID)
-	}
-
-	// Remove an interior L0 file both remotely and locally so healing cannot
-	// re-upload it from disk. Sync must surface an auto-recoverable LTXError
-	// rather than silently advancing past the unhealable gap.
-	gapTXID := dpos.TXID - 1
-	if err := db.Replica.Client.DeleteLTXFiles(t.Context(), []*ltx.FileInfo{
-		{Level: 0, MinTXID: gapTXID, MaxTXID: gapTXID},
-	}); err != nil {
-		t.Fatal(err)
-	}
+	// Remove the local copy as well so healing cannot re-upload it from disk.
+	// Sync must surface an auto-recoverable LTXError rather than silently
+	// advancing past the unhealable gap.
 	if err := os.Remove(db.LTXPath(0, gapTXID, gapTXID)); err != nil {
 		t.Fatal(err)
 	}
 
 	db.Replica.InvalidatePos()
-	err = db.Replica.Sync(t.Context())
-	var ltxErr *litestream.LTXError
-	if !errors.As(err, &ltxErr) {
+	err := db.Replica.Sync(t.Context())
+	ltxErr, ok := errors.AsType[*litestream.LTXError](err)
+	if !ok {
 		t.Fatalf("expected *litestream.LTXError, got %v", err)
 	}
 	if ltxErr.Op != "open" || ltxErr.Level != 0 || ltxErr.MinTXID != uint64(gapTXID) || ltxErr.MaxTXID != uint64(gapTXID) {

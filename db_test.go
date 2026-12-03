@@ -517,43 +517,7 @@ func TestDB_Compact(t *testing.T) {
 		db, sqldb := testingutil.MustOpenDBs(t)
 		defer testingutil.MustCloseDBs(t, db, sqldb)
 
-		if err := db.Sync(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := sqldb.ExecContext(t.Context(), `CREATE TABLE t (id INT);`); err != nil {
-			t.Fatal(err)
-		}
-		if err := db.Sync(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-		for i := range 2 {
-			if _, err := sqldb.ExecContext(t.Context(), `INSERT INTO t (id) VALUES (?)`, i); err != nil {
-				t.Fatal(err)
-			}
-			if err := db.Sync(t.Context()); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := db.Replica.Sync(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-
-		dpos, err := db.Pos()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if dpos.TXID < 4 {
-			t.Fatalf("expected at least 4 transactions, got %s", dpos.TXID)
-		}
-
-		// Remove an interior L0 file to simulate an upload that never
-		// became durable.
-		gapTXID := dpos.TXID - 1
-		if err := db.Replica.Client.DeleteLTXFiles(t.Context(), []*ltx.FileInfo{
-			{Level: 0, MinTXID: gapTXID, MaxTXID: gapTXID},
-		}); err != nil {
-			t.Fatal(err)
-		}
+		gapTXID, maxTXID := setupRemoteL0Gap(t, db, sqldb)
 
 		// Compaction stops at the gap and compacts only the contiguous prefix.
 		info, err := db.Compact(t.Context(), 1)
@@ -583,7 +547,7 @@ func TestDB_Compact(t *testing.T) {
 		if got, want := info.MinTXID, gapTXID; got != want {
 			t.Fatalf("compacted MinTXID=%s, want %s", got, want)
 		}
-		if got, want := info.MaxTXID, dpos.TXID; got != want {
+		if got, want := info.MaxTXID, maxTXID; got != want {
 			t.Fatalf("compacted MaxTXID=%s, want %s", got, want)
 		}
 	})

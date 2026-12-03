@@ -68,7 +68,7 @@ func TestCompactor_Compact(t *testing.T) {
 		createTestLTXFile(t, client, 0, 5, 5)
 		createTestLTXFile(t, client, 0, 6, 6)
 
-		info, err := compactor.Compact(context.Background(), 1)
+		info, err := compactor.Compact(t.Context(), 1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -82,7 +82,7 @@ func TestCompactor_Compact(t *testing.T) {
 		// Fill the gap and re-compact
 		createTestLTXFile(t, client, 0, 4, 4)
 
-		info, err = compactor.Compact(context.Background(), 1)
+		info, err = compactor.Compact(t.Context(), 1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -103,7 +103,7 @@ func TestCompactor_Compact(t *testing.T) {
 		createTestLTXFile(t, client, 0, 4, 4)
 		createTestLTXFile(t, client, 0, 5, 5)
 
-		info, err := compactor.Compact(context.Background(), 1)
+		info, err := compactor.Compact(t.Context(), 1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -132,7 +132,7 @@ func TestCompactor_Compact(t *testing.T) {
 
 		// Compacting 4-5 would leave L1 non-contiguous, so nothing is
 		// compacted until the gap is healed.
-		if _, err := compactor.Compact(context.Background(), 1); !errors.Is(err, litestream.ErrNoCompaction) {
+		if _, err := compactor.Compact(t.Context(), 1); !errors.Is(err, litestream.ErrNoCompaction) {
 			t.Fatalf("err=%v, want ErrNoCompaction", err)
 		}
 		if gapLevel != 0 || gapExpected != 3 || gapActual != 4 {
@@ -142,7 +142,7 @@ func TestCompactor_Compact(t *testing.T) {
 		// Fill the gap and verify compaction resumes with the full range.
 		createTestLTXFile(t, client, 0, 3, 3)
 
-		info, err := compactor.Compact(context.Background(), 1)
+		info, err := compactor.Compact(t.Context(), 1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -168,7 +168,7 @@ func TestCompactor_Compact(t *testing.T) {
 		createTestLTXFile(t, client, 1, 5, 5)
 		createTestLTXFile(t, client, 1, 6, 6)
 
-		info, err := compactor.Compact(context.Background(), 2)
+		info, err := compactor.Compact(t.Context(), 2)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -187,11 +187,11 @@ func TestCompactor_Compact(t *testing.T) {
 		createTestLTXFile(t, client, 0, 1, 3)
 		createTestLTXFile(t, client, 0, 2, 4) // overlap: MinTXID 2 < expected 4
 
-		_, err := compactor.Compact(context.Background(), 1)
+		_, err := compactor.Compact(t.Context(), 1)
 		if err == nil {
 			t.Fatal("expected error for overlapping files, got nil")
 		}
-		if !containsString(err.Error(), "overlapping") {
+		if !strings.Contains(err.Error(), "overlapping") {
 			t.Errorf("expected overlapping error, got: %v", err)
 		}
 	})

@@ -131,23 +131,24 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, e
 		}
 	}()
 
-	// When L1 already has files, L0 must continue exactly at seekTXID or L1
-	// would become non-contiguous: L0 retention only deletes files already
-	// compacted into L1, so a missing seek file is always a real gap. Above
-	// L0 the check must not apply — snapshot retention legitimately deletes
-	// source files past a lagging destination level, and the snapshot covers
-	// the missing range. Without a destination file the first source file is
-	// accepted as-is since earlier files may have been removed by retention.
-	var expectedMinTXID ltx.TXID
-	if srcLevel == 0 && prevMaxInfo.MaxTXID > 0 {
-		expectedMinTXID = seekTXID
-	}
-
 	var minTXID, maxTXID ltx.TXID
 	for itr.Next() {
 		info := itr.Item()
 
 		if srcLevel == 0 {
+			// When L1 already has files, L0 must continue exactly at seekTXID or L1
+			// would become non-contiguous: L0 retention only deletes files already
+			// compacted into L1, so a missing seek file is always a real gap. Above
+			// L0 the check must not apply — snapshot retention legitimately deletes
+			// source files past a lagging destination level, and the snapshot covers
+			// the missing range. Without a destination file the first source file is
+			// accepted as-is since earlier files may have been removed by retention.
+			var expectedMinTXID ltx.TXID
+			if len(rdrs) > 0 {
+				expectedMinTXID = maxTXID + 1
+			} else if prevMaxInfo.MaxTXID > 0 {
+				expectedMinTXID = seekTXID
+			}
 			if expectedMinTXID != 0 && info.MinTXID != expectedMinTXID {
 				if info.MinTXID < expectedMinTXID {
 					return nil, fmt.Errorf("overlapping transaction ids in source files at level %d: expected min %s, got %s", srcLevel, expectedMinTXID, info.MinTXID)
@@ -178,7 +179,6 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, e
 		if c.LocalFileOpener != nil {
 			if f, err := c.LocalFileOpener(srcLevel, info.MinTXID, info.MaxTXID); err == nil {
 				rdrs = append(rdrs, f)
-				expectedMinTXID = info.MaxTXID + 1
 				continue
 			} else if !os.IsNotExist(err) {
 				return nil, fmt.Errorf("open local ltx file: %w", err)
@@ -190,7 +190,6 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, e
 			return nil, fmt.Errorf("open ltx file: %w", err)
 		}
 		rdrs = append(rdrs, internal.NewResumableReader(ctx, c.client, info.Level, info.MinTXID, info.MaxTXID, info.Size, f, c.logger))
-		expectedMinTXID = info.MaxTXID + 1
 	}
 	if err := itr.Close(); err != nil {
 		return nil, fmt.Errorf("close source iterator: %w", err)
