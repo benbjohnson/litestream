@@ -465,6 +465,39 @@ func TestStore_CompactDB(t *testing.T) {
 			t.Fatalf("expected ErrDBNotReady, got: %v", err)
 		}
 	})
+
+	t.Run("L0GapHealsViaReplica", func(t *testing.T) {
+		db0, sqldb0 := testingutil.MustOpenDBs(t)
+		defer testingutil.MustCloseDBs(t, db0, sqldb0)
+
+		levels := litestream.CompactionLevels{
+			{Level: 0},
+			{Level: 1, Interval: time.Nanosecond},
+		}
+		s := litestream.NewStore([]*litestream.DB{db0}, levels)
+		s.CompactionMonitorEnabled = false
+		require.NoError(t, s.Open(t.Context()))
+		defer s.Close(context.Background())
+
+		gapTXID, maxTXID := setupRemoteL0Gap(t, db0, sqldb0)
+
+		// First Store.CompactDB must not be skipped by idle checks; it compacts
+		// the contiguous prefix before the gap and invalidates replica pos.
+		info, err := s.CompactDB(t.Context(), db0, levels[1])
+		require.NoError(t, err)
+		require.Equal(t, ltx.TXID(1), info.MinTXID)
+		require.Equal(t, gapTXID-1, info.MaxTXID)
+
+		// Next replica sync heals the gap from local disk.
+		require.NoError(t, db0.Replica.Sync(t.Context()))
+
+		// Second Store.CompactDB compacts the healed file and remainder.
+		time.Sleep(time.Millisecond)
+		info, err = s.CompactDB(t.Context(), db0, levels[1])
+		require.NoError(t, err)
+		require.Equal(t, gapTXID, info.MinTXID)
+		require.Equal(t, maxTXID, info.MaxTXID)
+	})
 }
 
 func TestStore_Integration(t *testing.T) {

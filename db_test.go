@@ -511,6 +511,47 @@ func TestDB_Compact(t *testing.T) {
 		}
 	})
 
+	// Ensure a TXID gap in remote L0 heals through replica re-upload so
+	// compaction can complete on the next pass. See issue #1151.
+	t.Run("L0GapHealsViaReplica", func(t *testing.T) {
+		db, sqldb := testingutil.MustOpenDBs(t)
+		defer testingutil.MustCloseDBs(t, db, sqldb)
+
+		gapTXID, maxTXID := setupRemoteL0Gap(t, db, sqldb)
+
+		// Compaction stops at the gap and compacts only the contiguous prefix.
+		info, err := db.Compact(t.Context(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := info.MaxTXID, gapTXID-1; got != want {
+			t.Fatalf("compacted MaxTXID=%s, want %s", got, want)
+		}
+
+		// The gap must have invalidated the replica position so the next
+		// sync re-uploads the missing file from disk.
+		if err := db.Replica.Sync(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		rd, err := db.Replica.Client.OpenLTXFile(t.Context(), 0, gapTXID, gapTXID, 0, 0)
+		if err != nil {
+			t.Fatalf("missing L0 file was not re-uploaded: %v", err)
+		}
+		_ = rd.Close()
+
+		// The next compaction pass covers the remainder.
+		info, err = db.Compact(t.Context(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := info.MinTXID, gapTXID; got != want {
+			t.Fatalf("compacted MinTXID=%s, want %s", got, want)
+		}
+		if got, want := info.MaxTXID, maxTXID; got != want {
+			t.Fatalf("compacted MaxTXID=%s, want %s", got, want)
+		}
+	})
+
 	// Ensure that higher level compactions pull from the correct levels.
 	t.Run("L2+", func(t *testing.T) {
 		db, sqldb := testingutil.MustOpenDBs(t)
