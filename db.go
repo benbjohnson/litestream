@@ -886,8 +886,7 @@ func (db *DB) Open() (err error) {
 
 	// Start monitoring SQLite database in a separate goroutine.
 	if db.MonitorInterval > 0 {
-		db.wg.Add(1)
-		go func() { defer db.wg.Done(); db.monitor() }()
+		db.wg.Go(func() { ; db.monitor() })
 	}
 
 	// Mark as opened only after successful initialization.
@@ -1095,7 +1094,7 @@ func (db *DB) setPersistWAL(ctx context.Context) error {
 	}
 	defer conn.Close()
 
-	return conn.Raw(func(driverConn interface{}) error {
+	return conn.Raw(func(driverConn any) error {
 		fc, ok := driverConn.(sqlite.FileControl)
 		if !ok {
 			return fmt.Errorf("driver does not implement FileControl")

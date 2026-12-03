@@ -1,5 +1,4 @@
 //go:build vfs
-// +build vfs
 
 package main_test
 
@@ -8,6 +7,7 @@ import (
 	"database/sql"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -282,13 +282,7 @@ func TestVFS_PragmaRelativeTime(t *testing.T) {
 			"transaction not available", // ErrTxNotAvailable when target is before earliest LTX
 			"SQL logic error",           // SQLite error during page index rebuild for time-travel
 		}
-		isExpected := false
-		for _, expected := range expectedErrors {
-			if errMsg == expected {
-				isExpected = true
-				break
-			}
-		}
+		isExpected := slices.Contains(expectedErrors, errMsg)
 		if !isExpected {
 			for _, substr := range expectedSubstrings {
 				if strings.Contains(errMsg, substr) {

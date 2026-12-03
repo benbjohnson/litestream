@@ -749,7 +749,7 @@ func TestApplyLTXFile_MultiplePages(t *testing.T) {
 	}
 
 	readBuf := make([]byte, pageSize)
-	for i := uint32(0); i < numPages; i++ {
+	for i := range uint32(numPages) {
 		if _, err := f.ReadAt(readBuf, int64(i)*int64(pageSize)); err != nil {
 			t.Fatalf("read page %d: %v", i+1, err)
 		}

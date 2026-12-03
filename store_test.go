@@ -539,9 +539,7 @@ func TestStore_Integration(t *testing.T) {
 	}()
 
 	// Start goroutine to continuously insert records
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		ticker := time.NewTicker(factor * 10 * time.Millisecond)
 		defer ticker.Stop()
 
@@ -569,7 +567,7 @@ func TestStore_Integration(t *testing.T) {
 				}
 			}
 		}
-	}()
+	})
 
 	// Periodically snapshot, restore and validate
 	ticker := time.NewTicker(factor * 500 * time.Millisecond)

@@ -255,13 +255,10 @@ func buildPartialSnapshot(data []byte) ([]byte, error) {
 	}
 
 	// Copy only a subset of pages so the resulting snapshot is incomplete.
-	maxPages := int(hdr.Commit / 4)
-	if maxPages < 1 {
-		maxPages = 1
-	}
+	maxPages := max(int(hdr.Commit/4), 1)
 	var page ltx.PageHeader
 	pageBuf := make([]byte, hdr.PageSize)
-	for i := 0; i < maxPages; i++ {
+	for range maxPages {
 		if err := dec.DecodePage(&page, pageBuf); err != nil {
 			return nil, err
 		}

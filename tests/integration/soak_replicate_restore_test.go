@@ -144,9 +144,7 @@ func TestSoakReplicateRestore(t *testing.T) {
 	)
 
 	// Writer goroutine: ~writeRate rows/sec
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		ticker := time.NewTicker(time.Second / time.Duration(writeRate))
 		defer ticker.Stop()
 
@@ -179,7 +177,7 @@ func TestSoakReplicateRestore(t *testing.T) {
 				latencies.record(elapsed)
 			}
 		}
-	}()
+	})
 
 	// Periodic restore+integrity check loop
 	var (

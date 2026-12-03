@@ -1,5 +1,4 @@
 //go:build vfs
-// +build vfs
 
 package main_test
 
@@ -600,9 +599,7 @@ func TestVFS_ReadWhileWriting(t *testing.T) {
 	errors := make(chan error, 10)
 
 	// Writer goroutine
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for i := 2; i <= 20; i++ {
 			if _, err := sqldb.Exec("INSERT INTO users (id, name) VALUES (?, ?)", i, fmt.Sprintf("User%d", i)); err != nil {
 				errors <- err
@@ -610,13 +607,11 @@ func TestVFS_ReadWhileWriting(t *testing.T) {
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
-	}()
+	})
 
 	// Reader goroutine
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 50; i++ {
+	wg.Go(func() {
+		for range 50 {
 			var count int
 			if err := sqldb.QueryRow("SELECT COUNT(*) FROM users").Scan(&count); err != nil {
 				errors <- err
@@ -624,7 +619,7 @@ func TestVFS_ReadWhileWriting(t *testing.T) {
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
-	}()
+	})
 
 	wg.Wait()
 	close(errors)
@@ -881,7 +876,7 @@ func TestVFS_MixedWorkload(t *testing.T) {
 	defer sqldb.Close()
 
 	// Mixed operations
-	for i := 0; i < 50; i++ {
+	for i := range 50 {
 		switch i % 5 {
 		case 0, 1, 2: // Write
 			_, err = sqldb.Exec("INSERT INTO users (id, name) VALUES (?, ?)", i+2, fmt.Sprintf("User%d", i))

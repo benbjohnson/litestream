@@ -500,8 +500,8 @@ func (db *TestDB) CheckForErrors() ([]string, error) {
 	}
 
 	var errors []string
-	lines := strings.Split(log, "\n")
-	for _, line := range lines {
+	lines := strings.SplitSeq(log, "\n")
+	for line := range lines {
 		if strings.Contains(line, "level=ERROR") ||
 			strings.Contains(line, `"level":"ERROR"`) ||
 			strings.Contains(line, "panic:") ||
@@ -650,7 +650,7 @@ func InsertTestData(t *testing.T, dbPath string, count int) error {
 	}
 	defer stmt.Close()
 
-	for i := 0; i < count; i++ {
+	for i := range count {
 		if _, err := stmt.Exec(fmt.Sprintf("test data %d", i), time.Now().Unix()); err != nil {
 			return err
 		}

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -164,10 +165,7 @@ func AssertSnapshotCadence(t *testing.T, report *LTXBehaviorReport, expectedInte
 		return
 	}
 
-	minAllowed := expectedInterval - tolerance
-	if minAllowed < 0 {
-		minAllowed = 0
-	}
+	minAllowed := max(expectedInterval-tolerance, 0)
 
 	// Skip the first interval — the initial snapshot pair (startup + first scheduled)
 	// often has a short interval that doesn't represent steady-state behavior.
@@ -574,8 +572,8 @@ var timeRegexp = regexp.MustCompile(`(?:time=)?(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d
 
 func parseLogTime(line string) (time.Time, bool) {
 	// Try slog text format first: time=2026-03-13T00:01:22.611Z
-	if idx := strings.Index(line, "time="); idx != -1 {
-		rest := line[idx+5:]
+	if _, after, ok := strings.Cut(line, "time="); ok {
+		rest := after
 		end := strings.IndexAny(rest, " \t\n")
 		if end == -1 {
 			end = len(rest)
@@ -765,11 +763,11 @@ func parseLogDatabase(line string) string {
 }
 
 func extractField(line, prefix string) string {
-	idx := strings.Index(line, prefix)
-	if idx == -1 {
+	_, after, ok := strings.Cut(line, prefix)
+	if !ok {
 		return ""
 	}
-	rest := line[idx+len(prefix):]
+	rest := after
 
 	// Handle quoted values
 	if len(rest) > 0 && rest[0] == '"' {
@@ -977,7 +975,7 @@ func medianInt64(vals []int64) int64 {
 	}
 	sorted := make([]int64, len(vals))
 	copy(sorted, vals)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	slices.Sort(sorted)
 	return sorted[len(sorted)/2]
 }
 

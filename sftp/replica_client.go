@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -224,8 +225,8 @@ func (c *ReplicaClient) DeleteAll(ctx context.Context) (err error) {
 	}
 
 	// Remove directories in reverse order after they have been emptied.
-	for i := len(dirs) - 1; i >= 0; i-- {
-		filename := dirs[i]
+	for _, filename := range slices.Backward(dirs) {
+
 		if err := conn.sftp.RemoveDirectory(filename); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("sftp: cannot delete directory %q: %w", filename, err)
 		}

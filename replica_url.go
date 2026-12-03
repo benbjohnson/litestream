@@ -10,6 +10,7 @@ import (
 	"path"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -346,24 +347,15 @@ func IsGoogleCloudStorageEndpoint(endpoint string) bool {
 		labels[len(labels)-1] != "com" {
 		return false
 	}
-	for _, label := range labels {
-		if label == "" {
+	if slices.Contains(labels, "") {
+		return false
+	}
+	if len(labels) > 3 {
+		if slices.Contains(strings.Split(labels[1], "-"), "storage") {
 			return false
 		}
 	}
-	if len(labels) > 3 {
-		for _, segment := range strings.Split(labels[1], "-") {
-			if segment == "storage" {
-				return false
-			}
-		}
-	}
-	for _, segment := range strings.Split(labels[0], "-") {
-		if segment == "storage" {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(strings.Split(labels[0], "-"), "storage")
 }
 
 // IsDigitalOceanEndpoint returns true if the endpoint is Digital Ocean Spaces.

@@ -216,7 +216,7 @@ func LargeWALScenario() *TestScenario {
 			data := make([]byte, 10*1024)
 			rand.Read(data)
 
-			for i := 0; i < 10000; i++ {
+			for range 10000 {
 				if _, err := db.Exec("INSERT INTO test_wal (data) VALUES (?)", data); err != nil {
 					return err
 				}
@@ -259,7 +259,7 @@ func RapidCheckpointsScenario() *TestScenario {
 				return err
 			}
 
-			for i := 0; i < 1000; i++ {
+			for i := range 1000 {
 				if _, err := db.Exec(
 					"INSERT INTO test_checkpoints (data, timestamp) VALUES (?, ?)",
 					fmt.Sprintf("data %d", i),

@@ -186,10 +186,7 @@ func (c *PopulateCommand) populateTable(ctx context.Context, db *sql.DB, tableNa
 			return fmt.Errorf("prepare statement: %w", err)
 		}
 
-		batchEnd := i + c.BatchSize
-		if batchEnd > rowCount {
-			batchEnd = rowCount
-		}
+		batchEnd := min(i+c.BatchSize, rowCount)
 
 		for j := i; j < batchEnd; j++ {
 			cryptorand.Read(data)

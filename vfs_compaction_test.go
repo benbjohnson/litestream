@@ -1,5 +1,4 @@
 //go:build vfs
-// +build vfs
 
 package litestream_test
 

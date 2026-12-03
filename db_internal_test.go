@@ -419,7 +419,7 @@ func TestReplica_SyncOnceLimitsLTXFiles(t *testing.T) {
 	if err := db.Sync(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		if _, err := sqldb.Exec(`INSERT INTO t DEFAULT VALUES;`); err != nil {
 			t.Fatal(err)
 		}
@@ -2479,7 +2479,7 @@ func testCheckpointSnapshot(t *testing.T, mode string) {
 		t.Fatal(err)
 	}
 	// Insert enough data to have a meaningful WAL
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		data := fmt.Sprintf("test data padding row %d with extra content", i)
 		if _, err := sqldb.Exec(`INSERT INTO t VALUES (?, ?)`, i, data); err != nil {
 			t.Fatal(err)
@@ -2584,9 +2584,9 @@ func TestDB_MultipleCheckpointsWithWrites(t *testing.T) {
 	snapshotCount := 0
 
 	// Simulate multiple checkpoint cycles with writes
-	for cycle := 0; cycle < 5; cycle++ {
+	for cycle := range 5 {
 		// Insert some data
-		for i := 0; i < 10; i++ {
+		for i := range 10 {
 			if _, err := sqldb.Exec(`INSERT INTO t VALUES (?, ?)`, cycle*100+i, "data"); err != nil {
 				t.Fatal(err)
 			}
@@ -2799,7 +2799,7 @@ func TestDB_IdleCheckpointSnapshotLoop(t *testing.T) {
 
 	// Bulk inserts WITHOUT transaction (as in the bug report)
 	// This creates many WAL frames that will trigger a checkpoint
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		if _, err := sqldb.Exec(`INSERT INTO test VALUES (?, ?)`, i, "test data padding"); err != nil {
 			t.Fatal(err)
 		}
@@ -2818,7 +2818,7 @@ func TestDB_IdleCheckpointSnapshotLoop(t *testing.T) {
 
 	// Now the database is IDLE - no more application writes
 	// Simulate multiple sync cycles (as would happen with MonitorInterval)
-	for cycle := 0; cycle < 5; cycle++ {
+	for range 5 {
 		if err := db.Sync(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -2882,7 +2882,7 @@ func TestDB_Issue994_RunawayDiskUsage(t *testing.T) {
 
 	// Bulk inserts without a wrapping transaction (matches the #994 scenario).
 	// This builds up WAL frames and will trigger checkpoint thresholds.
-	for i := 0; i < 200; i++ {
+	for i := range 200 {
 		if _, err := sqldb.Exec(`INSERT INTO test VALUES (?, ?)`, i, "padding data for disk usage test"); err != nil {
 			t.Fatal(err)
 		}
@@ -2906,7 +2906,7 @@ func TestDB_Issue994_RunawayDiskUsage(t *testing.T) {
 	// Run 20 idle sync cycles (no application writes).
 	// With the #994 bug, each cycle would create a new LTX snapshot file,
 	// causing linear disk growth.
-	for cycle := 0; cycle < 20; cycle++ {
+	for range 20 {
 		if err := db.Sync(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -2993,7 +2993,7 @@ func TestDB_WALPageCoverage_AllNewPagesPresent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		blob := make([]byte, 3000)
 		if _, err := sqldb.Exec(`INSERT INTO t VALUES (?, ?)`, i, blob); err != nil {
 			t.Fatal(err)
@@ -3072,7 +3072,7 @@ func TestDB_WriteLTXFromWAL_PageGrowthCoverage(t *testing.T) {
 	if _, err := sqldb.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, data BLOB)`); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		if _, err := sqldb.Exec(`INSERT INTO t VALUES (?, ?)`, i, make([]byte, 100)); err != nil {
 			t.Fatal(err)
 		}
@@ -3345,7 +3345,7 @@ func TestDB_Sync_CompactionValidAfterGrowthAndCheckpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for i := 0; i < 50; i++ {
+	for i := range 50 {
 		blob := make([]byte, 3000)
 		if _, err := sqldb.Exec(`INSERT INTO t VALUES (?, ?)`, i, blob); err != nil {
 			t.Fatal(err)
@@ -3600,7 +3600,7 @@ func TestDB_CheckpointPageGapWithConcurrentWrites(t *testing.T) {
 	}
 
 	// Step 2: Write data to grow the database significantly
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		blob := make([]byte, 4000)
 		if _, err := sqldb.Exec(`INSERT INTO t VALUES (?, ?)`, i, blob); err != nil {
 			t.Fatal(err)
@@ -3622,7 +3622,7 @@ func TestDB_CheckpointPageGapWithConcurrentWrites(t *testing.T) {
 	writerCtx, cancelWriter := context.WithCancel(ctx)
 	writerDone := make(chan error, 1)
 	writerStarted := make(chan struct{})
-	var writtenRows int64
+	var writtenRows atomic.Int64
 
 	go func() {
 		var i int64 = 100
@@ -3645,7 +3645,7 @@ func TestDB_CheckpointPageGapWithConcurrentWrites(t *testing.T) {
 					writerDone <- err
 					return
 				}
-				atomic.AddInt64(&writtenRows, 1)
+				writtenRows.Add(1)
 				if !started {
 					close(writerStarted)
 					started = true
@@ -3681,7 +3681,7 @@ func TestDB_CheckpointPageGapWithConcurrentWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rows := atomic.LoadInt64(&writtenRows)
+	rows := writtenRows.Load()
 	t.Logf("concurrent writer inserted %d rows during/around checkpoint", rows)
 	if rows == 0 {
 		t.Fatal("concurrent writer inserted 0 rows — race was not exercised")
@@ -4609,7 +4609,7 @@ func TestSyncRestoreIntegrity(t *testing.T) {
 		iterations: 20,
 		insertRows: func(t *testing.T, ctx context.Context, sqldb *sql.DB, i int) {
 			t.Helper()
-			for j := 0; j < 10; j++ {
+			for j := range 10 {
 				uid := fmt.Sprintf("uid-%d-%d", i, j)
 				_, err := sqldb.ExecContext(ctx,
 					`INSERT INTO data (_uid, _resource_version, _updated_at, name, data_json, is_active)
@@ -4640,7 +4640,7 @@ func TestSyncRestoreIntegrity_WithCheckpoints(t *testing.T) {
 		iterations: 30,
 		insertRows: func(t *testing.T, ctx context.Context, sqldb *sql.DB, i int) {
 			t.Helper()
-			for j := 0; j < 20; j++ {
+			for j := range 20 {
 				_, err := sqldb.ExecContext(ctx,
 					`INSERT INTO t (val, extra) VALUES (?, ?)`,
 					fmt.Sprintf("val-%d-%d", i, j),
@@ -4783,9 +4783,7 @@ func TestDB_SnapshotReaderConsistentDuringConcurrentCheckpoints(t *testing.T) {
 	errCh := make(chan error, 2)
 	var wg sync.WaitGroup
 
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for v := int64(1); ; v++ {
 			select {
 			case <-stop:
@@ -4805,11 +4803,9 @@ func TestDB_SnapshotReaderConsistentDuringConcurrentCheckpoints(t *testing.T) {
 				return
 			}
 		}
-	}()
+	})
 
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for {
 			select {
 			case <-stop:
@@ -4827,7 +4823,7 @@ func TestDB_SnapshotReaderConsistentDuringConcurrentCheckpoints(t *testing.T) {
 				time.Sleep(time.Millisecond)
 			}
 		}
-	}()
+	})
 
 	var loMatchN, hiMatchN int
 	for i := range 15 {
@@ -5234,9 +5230,7 @@ func TestDB_ConcurrentMetricOwners(t *testing.T) {
 	})
 	var wg sync.WaitGroup
 	for range 20 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range 20 {
 				db := NewDB(path)
 				db.syncNCounter.Inc()
@@ -5244,7 +5238,7 @@ func TestDB_ConcurrentMetricOwners(t *testing.T) {
 					t.Error(err)
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	if got := gatherDBSeries(t, path); len(got) == 0 {

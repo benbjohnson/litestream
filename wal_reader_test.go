@@ -277,8 +277,7 @@ func TestWALReader(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("unexpected error: %#v", err)
 		}
-		var pfmError *litestream.PrevFrameMismatchError
-		if errors.As(err, &pfmError) {
+		if _, ok := errors.AsType[*litestream.PrevFrameMismatchError](err); ok {
 			t.Fatal("context cancellation must not be reported as a prev frame mismatch")
 		}
 	})
