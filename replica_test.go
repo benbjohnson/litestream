@@ -81,6 +81,76 @@ func TestReplica_InvalidatePos_HealsL0Gap(t *testing.T) {
 	}
 }
 
+func TestReplica_InvalidatePos_MissingLocalFileReturnsLTXError(t *testing.T) {
+	db, sqldb := testingutil.MustOpenDBs(t)
+	defer func() {
+		if err := sqldb.Close(); err != nil {
+			t.Errorf("close sqldb: %v", err)
+		}
+		if err := db.Close(context.Background()); err != nil {
+			var closeLTXErr *litestream.LTXError
+			if !errors.As(err, &closeLTXErr) {
+				t.Errorf("unexpected close error: %v", err)
+			}
+		}
+	}()
+
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqldb.ExecContext(t.Context(), `CREATE TABLE t (id INT)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		if _, err := sqldb.ExecContext(t.Context(), `INSERT INTO t (id) VALUES (?)`, i); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Replica.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	dpos, err := db.Pos()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dpos.TXID < 4 {
+		t.Fatalf("expected at least 4 transactions, got %s", dpos.TXID)
+	}
+
+	// Remove an interior L0 file both remotely and locally so healing cannot
+	// re-upload it from disk. Sync must surface an auto-recoverable LTXError
+	// rather than silently advancing past the unhealable gap.
+	gapTXID := dpos.TXID - 1
+	if err := db.Replica.Client.DeleteLTXFiles(t.Context(), []*ltx.FileInfo{
+		{Level: 0, MinTXID: gapTXID, MaxTXID: gapTXID},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(db.LTXPath(0, gapTXID, gapTXID)); err != nil {
+		t.Fatal(err)
+	}
+
+	db.Replica.InvalidatePos()
+	err = db.Replica.Sync(t.Context())
+	var ltxErr *litestream.LTXError
+	if !errors.As(err, &ltxErr) {
+		t.Fatalf("expected *litestream.LTXError, got %v", err)
+	}
+	if ltxErr.Op != "open" || ltxErr.Level != 0 || ltxErr.MinTXID != uint64(gapTXID) || ltxErr.MaxTXID != uint64(gapTXID) {
+		t.Fatalf("unexpected LTXError: %+v", ltxErr)
+	}
+	if !ltxErr.IsAutoRecoverable() {
+		t.Fatalf("expected LTXError to be auto-recoverable: %+v", ltxErr)
+	}
+}
+
 func TestReplica_Sync(t *testing.T) {
 	db, sqldb := testingutil.MustOpenDBs(t)
 	defer testingutil.MustCloseDBs(t, db, sqldb)
