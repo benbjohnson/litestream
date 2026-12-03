@@ -37,6 +37,7 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 	jsonOutput := fs.Bool("json", false, "output raw JSON")
 	fs.BoolVar(&opt.Follow, "f", false, "follow mode")
 	fs.DurationVar(&opt.FollowInterval, "follow-interval", opt.FollowInterval, "polling interval for follow mode")
+	fs.DurationVar(&opt.FollowLockTimeout, "follow-lock-timeout", opt.FollowLockTimeout, "maximum wait for database locks in follow mode")
 	integrityCheck := fs.String("integrity-check", "none", "post-restore integrity check: none, quick, or full")
 	fs.Usage = c.Usage
 	if err := fs.Parse(args); err != nil {
@@ -48,6 +49,8 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 		}
 	} else if fs.NArg() > 1 {
 		return fmt.Errorf("too many arguments")
+	} else if opt.FollowLockTimeout <= 0 {
+		return fmt.Errorf("-follow-lock-timeout must be positive")
 	}
 
 	logOutput := os.Stdout
@@ -412,11 +415,19 @@ Arguments:
 	    Follow mode. After restoring, continuously poll for and apply
 	    new changes. Similar to tail -f. The restored database should
 	    only be opened in read-only mode by consumers.
+	    Follow exits with an error if applying updates fails or database
+	    locks cannot be acquired within -follow-lock-timeout.
+	    Keep read transactions short and use DELETE journal mode on the replica.
+	    WAL connections can retain locks until closed, even between queries.
 	    Cannot be used with -txid or -timestamp.
 
 	-follow-interval DURATION
 	    Polling interval for follow mode.
 	    Defaults to 1s.
+
+	-follow-lock-timeout DURATION
+	    Maximum wait for SQLite database locks in follow mode.
+	    Defaults to 5s.
 
 	-parallelism NUM
 	    Deprecated. Accepted for compatibility but has no effect in 0.5.x.

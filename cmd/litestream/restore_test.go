@@ -75,6 +75,44 @@ func TestRestoreCommand_FollowIntervalFlag(t *testing.T) {
 	}
 }
 
+func TestRestoreCommand_FollowLockTimeoutFlag(t *testing.T) {
+	t.Run("RejectsNonPositiveAndInvalid", func(t *testing.T) {
+		for _, tt := range []struct {
+			name    string
+			val     string
+			wantErr string
+		}{
+			{name: "Zero", val: "0", wantErr: "-follow-lock-timeout must be positive"},
+			{name: "Negative", val: "-1s", wantErr: "-follow-lock-timeout must be positive"},
+			{name: "InvalidDuration", val: "notaduration", wantErr: "invalid value"},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				cmd := &RestoreCommand{}
+				err := cmd.Run(context.Background(), []string{"-follow-lock-timeout", tt.val, "file:///tmp/replica"})
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				if !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("error=%q, want substring %q", err.Error(), tt.wantErr)
+				}
+			})
+		}
+	})
+
+	t.Run("AcceptsPositiveDuration", func(t *testing.T) {
+		// Passes flag parsing and validation, then fails downstream on missing -o
+		// for a replica URL, proving RestoreCommand.Run registers and accepts the flag.
+		cmd := &RestoreCommand{}
+		err := cmd.Run(context.Background(), []string{"-follow-lock-timeout", "500ms", "s3://bucket/prefix"})
+		if err == nil {
+			t.Fatal("expected missing output path error, got nil")
+		}
+		if !strings.Contains(err.Error(), "-o is required") {
+			t.Fatalf("error=%q, want downstream -o required error", err.Error())
+		}
+	})
+}
+
 func TestRestoreCommand_RunMissingOutputPathForReplicaURL(t *testing.T) {
 	cmd := &RestoreCommand{}
 	err := cmd.Run(context.Background(), []string{"s3://bucket/prefix"})

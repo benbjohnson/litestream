@@ -1,6 +1,7 @@
 package litestream
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
 	"encoding/binary"
@@ -691,7 +692,7 @@ func (r *Replica) restore(ctx context.Context, opt RestoreOptions, restoredTXID 
 			}
 
 			r.Logger().Info("resuming follow mode from crash recovery", "txid", txid, "output", opt.OutputPath)
-			return r.follow(ctx, opt.OutputPath, txid, opt.FollowInterval)
+			return r.follow(ctx, opt.OutputPath, txid, opt.FollowInterval, opt.FollowLockTimeout)
 		}
 	}
 
@@ -777,6 +778,21 @@ func (r *Replica) restore(ctx context.Context, opt RestoreOptions, restoredTXID 
 		}
 	}
 
+	if opt.Follow {
+		// Rewrite SQLite header bytes 18-19 to DELETE journal mode (0x01, 0x01)
+		// before publishing the follower database so read-only consumers do not
+		// open it in WAL mode and retain persistent SHARED locks between queries.
+		fi, err := f.Stat()
+		if err != nil {
+			return fmt.Errorf("stat restored database for follow: %w", err)
+		}
+		if fi.Size() >= 28 {
+			if _, err := f.WriteAt([]byte{0x01, 0x01}, 18); err != nil {
+				return fmt.Errorf("set delete journal mode for follow: %w", err)
+			}
+		}
+	}
+
 	if err := f.Sync(); err != nil {
 		return err
 	} else if err := f.Close(); err != nil {
@@ -810,7 +826,7 @@ func (r *Replica) restore(ctx context.Context, opt RestoreOptions, restoredTXID 
 		if err := WriteTXIDFile(opt.OutputPath, maxTXID); err != nil {
 			return fmt.Errorf("write initial txid file: %w", err)
 		}
-		return r.follow(ctx, opt.OutputPath, maxTXID, opt.FollowInterval)
+		return r.follow(ctx, opt.OutputPath, maxTXID, opt.FollowInterval, opt.FollowLockTimeout)
 	}
 
 	if restoredTXID != nil {
@@ -945,7 +961,7 @@ func (r *Replica) restorePlan(ctx context.Context, f *os.File, infos []*ltx.File
 // follow enters a continuous restore loop, polling for new LTX files and
 // applying them to the restored database. It blocks until the context is
 // cancelled (e.g. Ctrl+C). Returns nil on clean shutdown.
-func (r *Replica) follow(ctx context.Context, outputPath string, lastTXID ltx.TXID, interval time.Duration) error {
+func (r *Replica) follow(ctx context.Context, outputPath string, lastTXID ltx.TXID, interval, lockTimeout time.Duration) error {
 	f, err := os.OpenFile(outputPath, os.O_RDWR, 0)
 	if err != nil {
 		return fmt.Errorf("open database for follow: %w", err)
@@ -955,58 +971,116 @@ func (r *Replica) follow(ctx context.Context, outputPath string, lastTXID ltx.TX
 		_ = f.Close()
 	}()
 
-	// Read page size from SQLite header (offset 16, 2 bytes, big-endian).
-	var buf [2]byte
-	if _, err := f.ReadAt(buf[:], 16); err != nil {
-		return fmt.Errorf("read page size from database header: %w", err)
-	}
-	pageSize := uint32(buf[0])<<8 | uint32(buf[1])
-	if pageSize == 1 {
-		pageSize = 65536
-	}
-
 	if interval <= 0 {
 		interval = DefaultFollowInterval
 	}
+	if lockTimeout <= 0 {
+		lockTimeout = DefaultFollowLockTimeout
+	}
 
-	r.Logger().Info("entering follow mode", "output", outputPath, "txid", lastTXID, "interval", interval)
+	// Read page size (offset 16-17) and journal mode (offset 18-19) from the
+	// SQLite header. Normalize older WAL-mode follower databases to DELETE mode
+	// before polling so read-only consumers do not retain persistent SHARED locks.
+	var hdr [4]byte
+	if _, err := f.ReadAt(hdr[:], 16); err != nil {
+		return fmt.Errorf("read database header: %w", err)
+	}
+	pageSize := uint32(hdr[0])<<8 | uint32(hdr[1])
+	if pageSize == 1 {
+		pageSize = 65536
+	}
+	if hdr[2] != 0x01 || hdr[3] != 0x01 {
+		if err := ensureFollowDeleteJournalMode(ctx, f, lockTimeout); err != nil {
+			return err
+		}
+	}
+
+	r.Logger().Info("entering follow mode", "output", outputPath, "txid", lastTXID, "interval", interval, "lock_timeout", lockTimeout)
 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	var consecutiveErrors int
 	for {
 		select {
 		case <-ctx.Done():
 			r.Logger().Info("follow mode stopped")
 			return nil
 		case <-ticker.C:
-			newTXID, err := r.applyNewLTXFiles(ctx, f, lastTXID, pageSize)
+			newTXID, err := r.applyNewLTXFiles(ctx, f, lastTXID, pageSize, lockTimeout)
 			if err != nil {
-				if ctx.Err() != nil {
-					r.Logger().Info("follow mode stopped")
-					return nil
-				}
-				consecutiveErrors++
-				r.Logger().Error("follow: error applying updates", "err", err, "consecutive_errors", consecutiveErrors)
-				continue
+				err = fmt.Errorf("follow: apply updates: %w", err)
 			}
 			if newTXID > lastTXID {
-				if err := WriteTXIDFile(outputPath, newTXID); err != nil {
-					return fmt.Errorf("write txid file: %w", err)
+				if writeErr := WriteTXIDFile(outputPath, newTXID); writeErr != nil {
+					return errors.Join(err, fmt.Errorf("write txid file: %w", writeErr))
 				}
 				r.Logger().Info("follow: applied updates", "from_txid", lastTXID, "to_txid", newTXID)
 				lastTXID = newTXID
-				consecutiveErrors = 0
+			}
+			if err != nil {
+				if ctx.Err() != nil && onlyContextError(err, ctx.Err()) {
+					r.Logger().Info("follow mode stopped")
+					return nil
+				}
+				return err
 			}
 		}
 	}
 }
 
+func lockFollowFile(ctx context.Context, f *os.File, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = DefaultFollowLockTimeout
+	}
+	lockCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return internal.LockFileExclusive(lockCtx, f)
+}
+
+func ensureFollowDeleteJournalMode(ctx context.Context, f *os.File, lockTimeout time.Duration) (retErr error) {
+	if err := lockFollowFile(ctx, f, lockTimeout); err != nil {
+		return fmt.Errorf("acquire exclusive lock to set delete journal mode: %w", err)
+	}
+	defer func() {
+		retErr = errors.Join(retErr, internal.UnlockFile(f))
+	}()
+	if _, err := f.WriteAt([]byte{0x01, 0x01}, 18); err != nil {
+		return fmt.Errorf("set delete journal mode for follow: %w", err)
+	}
+	return f.Sync()
+}
+
+// onlyContextError reports whether every leaf in err matches ctxErr. Unlike
+// isShutdownError (which uses errors.Is and matches if any leaf in an
+// errors.Join tree is a context error), follow mode must not discard a joined
+// cleanup or UnlockFile error when ctx is cancelled.
+func onlyContextError(err, ctxErr error) bool {
+	for err != nil {
+		switch wrapped := err.(type) {
+		case interface{ Unwrap() []error }:
+			causes := wrapped.Unwrap()
+			if len(causes) == 0 {
+				return false
+			}
+			for _, cause := range causes {
+				if !onlyContextError(cause, ctxErr) {
+					return false
+				}
+			}
+			return true
+		case interface{ Unwrap() error }:
+			err = wrapped.Unwrap()
+		default:
+			return errors.Is(err, ctxErr)
+		}
+	}
+	return false
+}
+
 // applyNewLTXFiles polls for new LTX files and applies them to the database.
 // It starts from level 0 and falls back to higher levels if there are gaps
 // (e.g., level 0 files were compacted away).
-func (r *Replica) applyNewLTXFiles(ctx context.Context, f *os.File, afterTXID ltx.TXID, pageSize uint32) (ltx.TXID, error) {
+func (r *Replica) applyNewLTXFiles(ctx context.Context, f *os.File, afterTXID ltx.TXID, pageSize uint32, lockTimeout time.Duration) (ltx.TXID, error) {
 	currentTXID := afterTXID
 
 	// Poll level 0 for the most recent incremental files. Level 0 files hold
@@ -1035,11 +1109,10 @@ func (r *Replica) applyNewLTXFiles(ctx context.Context, f *os.File, afterTXID lt
 
 		// If there's a gap, try to fill it from higher compaction levels.
 		if info.MinTXID > currentTXID+1 {
-			bridgedTXID, err := r.fillFollowGap(ctx, f, currentTXID, info.MinTXID, pageSize)
+			currentTXID, err = r.fillFollowGap(ctx, f, currentTXID, info.MinTXID, pageSize, lockTimeout)
 			if err != nil {
 				return closeLevel0(err)
 			}
-			currentTXID = bridgedTXID
 
 			// Re-check if this file is still needed after bridging.
 			if info.MaxTXID <= currentTXID {
@@ -1055,7 +1128,7 @@ func (r *Replica) applyNewLTXFiles(ctx context.Context, f *os.File, afterTXID lt
 			continue
 		}
 
-		if err := r.applyLTXFile(ctx, f, info, pageSize); err != nil {
+		if err := r.applyLTXFile(ctx, f, info, pageSize, lockTimeout); err != nil {
 			return closeLevel0(fmt.Errorf(
 				"apply ltx file (level=%d, min=%s, max=%s): %w",
 				info.Level, info.MinTXID, info.MaxTXID, err,
@@ -1072,11 +1145,7 @@ func (r *Replica) applyNewLTXFiles(ctx context.Context, f *os.File, afterTXID lt
 	}
 
 	if !sawLevel0 {
-		bridgedTXID, err := r.fillFollowGap(ctx, f, currentTXID, currentTXID+1, pageSize)
-		if err != nil {
-			return currentTXID, err
-		}
-		currentTXID = bridgedTXID
+		return r.fillFollowGap(ctx, f, currentTXID, currentTXID+1, pageSize, lockTimeout)
 	}
 
 	return currentTXID, nil
@@ -1090,24 +1159,72 @@ func (r *Replica) applyNewLTXFiles(ctx context.Context, f *os.File, afterTXID lt
 // (bytes 18-19) to indicate DELETE journal mode instead of WAL mode, and
 // increment the file change counter (bytes 24-27) to invalidate cached
 // pages in other connections.
-func (r *Replica) applyLTXFile(ctx context.Context, f *os.File, info *ltx.FileInfo, pageSize uint32) error {
+func (r *Replica) applyLTXFile(ctx context.Context, f *os.File, info *ltx.FileInfo, pageSize uint32, lockTimeout time.Duration) (retErr error) {
 	rc, err := r.Client.OpenLTXFile(ctx, info.Level, info.MinTXID, info.MaxTXID, 0, 0)
 	if err != nil {
 		return fmt.Errorf("open ltx file: %w", err)
 	}
-	defer rc.Close()
+	rcClosed := false
+	defer func() {
+		if !rcClosed {
+			_ = rc.Close()
+		}
+	}()
 
-	dec := newRestoreDecoder(rc)
-	if err := dec.DecodeHeader(); err != nil {
+	// Spool and checksum-verify the LTX file locally before acquiring the
+	// exclusive database lock so network latency never extends lock hold time
+	// and a truncated or corrupt stream cannot leave a partially written DB.
+	tmpFile, err := os.CreateTemp(filepath.Dir(f.Name()), ".litestream-follow-*.ltx")
+	if err != nil {
+		return fmt.Errorf("create temp ltx file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	defer func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+	}()
+
+	data := make([]byte, pageSize)
+	bw := bufio.NewWriter(tmpFile)
+	verifyDec := newRestoreDecoder(io.TeeReader(rc, bw))
+	if err := verifyDec.DecodeHeader(); err != nil {
 		return fmt.Errorf("decode header: %w", err)
+	}
+	for {
+		var phdr ltx.PageHeader
+		if err := verifyDec.DecodePage(&phdr, data); err == io.EOF {
+			break
+		} else if err != nil {
+			return fmt.Errorf("decode page: %w", err)
+		}
+	}
+	if err := verifyDec.Close(); err != nil {
+		return fmt.Errorf("close decoder: %w", err)
+	}
+	rcClosed = true
+	if err := rc.Close(); err != nil {
+		return fmt.Errorf("close ltx reader: %w", err)
+	}
+	if err := bw.Flush(); err != nil {
+		return fmt.Errorf("flush temp ltx file: %w", err)
+	}
+	if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("seek temp ltx file: %w", err)
+	}
+
+	dec := newRestoreDecoder(bufio.NewReader(tmpFile))
+	if err := dec.DecodeHeader(); err != nil {
+		return fmt.Errorf("decode spooled header: %w", err)
 	}
 
 	hdr := dec.Header()
 
-	if err := internal.LockFileExclusive(f); err != nil {
+	if err := lockFollowFile(ctx, f, lockTimeout); err != nil {
 		return fmt.Errorf("acquire exclusive lock: %w", err)
 	}
-	defer internal.UnlockFile(f)
+	defer func() {
+		retErr = errors.Join(retErr, internal.UnlockFile(f))
+	}()
 
 	var counter [4]byte
 	if n, err := f.ReadAt(counter[:], 24); err != nil && !(err == io.EOF && n == 0) {
@@ -1117,7 +1234,6 @@ func (r *Replica) applyLTXFile(ctx context.Context, f *os.File, info *ltx.FileIn
 
 	for {
 		var phdr ltx.PageHeader
-		data := make([]byte, pageSize)
 		if err := dec.DecodePage(&phdr, data); err == io.EOF {
 			break
 		} else if err != nil {
@@ -1165,7 +1281,7 @@ func (r *Replica) applyLTXFile(ctx context.Context, f *os.File, info *ltx.FileIn
 
 // fillFollowGap attempts to bridge a gap in level 0 files by searching
 // higher compaction levels for a file that covers the missing TXID range.
-func (r *Replica) fillFollowGap(ctx context.Context, f *os.File, afterTXID ltx.TXID, gapMinTXID ltx.TXID, pageSize uint32) (ltx.TXID, error) {
+func (r *Replica) fillFollowGap(ctx context.Context, f *os.File, afterTXID ltx.TXID, gapMinTXID ltx.TXID, pageSize uint32, lockTimeout time.Duration) (ltx.TXID, error) {
 	currentTXID := afterTXID
 
 	for level := 1; level < SnapshotLevel; level++ {
@@ -1197,7 +1313,7 @@ func (r *Replica) fillFollowGap(ctx context.Context, f *os.File, afterTXID ltx.T
 				continue
 			}
 
-			if err := r.applyLTXFile(ctx, f, info, pageSize); err != nil {
+			if err := r.applyLTXFile(ctx, f, info, pageSize, lockTimeout); err != nil {
 				return closeLevel(fmt.Errorf(
 					"apply gap-fill ltx file (level=%d, min=%s, max=%s): %w",
 					info.Level, info.MinTXID, info.MaxTXID, err,

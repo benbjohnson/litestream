@@ -3473,6 +3473,12 @@ const DefaultRestoreParallelism = 8
 // DefaultFollowInterval is the default polling interval for follow mode.
 const DefaultFollowInterval = 1 * time.Second
 
+// DefaultFollowLockTimeout is the default maximum duration follow mode waits
+// to acquire an exclusive SQLite lock before returning an error.
+// Five seconds lets short readers drain while bounding PENDING_BYTE
+// starvation to match typical SQLite busy_timeout values.
+const DefaultFollowLockTimeout = 5 * time.Second
+
 // IntegrityCheckMode specifies the level of integrity checking after restore.
 type IntegrityCheckMode int
 
@@ -3506,6 +3512,11 @@ type RestoreOptions struct {
 	// FollowInterval specifies how often to poll for new LTX files in follow mode.
 	FollowInterval time.Duration
 
+	// FollowLockTimeout specifies how long follow mode waits to acquire an
+	// exclusive SQLite lock before returning an error.
+	// If zero or negative, defaults to DefaultFollowLockTimeout.
+	FollowLockTimeout time.Duration
+
 	// IntegrityCheck specifies the level of integrity checking after restore.
 	// Zero value (IntegrityCheckNone) skips the check for backward compatibility.
 	IntegrityCheck IntegrityCheckMode
@@ -3514,8 +3525,9 @@ type RestoreOptions struct {
 // NewRestoreOptions returns a new instance of RestoreOptions with defaults.
 func NewRestoreOptions() RestoreOptions {
 	return RestoreOptions{
-		Parallelism:    DefaultRestoreParallelism,
-		FollowInterval: DefaultFollowInterval,
+		Parallelism:       DefaultRestoreParallelism,
+		FollowInterval:    DefaultFollowInterval,
+		FollowLockTimeout: DefaultFollowLockTimeout,
 	}
 }
 
