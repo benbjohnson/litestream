@@ -2,6 +2,7 @@ package litestream
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/binary"
@@ -12,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -38,13 +38,13 @@ var errReplicaWaitForData = errors.New("no position, waiting for data")
 type Replica struct {
 	db *DB
 
-	mu            sync.RWMutex
-	pos           ltx.Pos // current replicated position
-	remoteL0Files []ltx.FileInfo
+	mu  sync.RWMutex
+	pos ltx.Pos // current replicated position
 
-	syncSem     *semaphore.Weighted
-	syncWaiters atomic.Int64 // diagnostic instrumentation: goroutines queued on syncSem
-	posInvalid  atomic.Bool  // position must be recalculated on next sync
+	syncSem       *semaphore.Weighted
+	syncWaiters   atomic.Int64   // diagnostic instrumentation: goroutines queued on syncSem
+	remoteL0Files []ltx.FileInfo // guarded by syncSem; remote L0 files above a detected gap
+	posInvalid    atomic.Bool    // position must be recalculated on next sync
 
 	muf sync.Mutex
 	f   *os.File // long-running file descriptor to avoid non-OFD lock issues
@@ -215,8 +215,15 @@ func (r *Replica) syncOnce(ctx context.Context, maxSyncLTXFiles int) (result rep
 		if err := ctx.Err(); err != nil {
 			return result, context.Cause(ctx)
 		}
-		i := sort.Search(len(r.remoteL0Files), func(i int) bool { return r.remoteL0Files[i].MinTXID > txID })
-		if i > 0 && r.remoteL0Files[i-1].MaxTXID >= txID {
+		if _, found := slices.BinarySearchFunc(r.remoteL0Files, txID, func(info ltx.FileInfo, target ltx.TXID) int {
+			if info.MaxTXID < target {
+				return -1
+			}
+			if info.MinTXID > target {
+				return 1
+			}
+			return 0
+		}); found {
 			r.SetPos(ltx.Pos{TXID: txID})
 			continue
 		}
@@ -286,8 +293,9 @@ func (r *Replica) uploadLTXFile(ctx context.Context, level int, minTXID, maxTXID
 // calcPos returns the position replication should resume from for level 0.
 // Files already compacted into level 1 are ignored. If a TXID gap exists in
 // the remaining L0 files, the returned position stops just before the gap so
-// the missing files are re-uploaded from disk; resuming from the maximum
-// TXID would leave the gap in place permanently and block compaction.
+// the missing files are re-uploaded from disk, and l0Files contains the sorted
+// remote L0 files above the gap so sync can skip re-uploading them. When no
+// gap exists, l0Files is nil.
 func (r *Replica) calcPos(ctx context.Context) (pos ltx.Pos, l0Files []ltx.FileInfo, err error) {
 	l1Info, err := r.MaxLTXFileInfo(ctx, 1)
 	if err != nil {
@@ -311,10 +319,12 @@ func (r *Replica) calcPos(ctx context.Context) (pos ltx.Pos, l0Files []ltx.FileI
 	if err := itr.Close(); err != nil {
 		return pos, nil, fmt.Errorf("close l0 iterator: %w", err)
 	}
-	sort.Slice(l0Files, func(i, j int) bool { return l0Files[i].MinTXID < l0Files[j].MinTXID })
+	slices.SortFunc(l0Files, func(a, b ltx.FileInfo) int {
+		return cmp.Or(cmp.Compare(a.MinTXID, b.MinTXID), cmp.Compare(a.MaxTXID, b.MaxTXID))
+	})
 
 	txID := l1Info.MaxTXID
-	for _, info := range l0Files {
+	for i, info := range l0Files {
 		if info.MaxTXID <= txID {
 			continue // already compacted into L1
 		}
@@ -323,11 +333,11 @@ func (r *Replica) calcPos(ctx context.Context) (pos ltx.Pos, l0Files []ltx.FileI
 				"ltx_level", 0,
 				"expected_min_txid", txID+1,
 				"actual_min_txid", info.MinTXID)
-			break
+			return ltx.Pos{TXID: txID}, slices.Clone(l0Files[i:]), nil
 		}
 		txID = info.MaxTXID
 	}
-	return ltx.Pos{TXID: txID}, l0Files, nil
+	return ltx.Pos{TXID: txID}, nil, nil
 }
 
 // InvalidatePos marks the replica position for recalculation on the next

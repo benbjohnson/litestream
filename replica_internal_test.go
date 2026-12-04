@@ -1554,20 +1554,21 @@ func TestReplica_CalcPos(t *testing.T) {
 	}
 
 	for _, tt := range []struct {
-		name     string
-		l1       []*ltx.FileInfo
-		l0       []*ltx.FileInfo
-		want     ltx.TXID
-		wantSeek ltx.TXID
+		name         string
+		l1           []*ltx.FileInfo
+		l0           []*ltx.FileInfo
+		want         ltx.TXID
+		wantSeek     ltx.TXID
+		wantAboveGap []ltx.TXID
 	}{
 		{name: "Empty"},
 		{name: "NoGapResumesAtMax", l0: l0(1, 2, 3), want: 3},
-		{name: "EmptyL1InteriorGapStopsBeforeGap", l0: l0(1, 2, 4, 5), want: 2},
+		{name: "EmptyL1InteriorGapStopsBeforeGap", l0: l0(1, 2, 4, 5), want: 2, wantAboveGap: []ltx.TXID{4, 5}},
 		{name: "EmptyL1LeadingFilesAcceptedAsIs", l0: l0(3, 4, 5), want: 5},
 		{name: "L0BelowL1Ignored", l1: []*ltx.FileInfo{{Level: 1, MinTXID: 1, MaxTXID: 3}}, l0: l0(1, 2, 3), want: 3, wantSeek: 4},
-		{name: "GapAboveL1BoundaryResumesAtL1", l1: []*ltx.FileInfo{{Level: 1, MinTXID: 1, MaxTXID: 3}}, l0: l0(1, 2, 3, 5, 6), want: 3, wantSeek: 4},
-		{name: "InteriorGapAboveL1StopsBeforeGap", l1: []*ltx.FileInfo{{Level: 1, MinTXID: 1, MaxTXID: 3}}, l0: l0(4, 5, 7), want: 5, wantSeek: 4},
-		{name: "UnsortedListingWithGap", l0: l0(4, 1, 2), want: 2},
+		{name: "GapAboveL1BoundaryResumesAtL1", l1: []*ltx.FileInfo{{Level: 1, MinTXID: 1, MaxTXID: 3}}, l0: l0(1, 2, 3, 5, 6), want: 3, wantSeek: 4, wantAboveGap: []ltx.TXID{5, 6}},
+		{name: "InteriorGapAboveL1StopsBeforeGap", l1: []*ltx.FileInfo{{Level: 1, MinTXID: 1, MaxTXID: 3}}, l0: l0(4, 5, 7), want: 5, wantSeek: 4, wantAboveGap: []ltx.TXID{7}},
+		{name: "UnsortedListingWithGap", l0: l0(4, 1, 2), want: 2, wantAboveGap: []ltx.TXID{4}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var gotSeek ltx.TXID
@@ -1585,7 +1586,7 @@ func TestReplica_CalcPos(t *testing.T) {
 			}
 
 			r := NewReplicaWithClient(nil, client)
-			pos, _, err := r.calcPos(t.Context())
+			pos, l0Files, err := r.calcPos(t.Context())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1594,6 +1595,13 @@ func TestReplica_CalcPos(t *testing.T) {
 			}
 			if gotSeek != tt.wantSeek {
 				t.Fatalf("l0 seek=%s, want %s", gotSeek, tt.wantSeek)
+			}
+			var gotAboveGap []ltx.TXID
+			for _, f := range l0Files {
+				gotAboveGap = append(gotAboveGap, f.MinTXID)
+			}
+			if !slices.Equal(gotAboveGap, tt.wantAboveGap) {
+				t.Fatalf("l0Files=%v, want %v", gotAboveGap, tt.wantAboveGap)
 			}
 		})
 	}
@@ -1613,6 +1621,213 @@ func TestReplica_CalcPos(t *testing.T) {
 			t.Fatalf("err=%v, want %v", err, want)
 		}
 	})
+}
+
+type gapHealRecordingClient struct {
+	*testReplicaClient
+	l0ListCalls int
+	l0Writes    []ltx.TXID
+	failTXID    ltx.TXID
+	failErr     error
+}
+
+func (c *gapHealRecordingClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+	if level == 0 {
+		c.l0ListCalls++
+	}
+	return c.testReplicaClient.LTXFiles(ctx, level, seek, useMetadata)
+}
+
+func (c *gapHealRecordingClient) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+	if level == 0 {
+		if c.failErr != nil && minTXID == c.failTXID {
+			return nil, c.failErr
+		}
+		c.l0Writes = append(c.l0Writes, minTXID)
+	}
+	return c.testReplicaClient.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
+}
+
+func (c *gapHealRecordingClient) DeleteLTXFiles(_ context.Context, infos []*ltx.FileInfo) error {
+	for _, info := range infos {
+		path := filepath.Join(c.dir, fmt.Sprintf("l%d", info.Level), ltx.FormatFilename(info.MinTXID, info.MaxTXID))
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+func setupGapHealInternalDB(t *testing.T, txCount int) (*DB, *Replica, *gapHealRecordingClient, ltx.TXID) {
+	t.Helper()
+
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "db")
+
+	db := NewDB(dbPath)
+	db.MonitorInterval = 0
+	client := &gapHealRecordingClient{testReplicaClient: &testReplicaClient{dir: t.TempDir()}}
+	r := NewReplicaWithClient(db, client)
+	r.MonitorEnabled = false
+	db.Replica = r
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	sqldb, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqldb.Close() })
+
+	if _, err := sqldb.Exec(`PRAGMA journal_mode = wal;`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqldb.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY);`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for range txCount - 1 {
+		if _, err := sqldb.Exec(`INSERT INTO t DEFAULT VALUES;`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	dpos, err := db.Pos()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int(dpos.TXID) < txCount {
+		t.Fatalf("db txid=%s, want at least %d", dpos.TXID, txCount)
+	}
+
+	// Reset counters after initial sync.
+	client.l0ListCalls = 0
+	client.l0Writes = nil
+
+	return db, r, client, dpos.TXID
+}
+
+func TestReplica_SyncOnce_GapHealLimitedBatches(t *testing.T) {
+	_, r, client, maxTXID := setupGapHealInternalDB(t, 6)
+
+	// Delete two non-adjacent interior L0 files so remote has two gaps
+	// with existing files between and after them.
+	gap1 := maxTXID - 3
+	gap2 := maxTXID - 1
+	if err := client.DeleteLTXFiles(t.Context(), []*ltx.FileInfo{
+		{Level: 0, MinTXID: gap1, MaxTXID: gap1},
+		{Level: 0, MinTXID: gap2, MaxTXID: gap2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	r.InvalidatePos()
+
+	// Batch 1 (limit 1): uploads gap1, skips the existing file between gaps,
+	// then stops at gap2 while retaining remoteL0Files for the next batch.
+	result, err := r.syncOnce(t.Context(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.synced || !result.limited {
+		t.Fatalf("batch 1 result=%+v, want synced=true limited=true", result)
+	}
+	if got, want := r.Pos().TXID, gap2-1; got != want {
+		t.Fatalf("batch 1 pos=%s, want %s", got, want)
+	}
+	if !slices.Equal(client.l0Writes, []ltx.TXID{gap1}) {
+		t.Fatalf("batch 1 writes=%v, want [%s]", client.l0Writes, gap1)
+	}
+	if len(r.remoteL0Files) == 0 {
+		t.Fatal("expected remoteL0Files to be retained across limited batch")
+	}
+
+	// Batch 2 (limit 1): reuses retained remoteL0Files without re-listing,
+	// uploads gap2, skips maxTXID, and clears remoteL0Files on catch-up.
+	result, err = r.syncOnce(t.Context(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.synced || result.limited {
+		t.Fatalf("batch 2 result=%+v, want synced=true limited=false", result)
+	}
+	if got, want := r.Pos().TXID, maxTXID; got != want {
+		t.Fatalf("batch 2 pos=%s, want %s", got, want)
+	}
+	if !slices.Equal(client.l0Writes, []ltx.TXID{gap1, gap2}) {
+		t.Fatalf("total writes=%v, want [%s %s]", client.l0Writes, gap1, gap2)
+	}
+	if got, want := client.l0ListCalls, 1; got != want {
+		t.Fatalf("L0 list calls=%d, want %d", got, want)
+	}
+	if r.remoteL0Files != nil {
+		t.Fatalf("expected remoteL0Files to be cleared after catch-up, got %d entries", len(r.remoteL0Files))
+	}
+}
+
+func TestReplica_SyncOnce_GapHealClearsListingOnError(t *testing.T) {
+	_, r, client, maxTXID := setupGapHealInternalDB(t, 6)
+
+	gap1 := maxTXID - 3
+	gap2 := maxTXID - 1
+	if err := client.DeleteLTXFiles(t.Context(), []*ltx.FileInfo{
+		{Level: 0, MinTXID: gap1, MaxTXID: gap1},
+		{Level: 0, MinTXID: gap2, MaxTXID: gap2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	writeErr := errors.New("transient upload failure")
+	client.failTXID = gap2
+	client.failErr = writeErr
+
+	r.InvalidatePos()
+	_, err := r.syncOnce(t.Context(), 0)
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("err=%v, want %v", err, writeErr)
+	}
+	if !r.Pos().IsZero() {
+		t.Fatalf("expected zero pos after error, got %s", r.Pos())
+	}
+	if r.remoteL0Files != nil {
+		t.Fatalf("expected remoteL0Files to be cleared on error, got %d entries", len(r.remoteL0Files))
+	}
+
+	// Retry succeeds by re-listing L0 and uploading only the remaining gap.
+	client.failErr = nil
+	result, err := r.syncOnce(t.Context(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.synced || result.limited {
+		t.Fatalf("retry result=%+v, want synced=true limited=false", result)
+	}
+	if got, want := r.Pos().TXID, maxTXID; got != want {
+		t.Fatalf("retry pos=%s, want %s", got, want)
+	}
+	if !slices.Equal(client.l0Writes, []ltx.TXID{gap1, gap2}) {
+		t.Fatalf("total writes=%v, want [%s %s]", client.l0Writes, gap1, gap2)
+	}
+	if got, want := client.l0ListCalls, 2; got != want {
+		t.Fatalf("L0 list calls=%d, want %d", got, want)
+	}
+	if r.remoteL0Files != nil {
+		t.Fatalf("expected remoteL0Files to be cleared after retry catch-up, got %d entries", len(r.remoteL0Files))
+	}
 }
 
 func TestCompactor_Compact_SourceListingError(t *testing.T) {
