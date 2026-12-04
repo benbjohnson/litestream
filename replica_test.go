@@ -3887,3 +3887,119 @@ func (c *rendezvousOpenClient) OpenLTXFile(ctx context.Context, level int, minTX
 	}
 	return c.ReplicaClient.OpenLTXFile(ctx, level, minTXID, maxTXID, offset, size)
 }
+
+type countingLTXFilesClient struct {
+	litestream.ReplicaClient
+	l1Calls atomic.Int64
+}
+
+func (c *countingLTXFilesClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+	if level == 1 {
+		c.l1Calls.Add(1)
+	}
+	return c.ReplicaClient.LTXFiles(ctx, level, seek, useMetadata)
+}
+
+func TestReplica_ColdStart_DeduplicatesL1Listing(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "db")
+	replicaDir := filepath.Join(t.TempDir(), "replica")
+
+	sqldb := testingutil.MustOpenSQLDB(t, dbPath)
+	defer testingutil.MustCloseSQLDB(t, sqldb)
+
+	// Phase 1: seed initial data, sync to replica, and compact to L1.
+	{
+		db := litestream.NewDB(dbPath)
+		db.MonitorInterval = 0
+		db.Replica = litestream.NewReplicaWithClient(db, file.NewReplicaClient(replicaDir))
+		db.Replica.MonitorEnabled = false
+		if err := db.Open(); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := sqldb.ExecContext(ctx, `CREATE TABLE t (id INT)`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Replica.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Compact(ctx, 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Phase 2: cold start with a fresh DB + Store + counting replica client.
+	client := &countingLTXFilesClient{ReplicaClient: file.NewReplicaClient(replicaDir)}
+	db := litestream.NewDB(dbPath)
+	db.MonitorInterval = 0
+	db.L0Retention = time.Hour
+	db.Replica = litestream.NewReplicaWithClient(db, client)
+	db.Replica.MonitorEnabled = false
+
+	levels := litestream.CompactionLevels{
+		{Level: 0},
+		{Level: 1, Interval: time.Hour},
+	}
+	store := litestream.NewStore([]*litestream.DB{db}, levels)
+	store.CompactionMonitorEnabled = false
+	store.SnapshotInterval = 0
+	if err := store.Open(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := store.Close(ctx); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	}()
+
+	// Sync locally so DB page size is initialized.
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Cold-start Replica.Sync -> calcPos should populate db.maxLTXFileInfos[1].
+	if err := db.Replica.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := client.l1Calls.Load(); got != 1 {
+		t.Fatalf("L1 LTXFiles calls after Replica.Sync = %d, want 1", got)
+	}
+
+	// 2. Store.CompactDB on L1 should reuse the cached L1 max file info.
+	if _, err := store.CompactDB(ctx, db, levels[1]); err != nil && !errors.Is(err, litestream.ErrCompactionTooEarly) && !errors.Is(err, litestream.ErrNoCompaction) {
+		t.Fatalf("CompactDB() unexpected error = %v", err)
+	}
+	if got := client.l1Calls.Load(); got != 1 {
+		t.Fatalf("L1 LTXFiles calls after CompactDB = %d, want 1", got)
+	}
+
+	// 3. DB.EnforceL0RetentionByTime should also reuse the cached L1 max file info.
+	if err := db.EnforceL0RetentionByTime(ctx); err != nil {
+		t.Fatalf("EnforceL0RetentionByTime() error = %v", err)
+	}
+	if got := client.l1Calls.Load(); got != 1 {
+		t.Fatalf("L1 LTXFiles calls after EnforceL0RetentionByTime = %d, want 1", got)
+	}
+
+	// 4. ResetLocalState clears the cache; subsequent calcPos must re-list L1.
+	if err := db.ResetLocalState(ctx); err != nil {
+		t.Fatalf("ResetLocalState() error = %v", err)
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	db.Replica.InvalidatePos()
+	if err := db.Replica.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := client.l1Calls.Load(); got != 2 {
+		t.Fatalf("L1 LTXFiles calls after ResetLocalState + Sync = %d, want 2", got)
+	}
+}
