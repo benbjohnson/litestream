@@ -280,3 +280,59 @@ func TestReplicaClient_InitContextCanceled(t *testing.T) {
 		})
 	}
 }
+
+// TestReplicaClient_InitUsesJSONReadsAgainstEmulator covers Init() talking to a
+// real fake-gcs-server listener via STORAGE_EMULATOR_HOST. Existing tests inject
+// fakestorage's in-process client and never exercise NewClient. Without
+// storage.WithJSONReads(), OpenLTXFile's NewRangeReader returns
+// "object doesn't exist" even though the object was written successfully.
+func TestReplicaClient_InitUsesJSONReadsAgainstEmulator(t *testing.T) {
+	server, err := fakestorage.NewServerWithOptions(fakestorage.Options{
+		Scheme:     "http",
+		Host:       "127.0.0.1",
+		Port:       0,
+		PublicHost: "127.0.0.1",
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	t.Cleanup(server.Stop)
+
+	bucket := "litestream-emulator"
+	server.CreateBucketWithOpts(fakestorage.CreateBucketOpts{Name: bucket})
+
+	u := server.URL() // e.g. http://127.0.0.1:port
+	host := u[len("http://"):]
+	t.Setenv("STORAGE_EMULATOR_HOST", host)
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "") // force unauthenticated emulator path
+
+	rc := NewReplicaClient()
+	rc.Bucket = bucket
+	rc.Path = "emulator"
+	ctx := context.Background()
+	if err := rc.Init(ctx); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = rc.client.Close()
+	})
+
+	data := ltxTestData(t, ltx.TXID(1), ltx.TXID(1), []byte("emulator-roundtrip"))
+	if _, err := rc.WriteLTXFile(ctx, 0, ltx.TXID(1), ltx.TXID(1), bytes.NewReader(data)); err != nil {
+		t.Fatalf("WriteLTXFile: %v", err)
+	}
+
+	r, err := rc.OpenLTXFile(ctx, 0, ltx.TXID(1), ltx.TXID(1), 0, 0)
+	if err != nil {
+		t.Fatalf("OpenLTXFile: %v", err)
+	}
+	defer r.Close()
+
+	out, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if !bytes.Equal(out, data) {
+		t.Fatalf("unexpected content: got %q, want %q", out, data)
+	}
+}
