@@ -1621,6 +1621,92 @@ func TestReplica_CalcPos(t *testing.T) {
 			t.Fatalf("err=%v, want %v", err, want)
 		}
 	})
+
+	t.Run("UnattachedDBFallsBackToReplica", func(t *testing.T) {
+		client := &followTestReplicaClient{}
+		client.LTXFilesFunc = func(_ context.Context, level int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
+			if level == 1 {
+				return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{{Level: 1, MinTXID: 1, MaxTXID: 5}}), nil
+			}
+			return ltx.NewFileInfoSliceIterator(nil), nil
+		}
+
+		// db.Replica is intentionally left nil to ensure calcPos does not panic.
+		db := NewDB(filepath.Join(t.TempDir(), "db"))
+		r := NewReplicaWithClient(db, client)
+		pos, err := r.calcPos(t.Context())
+		if err != nil {
+			t.Fatalf("calcPos() error = %v", err)
+		}
+		if pos.TXID != 5 {
+			t.Fatalf("pos=%s, want 5", pos.TXID)
+		}
+	})
+
+	t.Run("DifferentAttachedReplicaFallsBackToSelf", func(t *testing.T) {
+		otherClient := &followTestReplicaClient{}
+		otherClient.LTXFilesFunc = func(_ context.Context, level int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
+			if level == 1 {
+				return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{{Level: 1, MinTXID: 1, MaxTXID: 99}}), nil
+			}
+			return ltx.NewFileInfoSliceIterator(nil), nil
+		}
+
+		selfClient := &followTestReplicaClient{}
+		selfClient.LTXFilesFunc = func(_ context.Context, level int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
+			if level == 1 {
+				return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{{Level: 1, MinTXID: 1, MaxTXID: 7}}), nil
+			}
+			return ltx.NewFileInfoSliceIterator(nil), nil
+		}
+
+		db := NewDB(filepath.Join(t.TempDir(), "db"))
+		db.Replica = NewReplicaWithClient(db, otherClient)
+		r := NewReplicaWithClient(db, selfClient)
+
+		pos, err := r.calcPos(t.Context())
+		if err != nil {
+			t.Fatalf("calcPos() error = %v", err)
+		}
+		if pos.TXID != 7 {
+			t.Fatalf("pos=%s, want 7 (must query self, not db.Replica)", pos.TXID)
+		}
+	})
+
+	t.Run("AttachedDBPopulatesAndReusesL1Cache", func(t *testing.T) {
+		var l1Calls int
+		client := &followTestReplicaClient{}
+		client.LTXFilesFunc = func(_ context.Context, level int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
+			if level == 1 {
+				l1Calls++
+				return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{{Level: 1, MinTXID: 1, MaxTXID: 5}}), nil
+			}
+			return ltx.NewFileInfoSliceIterator(nil), nil
+		}
+
+		db := NewDB(filepath.Join(t.TempDir(), "db"))
+		r := NewReplicaWithClient(db, client)
+		db.Replica = r
+
+		pos, err := r.calcPos(t.Context())
+		if err != nil {
+			t.Fatalf("calcPos() error = %v", err)
+		}
+		if pos.TXID != 5 {
+			t.Fatalf("pos=%s, want 5", pos.TXID)
+		}
+
+		info, err := db.MaxLTXFileInfo(t.Context(), 1)
+		if err != nil {
+			t.Fatalf("MaxLTXFileInfo(1) error = %v", err)
+		}
+		if info.MaxTXID != 5 {
+			t.Fatalf("cached MaxTXID=%s, want 5", info.MaxTXID)
+		}
+		if l1Calls != 1 {
+			t.Fatalf("L1 LTXFiles calls = %d, want 1", l1Calls)
+		}
+	})
 }
 
 type gapHealRecordingClient struct {
