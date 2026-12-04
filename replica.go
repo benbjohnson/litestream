@@ -279,7 +279,12 @@ func (r *Replica) uploadLTXFile(ctx context.Context, level int, minTXID, maxTXID
 // the missing files are re-uploaded from disk; resuming from the maximum
 // TXID would leave the gap in place permanently and block compaction.
 func (r *Replica) calcPos(ctx context.Context) (pos ltx.Pos, err error) {
-	l1Info, err := r.MaxLTXFileInfo(ctx, 1)
+	var l1Info ltx.FileInfo
+	if r.db != nil && r.db.Replica == r {
+		l1Info, err = r.db.MaxLTXFileInfo(ctx, 1)
+	} else {
+		l1Info, err = r.MaxLTXFileInfo(ctx, 1)
+	}
 	if err != nil {
 		return pos, fmt.Errorf("max l1 ltx file: %w", err)
 	}

@@ -128,6 +128,61 @@ func TestReplicaClient_LTX(t *testing.T) {
 			t.Fatal("expected no wal files")
 		}
 	})
+
+	RunWithReplicaClient(t, "Seek", func(t *testing.T, c litestream.ReplicaClient) {
+		t.Helper()
+		t.Parallel()
+
+		ctx := context.Background()
+		files := [][2]ltx.TXID{
+			{1, 2},
+			{3, 6},
+			{5, 9},
+			{10, 12},
+		}
+		for _, f := range files {
+			if _, err := c.WriteLTXFile(ctx, 1, f[0], f[1], bytes.NewReader(createLTXData(f[0], f[1], []byte("data")))); err != nil {
+				t.Fatalf("WriteLTXFile(%d,%d): %v", f[0], f[1], err)
+			}
+		}
+
+		collect := func(seek ltx.TXID) []ltx.TXID {
+			itr, err := c.LTXFiles(ctx, 1, seek, false)
+			if err != nil {
+				t.Fatalf("LTXFiles(seek=%d): %v", seek, err)
+			}
+			defer itr.Close()
+			var got []ltx.TXID
+			for itr.Next() {
+				got = append(got, itr.Item().MinTXID)
+			}
+			if err := itr.Err(); err != nil {
+				t.Fatalf("LTXFiles(seek=%d) err: %v", seek, err)
+			}
+			return got
+		}
+
+		for _, tc := range []struct {
+			seek ltx.TXID
+			want []ltx.TXID
+		}{
+			{seek: 0, want: []ltx.TXID{1, 3, 5, 10}},
+			{seek: 1, want: []ltx.TXID{1, 3, 5, 10}},
+			{seek: 5, want: []ltx.TXID{5, 10}},
+			{seek: 6, want: []ltx.TXID{10}},
+			{seek: 100, want: nil},
+		} {
+			got := collect(tc.seek)
+			if len(got) != len(tc.want) {
+				t.Fatalf("seek=%d: got MinTXIDs %v, want %v", tc.seek, got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("seek=%d: got MinTXIDs %v, want %v", tc.seek, got, tc.want)
+				}
+			}
+		}
+	})
 }
 
 func TestReplicaClient_WriteLTXFile(t *testing.T) {

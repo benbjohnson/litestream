@@ -2007,8 +2007,7 @@ func TestDB_L0RetentionMetrics(t *testing.T) {
 		}
 	}
 
-	compactor := NewCompactor(client, slog.Default())
-	if _, err := compactor.Compact(context.Background(), 1); err != nil {
+	if _, err := db.compactor.Compact(context.Background(), 1); err != nil {
 		t.Fatal(err)
 	}
 

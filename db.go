@@ -790,8 +790,9 @@ type SyncStatus struct {
 }
 
 // SyncStatus returns the current replication status of the database, comparing
-// the local transaction position against the remote replica position. The remote
-// position is queried from the replica storage, so this method may perform I/O.
+// the local transaction position against the remote replica position. It queries
+// remote L0 files from replica storage (reusing the cached L1 max TXID when
+// populated), so this method may perform I/O.
 func (db *DB) SyncStatus(ctx context.Context) (SyncStatus, error) {
 	if db.Replica == nil {
 		return SyncStatus{}, fmt.Errorf("no replica configured")
