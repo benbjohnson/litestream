@@ -1634,7 +1634,7 @@ func TestReplica_CalcPos(t *testing.T) {
 		// db.Replica is intentionally left nil to ensure calcPos does not panic.
 		db := NewDB(filepath.Join(t.TempDir(), "db"))
 		r := NewReplicaWithClient(db, client)
-		pos, err := r.calcPos(t.Context())
+		pos, _, err := r.calcPos(t.Context())
 		if err != nil {
 			t.Fatalf("calcPos() error = %v", err)
 		}
@@ -1664,7 +1664,7 @@ func TestReplica_CalcPos(t *testing.T) {
 		db.Replica = NewReplicaWithClient(db, otherClient)
 		r := NewReplicaWithClient(db, selfClient)
 
-		pos, err := r.calcPos(t.Context())
+		pos, _, err := r.calcPos(t.Context())
 		if err != nil {
 			t.Fatalf("calcPos() error = %v", err)
 		}
@@ -1688,7 +1688,7 @@ func TestReplica_CalcPos(t *testing.T) {
 		r := NewReplicaWithClient(db, client)
 		db.Replica = r
 
-		pos, err := r.calcPos(t.Context())
+		pos, _, err := r.calcPos(t.Context())
 		if err != nil {
 			t.Fatalf("calcPos() error = %v", err)
 		}
