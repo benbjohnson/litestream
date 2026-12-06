@@ -244,7 +244,9 @@ func (r *Replica) syncOnce(ctx context.Context, maxSyncLTXFiles int) (result rep
 		}
 		if err := r.uploadLTXFile(ctx, 0, txID, txID); err != nil {
 			var ltxErr *LTXError
-			next := sort.Search(len(r.remoteL0Files), func(i int) bool { return r.remoteL0Files[i].MinTXID > txID })
+			next, _ := slices.BinarySearchFunc(r.remoteL0Files, txID+1, func(info ltx.FileInfo, target ltx.TXID) int {
+				return cmp.Compare(info.MinTXID, target)
+			})
 			if !errors.As(err, &ltxErr) || ltxErr.Op != "open" ||
 				ltxErr.Path != r.db.LTXPath(0, txID, txID) || !errors.Is(ltxErr.Err, fs.ErrNotExist) || next == len(r.remoteL0Files) {
 				return result, err

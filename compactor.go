@@ -165,29 +165,28 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, e
 			continue
 		}
 
-		if srcLevel == 0 {
-			// When L1 already has files, L0 must continue exactly at seekTXID or L1
-			// would become non-contiguous: L0 retention only deletes files already
-			// compacted into L1, so a missing seek file is always a real gap. Above
-			// L0 the check must not apply — snapshot retention legitimately deletes
-			// source files past a lagging destination level, and the snapshot covers
-			// the missing range. Without a destination file the first source file is
-			// accepted as-is since earlier files may have been removed by retention.
-			var expectedMinTXID ltx.TXID
-			if len(rdrs) > 0 {
-				expectedMinTXID = maxTXID + 1
-			} else if baselineTXID != 0 {
-				expectedMinTXID = baselineTXID + 1
-			} else if prevMaxInfo.MaxTXID > 0 {
-				expectedMinTXID = seekTXID
-			}
-			straddlesBaseline := baselineTXID != 0 && len(rdrs) == 0 && info.MinTXID <= baselineTXID+1
-			if expectedMinTXID != 0 && info.MinTXID != expectedMinTXID && !straddlesBaseline {
-				if info.MinTXID < expectedMinTXID {
+		// When L1 already has files, L0 must continue exactly at seekTXID or L1
+		// would become non-contiguous: L0 retention only deletes files already
+		// compacted into L1, so a missing seek file is always a real gap. Above
+		// L0 the initial seek check does not apply — snapshot retention
+		// legitimately deletes source files past a lagging destination level.
+		var expectedMinTXID ltx.TXID
+		if len(rdrs) > 0 {
+			expectedMinTXID = maxTXID + 1
+		} else if baselineTXID != 0 {
+			expectedMinTXID = baselineTXID + 1
+		} else if srcLevel == 0 && prevMaxInfo.MaxTXID > 0 {
+			expectedMinTXID = seekTXID
+		}
+		straddlesBaseline := baselineTXID != 0 && len(rdrs) == 0 && info.MinTXID <= baselineTXID+1
+		if expectedMinTXID != 0 && info.MinTXID != expectedMinTXID && !straddlesBaseline {
+			if info.MinTXID < expectedMinTXID {
+				if srcLevel == 0 || baselineTXID != 0 {
 					return nil, fmt.Errorf("overlapping transaction ids in source files at level %d: expected min %s, got %s", srcLevel, expectedMinTXID, info.MinTXID)
 				}
+			} else {
 				localUnavailable := true
-				if c.LocalFileOpener != nil {
+				if srcLevel == 0 && c.LocalFileOpener != nil {
 					f, err := c.LocalFileOpener(0, expectedMinTXID, expectedMinTXID)
 					switch {
 					case err == nil:
@@ -225,7 +224,7 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, e
 					if info.MaxTXID <= baselineTXID {
 						continue
 					}
-				} else {
+				} else if srcLevel == 0 {
 					c.logger.Warn("stopping compaction at TXID gap",
 						"ltx_level", srcLevel,
 						"expected_min_txid", expectedMinTXID,
@@ -234,15 +233,15 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, e
 						c.SourceGapHandler(srcLevel, expectedMinTXID, info.MinTXID)
 					}
 					break
+				} else {
+					// Above L0, compact the contiguous prefix so the next run can start after the gap.
+					c.logger.Warn("compacting contiguous inputs before TXID gap",
+						"ltx_level", srcLevel,
+						"prev_max_txid", maxTXID,
+						"next_min_txid", info.MinTXID)
+					break
 				}
 			}
-		} else if len(rdrs) > 0 && info.MinTXID > maxTXID+1 {
-			// Above L0, compact the contiguous prefix so the next run can start after the gap.
-			c.logger.Warn("compacting contiguous inputs before TXID gap",
-				"ltx_level", srcLevel,
-				"prev_max_txid", maxTXID,
-				"next_min_txid", info.MinTXID)
-			break
 		}
 
 		if minTXID == 0 || info.MinTXID < minTXID {
