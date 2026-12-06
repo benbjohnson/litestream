@@ -238,6 +238,34 @@ dbs:
 		}
 	})
 
+	// ${VAR:-default} uses VAR when it is set and non-empty, like a POSIX shell.
+	t.Run("ExpandEnvDefault", func(t *testing.T) {
+		os.Setenv("LITESTREAM_TEST_SET_0918", "/path/to/db")
+		os.Unsetenv("LITESTREAM_TEST_UNSET_0918")
+
+		filename := filepath.Join(t.TempDir(), "litestream.yml")
+		if err := os.WriteFile(filename, []byte(`
+dbs:
+  - path: ${LITESTREAM_TEST_SET_0918:-/fallback/db}
+    replicas:
+      - url: ${LITESTREAM_TEST_UNSET_0918:-file:///fallback}
+      - url: data/${LITESTREAM_TEST_UNSET_0918:-app}.db
+`[1:]), 0666); err != nil {
+			t.Fatal(err)
+		}
+
+		config, err := main.ReadConfigFile(filename, true)
+		if err != nil {
+			t.Fatal(err)
+		} else if got, want := config.DBs[0].Path, `/path/to/db`; got != want {
+			t.Errorf("DB.Path=%v, want %v", got, want)
+		} else if got, want := config.DBs[0].Replicas[0].URL, `file:///fallback`; got != want {
+			t.Errorf("Replica[0].URL=%v, want %v", got, want)
+		} else if got, want := config.DBs[0].Replicas[1].URL, `data/app.db`; got != want {
+			t.Errorf("Replica[1].URL=%v, want %v", got, want)
+		}
+	})
+
 	// Ensure environment variables are not expanded.
 	t.Run("NoExpandEnv", func(t *testing.T) {
 		os.Setenv("LITESTREAM_TEST_9847533", "s3://foo/bar")

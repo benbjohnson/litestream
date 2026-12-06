@@ -659,6 +659,15 @@ func ParseConfig(r io.Reader, expandEnv bool) (_ Config, err error) {
 			if key == "PID" {
 				return strconv.Itoa(os.Getpid())
 			}
+			// ${VAR:-default} takes the default when VAR is unset or empty,
+			// as in a POSIX shell. os.Expand passes the whole "VAR:-default"
+			// as the key, so it has to be split here.
+			if name, def, ok := strings.Cut(key, ":-"); ok {
+				if v := os.Getenv(name); v != "" {
+					return v
+				}
+				return def
+			}
 			return os.Getenv(key)
 		}))
 	}
