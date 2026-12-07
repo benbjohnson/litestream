@@ -311,12 +311,14 @@ func TestReplicaClient_InitUsesJSONReadsAgainstEmulator(t *testing.T) {
 	rc := NewReplicaClient()
 	rc.Bucket = bucket
 	rc.Path = "emulator"
-	ctx := context.Background()
+	ctx := t.Context()
 	if err := rc.Init(ctx); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	t.Cleanup(func() {
-		_ = rc.client.Close()
+		if err := rc.client.Close(); err != nil {
+			t.Error(err)
+		}
 	})
 
 	data := ltxTestData(t, ltx.TXID(1), ltx.TXID(1), []byte("emulator-roundtrip"))
@@ -324,55 +326,38 @@ func TestReplicaClient_InitUsesJSONReadsAgainstEmulator(t *testing.T) {
 		t.Fatalf("WriteLTXFile: %v", err)
 	}
 
-	r, err := rc.OpenLTXFile(ctx, 0, ltx.TXID(1), ltx.TXID(1), 0, 0)
-	if err != nil {
-		t.Fatalf("OpenLTXFile: %v", err)
-	}
-	out, err := io.ReadAll(r)
-	if closeErr := r.Close(); closeErr != nil {
-		t.Fatalf("Close: %v", closeErr)
-	}
-	if err != nil {
-		t.Fatalf("ReadAll: %v", err)
-	}
-	if !bytes.Equal(out, data) {
-		t.Fatalf("unexpected content: got %q, want %q", out, data)
-	}
-
-	// Bounded range read (e.g., LTX header / VFS page read)
-	hr, err := rc.OpenLTXFile(ctx, 0, ltx.TXID(1), ltx.TXID(1), 0, ltx.HeaderSize)
-	if err != nil {
-		t.Fatalf("OpenLTXFile(header): %v", err)
-	}
-	hdrOut, err := io.ReadAll(hr)
-	if closeErr := hr.Close(); closeErr != nil {
-		t.Fatalf("Close(header): %v", closeErr)
-	}
-	if err != nil {
-		t.Fatalf("ReadAll(header): %v", err)
-	}
-	if !bytes.Equal(hdrOut, data[:ltx.HeaderSize]) {
-		t.Fatalf("unexpected header: got %d bytes, want %d", len(hdrOut), ltx.HeaderSize)
+	for _, tt := range []struct {
+		name   string
+		offset int64
+		size   int64
+		want   []byte
+	}{
+		{name: "full", offset: 0, size: 0, want: data},
+		{name: "bounded range", offset: 0, size: ltx.HeaderSize, want: data[:ltx.HeaderSize]},
+		{name: "suffix range", offset: ltx.HeaderSize, size: 0, want: data[ltx.HeaderSize:]},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r, err := rc.OpenLTXFile(t.Context(), 0, ltx.TXID(1), ltx.TXID(1), tt.offset, tt.size)
+			if err != nil {
+				t.Fatalf("OpenLTXFile: %v", err)
+			}
+			out, readErr := io.ReadAll(r)
+			closeErr := r.Close()
+			if readErr != nil {
+				t.Fatalf("ReadAll: %v", readErr)
+			}
+			if closeErr != nil {
+				t.Fatalf("Close: %v", closeErr)
+			}
+			if !bytes.Equal(out, tt.want) {
+				t.Fatalf("unexpected content: got %q, want %q", out, tt.want)
+			}
+		})
 	}
 
-	// Suffix range read (e.g., ResumableReader / index read)
-	pr, err := rc.OpenLTXFile(ctx, 0, ltx.TXID(1), ltx.TXID(1), ltx.HeaderSize, 0)
-	if err != nil {
-		t.Fatalf("OpenLTXFile(payload): %v", err)
-	}
-	payloadOut, err := io.ReadAll(pr)
-	if closeErr := pr.Close(); closeErr != nil {
-		t.Fatalf("Close(payload): %v", closeErr)
-	}
-	if err != nil {
-		t.Fatalf("ReadAll(payload): %v", err)
-	}
-	if !bytes.Equal(payloadOut, data[ltx.HeaderSize:]) {
-		t.Fatalf("unexpected payload: got %q, want %q", payloadOut, data[ltx.HeaderSize:])
-	}
-
-	// Missing object maps JSON 404 to os.ErrNotExist
-	if _, err := rc.OpenLTXFile(ctx, 0, ltx.TXID(99), ltx.TXID(99), 0, 0); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("OpenLTXFile(missing) error = %v, want %v", err, os.ErrNotExist)
-	}
+	t.Run("missing object", func(t *testing.T) {
+		if _, err := rc.OpenLTXFile(t.Context(), 0, ltx.TXID(99), ltx.TXID(99), 0, 0); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("OpenLTXFile error = %v, want %v", err, os.ErrNotExist)
+		}
+	})
 }
