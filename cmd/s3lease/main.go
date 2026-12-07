@@ -35,16 +35,18 @@ type Main struct {
 	Stdout io.Writer
 	Stderr io.Writer
 
-	signals   <-chan os.Signal
-	newLeaser func(context.Context, string) (litestream.Leaser, error)
+	signals       <-chan os.Signal
+	newLeaser     func(context.Context, string) (litestream.Leaser, error)
+	signalProcess func(*exec.Cmd, os.Signal) error
 }
 
 func NewMain() *Main {
 	return &Main{
-		Stdin:     os.Stdin,
-		Stdout:    os.Stdout,
-		Stderr:    os.Stderr,
-		newLeaser: newS3Leaser,
+		Stdin:         os.Stdin,
+		Stdout:        os.Stdout,
+		Stderr:        os.Stderr,
+		newLeaser:     newS3Leaser,
+		signalProcess: signalProcess,
 	}
 }
 
@@ -59,8 +61,7 @@ func main() {
 }
 
 func exitCode(err error) int {
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 		if code := exitErr.ExitCode(); code >= 0 {
 			return code
 		}
@@ -133,8 +134,9 @@ func (m *Main) Run(ctx context.Context, args []string) error {
 		}
 	}()
 
-	err = waitForProcess(ctx, process, waitCh, renewErrCh, sigCh)
-	if killErr := signalProcess(process, os.Kill); killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
+	err, exited := m.waitForProcess(ctx, process, waitCh, renewErrCh, sigCh)
+	if killErr := m.signalProc(process, os.Kill); killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
+		exited = false
 		err = errors.Join(err, fmt.Errorf("kill command group: %w", killErr))
 	}
 	cancelRenew()
@@ -145,6 +147,9 @@ func (m *Main) Run(ctx context.Context, args []string) error {
 	default:
 	}
 
+	if !exited {
+		return err
+	}
 	return errors.Join(err, releaseLease(leaser, lease))
 }
 
@@ -233,6 +238,13 @@ Example:
 
 	s3lease -url s3://my-bucket/db litestream replicate -config /etc/litestream.yml
 
+Note:
+
+	s3lease provides best-effort process supervision, not storage-enforced
+	fencing. Supervisor suspension or SIGKILL, escaped descendant processes,
+	or in-flight uploads during lease renewal loss can still overlap after
+	the lease expires.
+
 `[1:])
 }
 
@@ -241,6 +253,13 @@ func (m *Main) signalChan() (<-chan os.Signal, func()) {
 		return m.signals, func() {}
 	}
 	return notifySignals()
+}
+
+func (m *Main) signalProc(cmd *exec.Cmd, sig os.Signal) error {
+	if m.signalProcess != nil {
+		return m.signalProcess(cmd, sig)
+	}
+	return signalProcess(cmd, sig)
 }
 
 func newS3Leaser(ctx context.Context, rawURL string) (litestream.Leaser, error) {
@@ -277,8 +296,8 @@ func acquireLease(ctx context.Context, leaser litestream.Leaser, timeout, retryI
 			return lease, nil
 		}
 
-		var existsErr *litestream.LeaseExistsError
-		if !errors.As(err, &existsErr) {
+		existsErr, ok := errors.AsType[*litestream.LeaseExistsError](err)
+		if !ok {
 			return nil, fmt.Errorf("acquire lease: %w", err)
 		}
 
@@ -319,7 +338,7 @@ func renewLease(ctx context.Context, leaser litestream.Leaser, lease *litestream
 		expired := !time.Now().Before(lease.ExpiresAt)
 		cancel()
 		if ctx.Err() != nil {
-			if err == nil {
+			if err == nil && nextLease != nil {
 				return nextLease, nil
 			}
 			if errors.Is(err, ctx.Err()) {
@@ -328,10 +347,19 @@ func renewLease(ctx context.Context, leaser litestream.Leaser, lease *litestream
 			return lease, fmt.Errorf("renew lease: %w", err)
 		}
 		if expired {
+			if err == nil && nextLease != nil {
+				return nextLease, fmt.Errorf("renew lease: %w", litestream.ErrLeaseNotHeld)
+			}
+			if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+				return lease, errors.Join(fmt.Errorf("renew lease: %w", litestream.ErrLeaseNotHeld), fmt.Errorf("renew lease: %w", err))
+			}
 			return lease, fmt.Errorf("renew lease: %w", litestream.ErrLeaseNotHeld)
 		}
 		if err != nil {
 			return lease, fmt.Errorf("renew lease: %w", err)
+		}
+		if nextLease == nil {
+			return lease, fmt.Errorf("renew lease: %w", litestream.ErrLeaseNotHeld)
 		}
 		if !time.Now().Before(nextLease.ExpiresAt) {
 			return nextLease, fmt.Errorf("renew lease: %w", litestream.ErrLeaseNotHeld)
@@ -340,45 +368,53 @@ func renewLease(ctx context.Context, leaser litestream.Leaser, lease *litestream
 	}
 }
 
-func waitForProcess(ctx context.Context, process *exec.Cmd, waitCh <-chan error, renewCh <-chan error, sigCh <-chan os.Signal) error {
+func (m *Main) waitForProcess(ctx context.Context, process *exec.Cmd, waitCh <-chan error, renewCh <-chan error, sigCh <-chan os.Signal) (error, bool) {
 	signaled := false
 
 	for {
 		select {
 		case err := <-waitCh:
 			if err != nil {
-				return fmt.Errorf("command exited: %w", err)
+				return fmt.Errorf("command exited: %w", err), true
 			}
-			return nil
+			return nil, true
 
 		case err := <-renewCh:
 			if err != nil {
-				if killErr := signalProcess(process, os.Kill); killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
-					return errors.Join(err, fmt.Errorf("kill command: %w", killErr))
+				if killErr := m.signalProc(process, os.Kill); killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
+					return errors.Join(err, fmt.Errorf("kill command: %w", killErr)), false
 				}
 				<-waitCh
-				return err
+				return err, true
 			}
 
 		case sig := <-sigCh:
 			if signaled {
-				if err := signalProcess(process, os.Kill); err != nil && !errors.Is(err, os.ErrProcessDone) {
-					return fmt.Errorf("kill command: %w", err)
+				if err := m.signalProc(process, os.Kill); err != nil && !errors.Is(err, os.ErrProcessDone) {
+					return fmt.Errorf("kill command: %w", err), false
 				}
 				<-waitCh
-				return fmt.Errorf("signal received: %s", sig)
+				return fmt.Errorf("signal received: %s", sig), true
 			}
 			signaled = true
-			if err := signalProcess(process, sig); err != nil {
-				return fmt.Errorf("signal command: %w", err)
+			if err := m.signalProc(process, sig); err != nil {
+				if errors.Is(err, os.ErrProcessDone) {
+					continue
+				}
+				sigErr := fmt.Errorf("signal command: %w", err)
+				if killErr := m.signalProc(process, os.Kill); killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
+					return errors.Join(sigErr, fmt.Errorf("kill command: %w", killErr)), false
+				}
+				<-waitCh
+				return sigErr, true
 			}
 
 		case <-ctx.Done():
-			if err := signalProcess(process, os.Kill); err != nil && !errors.Is(err, os.ErrProcessDone) {
-				return errors.Join(ctx.Err(), fmt.Errorf("kill command: %w", err))
+			if err := m.signalProc(process, os.Kill); err != nil && !errors.Is(err, os.ErrProcessDone) {
+				return errors.Join(ctx.Err(), fmt.Errorf("kill command: %w", err)), false
 			}
 			<-waitCh
-			return ctx.Err()
+			return ctx.Err(), true
 		}
 	}
 }

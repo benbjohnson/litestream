@@ -21,5 +21,11 @@ func configureProcess(cmd *exec.Cmd) {
 }
 
 func signalProcess(cmd *exec.Cmd, signal os.Signal) error {
+	if cmd == nil || cmd.Process == nil {
+		return os.ErrProcessDone
+	}
+	if signal == os.Interrupt {
+		return cmd.Process.Kill()
+	}
 	return cmd.Process.Signal(signal)
 }

@@ -586,7 +586,7 @@ func TestReplicaClient_NewLeaser(t *testing.T) {
 	client.AccessKeyID = "test-access-key"
 	client.SecretAccessKey = "test-secret-key"
 
-	leaser, err := client.NewLeaser(context.Background())
+	leaser, err := client.NewLeaser(t.Context())
 	if err != nil {
 		t.Fatalf("NewLeaser() error: %v", err)
 	}
