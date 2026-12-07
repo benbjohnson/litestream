@@ -1213,6 +1213,7 @@ func (db *DB) initLocal(ctx context.Context) (err error) {
 			db.db.Close()
 			db.f.Close()
 			db.db, db.f = nil, nil
+			db.pageSize = 0
 		}
 	}()
 
@@ -2772,7 +2773,7 @@ func (db *DB) checkpointWithExecutor(ctx context.Context, mode string, exec *syn
 	}
 
 	if barrierTx != nil {
-		if proof != nil && walFrameN == ckptFrameN && walFrameN == preCheckpointFrameN {
+		if proof != nil && proof.offset >= WALHeaderSize && walFrameN == ckptFrameN && walFrameN == int((proof.offset-WALHeaderSize)/frameSize) {
 			proof.backfilledReader = db.rtx
 		}
 		if err = rollback(barrierTx); err != nil {

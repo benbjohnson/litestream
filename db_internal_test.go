@@ -1186,6 +1186,16 @@ func TestDB_SnapshotReaderStaleWALOffset(t *testing.T) {
 			}
 
 			pos, r, err := db.SnapshotReader(t.Context())
+			if restart {
+				if r != nil {
+					_ = r.Close()
+				}
+				var notReady *DBNotReadyError
+				if !errors.As(err, &notReady) {
+					t.Fatalf("snapshot error=%v, want DBNotReadyError after unverified WAL reset", err)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -6549,6 +6559,7 @@ func TestDB_ReadLockSurvivesCallerCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	db.db.SetMaxOpenConns(1)
+	defer db.db.SetMaxOpenConns(0)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	if err := db.acquireReadLock(ctx); err != nil {
@@ -6574,13 +6585,17 @@ func TestDB_SyncReacquiresReadLockAfterCheckpointError(t *testing.T) {
 	if err := db.Sync(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if _, _, err := db.execCheckpoint(ctx, CheckpointModePassive); !errors.Is(err, context.Canceled) {
-		t.Fatalf("checkpoint error=%v, want cancellation", err)
+	if _, err := sqldb.Exec(`DROP TABLE _litestream_seq`); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := db.execCheckpoint(context.Background(), CheckpointModePassive); err == nil {
+		t.Fatal("expected checkpoint reacquire error with missing _litestream_seq")
 	}
 	if db.rtx != nil {
-		t.Fatal("canceled checkpoint unexpectedly reacquired read lock")
+		t.Fatal("failed checkpoint unexpectedly reacquired read lock")
+	}
+	if _, err := sqldb.Exec(`CREATE TABLE _litestream_seq (id INTEGER PRIMARY KEY, seq INTEGER)`); err != nil {
+		t.Fatal(err)
 	}
 	if err := db.Sync(context.Background()); err != nil {
 		t.Fatal(err)
@@ -7292,10 +7307,8 @@ func TestDB_SnapshotRejectsMissingReadLock(t *testing.T) {
 	if err := db.Sync(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	if _, _, err := db.execCheckpoint(ctx, CheckpointModePassive); !errors.Is(err, context.Canceled) {
-		t.Fatalf("checkpoint error=%v, want cancellation", err)
+	if err := db.releaseReadLock(); err != nil {
+		t.Fatal(err)
 	}
 	_, r, err := db.SnapshotReader(t.Context())
 	if r != nil {
@@ -7348,4 +7361,32 @@ func TestDB_SnapshotRejectsWALGenerationChange(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDB_PassiveCheckpointFullBackfillProofUsesSealedOffset(t *testing.T) {
+	db, app := newWALResetTestDB(t)
+	ctx := t.Context()
+	insertWALResetRows(t, app, 40)
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate post-restart state where the latest LTX matches the WAL end
+	// (no new WAL pages to sync) and in-memory lastSyncedWALOffset is 0.
+	db.syncState.lastSyncedWALOffset = 0
+	db.afterPassiveBarrierRelease = func() {
+		// Overwrite more frames than the old WAL so only the full-backfill
+		// proof can keep the post-checkpoint sync incremental.
+		insertWALResetRows(t, app, 60)
+	}
+	defer func() { db.afterPassiveBarrierRelease = nil }()
+
+	if err := db.Checkpoint(ctx, CheckpointModePassive); err != nil {
+		t.Fatal(err)
+	}
+	pages, commit := walResetLTXPageCount(t, db)
+	if pages >= int(commit) {
+		t.Fatalf("encoded pages=%d, commit=%d; expected incremental LTX, not full snapshot", pages, commit)
+	}
+	assertWALResetRestore(t, db, 100)
 }

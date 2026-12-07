@@ -43,8 +43,9 @@ func TestStore_EnforceSnapshotRetention_PreservesCompactionInputs(t *testing.T) 
 			store := litestream.NewStore([]*litestream.DB{db}, levels)
 			store.SnapshotRetention = time.Minute
 
+			compactor := litestream.NewCompactor(client, db.Logger)
 			createTestLTXFile(t, client, level-2, 1, 10)
-			_, err := db.Compact(ctx, level-1)
+			_, err := compactor.Compact(ctx, level-1)
 			require.NoError(t, err)
 			createTestLTXFile(t, client, level-2, 11, 20)
 			createTestLTXFile(t, client, level-2, 21, 30)
@@ -52,9 +53,9 @@ func TestStore_EnforceSnapshotRetention_PreservesCompactionInputs(t *testing.T) 
 			createTestLTXFile(t, client, litestream.SnapshotLevel, 1, 200)
 
 			require.NoError(t, store.EnforceSnapshotRetention(ctx, db))
-			_, err = db.Compact(ctx, level-1)
+			_, err = compactor.Compact(ctx, level-1)
 			require.NoError(t, err)
-			info, err := db.Compact(ctx, level)
+			info, err := compactor.Compact(ctx, level)
 			require.NoError(t, err)
 			require.Equal(t, ltx.TXID(1), info.MinTXID)
 			require.Equal(t, ltx.TXID(30), info.MaxTXID)
@@ -83,13 +84,14 @@ func TestStore_EnforceSnapshotRetention_ExistingGap(t *testing.T) {
 	createTestLTXFile(t, client, 2, 31, 40)
 	createTestLTXFileWithTimestamp(t, client, litestream.SnapshotLevel, 1, 40, old)
 
+	compactor := litestream.NewCompactor(client, db.Logger)
 	// Each round adds an L2 file and expires the previous snapshot before L3 compacts.
 	for i, wantMaxTXID := range []ltx.TXID{20, 60, 70} {
 		maxTXID := ltx.TXID(50 + 10*i)
 		createTestLTXFile(t, client, 2, maxTXID-9, maxTXID)
 		createTestLTXFileWithTimestamp(t, client, litestream.SnapshotLevel, 1, maxTXID, old)
 		require.NoError(t, store.EnforceSnapshotRetention(ctx, db))
-		info, err := db.Compact(ctx, 3)
+		info, err := compactor.Compact(ctx, 3)
 		require.NoError(t, err)
 		require.Equal(t, wantMaxTXID, info.MaxTXID)
 	}
