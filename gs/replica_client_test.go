@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -279,4 +280,84 @@ func TestReplicaClient_InitContextCanceled(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestReplicaClient_InitUsesJSONReadsAgainstEmulator covers Init() talking to a
+// real fake-gcs-server listener via STORAGE_EMULATOR_HOST. Existing tests inject
+// fakestorage's in-process client and never exercise NewClient. Without
+// storage.WithJSONReads(), OpenLTXFile's NewRangeReader returns
+// "object doesn't exist" even though the object was written successfully.
+func TestReplicaClient_InitUsesJSONReadsAgainstEmulator(t *testing.T) {
+	server, err := fakestorage.NewServerWithOptions(fakestorage.Options{
+		Scheme: "http",
+		Host:   "127.0.0.1",
+		Port:   0,
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	t.Cleanup(server.Stop)
+
+	bucket := "litestream-emulator"
+	server.CreateBucketWithOpts(fakestorage.CreateBucketOpts{Name: bucket})
+
+	parsedURL, err := url.Parse(server.URL())
+	if err != nil {
+		t.Fatalf("parse server url: %v", err)
+	}
+	t.Setenv("STORAGE_EMULATOR_HOST", parsedURL.Host)
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", filepath.Join(t.TempDir(), "nonexistent-credentials.json"))
+
+	rc := NewReplicaClient()
+	rc.Bucket = bucket
+	rc.Path = "emulator"
+	ctx := t.Context()
+	if err := rc.Init(ctx); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := rc.client.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	data := ltxTestData(t, ltx.TXID(1), ltx.TXID(1), []byte("emulator-roundtrip"))
+	if _, err := rc.WriteLTXFile(ctx, 0, ltx.TXID(1), ltx.TXID(1), bytes.NewReader(data)); err != nil {
+		t.Fatalf("WriteLTXFile: %v", err)
+	}
+
+	for _, tt := range []struct {
+		name   string
+		offset int64
+		size   int64
+		want   []byte
+	}{
+		{name: "full", offset: 0, size: 0, want: data},
+		{name: "bounded range", offset: 0, size: ltx.HeaderSize, want: data[:ltx.HeaderSize]},
+		{name: "suffix range", offset: ltx.HeaderSize, size: 0, want: data[ltx.HeaderSize:]},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r, err := rc.OpenLTXFile(t.Context(), 0, ltx.TXID(1), ltx.TXID(1), tt.offset, tt.size)
+			if err != nil {
+				t.Fatalf("OpenLTXFile: %v", err)
+			}
+			out, readErr := io.ReadAll(r)
+			closeErr := r.Close()
+			if readErr != nil {
+				t.Fatalf("ReadAll: %v", readErr)
+			}
+			if closeErr != nil {
+				t.Fatalf("Close: %v", closeErr)
+			}
+			if !bytes.Equal(out, tt.want) {
+				t.Fatalf("unexpected content: got %q, want %q", out, tt.want)
+			}
+		})
+	}
+
+	t.Run("missing object", func(t *testing.T) {
+		if _, err := rc.OpenLTXFile(t.Context(), 0, ltx.TXID(99), ltx.TXID(99), 0, 0); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("OpenLTXFile error = %v, want %v", err, os.ErrNotExist)
+		}
+	})
 }
