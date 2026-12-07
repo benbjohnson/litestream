@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -288,10 +289,9 @@ func TestReplicaClient_InitContextCanceled(t *testing.T) {
 // "object doesn't exist" even though the object was written successfully.
 func TestReplicaClient_InitUsesJSONReadsAgainstEmulator(t *testing.T) {
 	server, err := fakestorage.NewServerWithOptions(fakestorage.Options{
-		Scheme:     "http",
-		Host:       "127.0.0.1",
-		Port:       0,
-		PublicHost: "127.0.0.1",
+		Scheme: "http",
+		Host:   "127.0.0.1",
+		Port:   0,
 	})
 	if err != nil {
 		t.Fatalf("new server: %v", err)
@@ -301,10 +301,12 @@ func TestReplicaClient_InitUsesJSONReadsAgainstEmulator(t *testing.T) {
 	bucket := "litestream-emulator"
 	server.CreateBucketWithOpts(fakestorage.CreateBucketOpts{Name: bucket})
 
-	u := server.URL() // e.g. http://127.0.0.1:port
-	host := u[len("http://"):]
-	t.Setenv("STORAGE_EMULATOR_HOST", host)
-	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "") // force unauthenticated emulator path
+	parsedURL, err := url.Parse(server.URL())
+	if err != nil {
+		t.Fatalf("parse server url: %v", err)
+	}
+	t.Setenv("STORAGE_EMULATOR_HOST", parsedURL.Host)
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", filepath.Join(t.TempDir(), "nonexistent-credentials.json"))
 
 	rc := NewReplicaClient()
 	rc.Bucket = bucket
@@ -326,13 +328,51 @@ func TestReplicaClient_InitUsesJSONReadsAgainstEmulator(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenLTXFile: %v", err)
 	}
-	defer r.Close()
-
 	out, err := io.ReadAll(r)
+	if closeErr := r.Close(); closeErr != nil {
+		t.Fatalf("Close: %v", closeErr)
+	}
 	if err != nil {
 		t.Fatalf("ReadAll: %v", err)
 	}
 	if !bytes.Equal(out, data) {
 		t.Fatalf("unexpected content: got %q, want %q", out, data)
+	}
+
+	// Bounded range read (e.g., LTX header / VFS page read)
+	hr, err := rc.OpenLTXFile(ctx, 0, ltx.TXID(1), ltx.TXID(1), 0, ltx.HeaderSize)
+	if err != nil {
+		t.Fatalf("OpenLTXFile(header): %v", err)
+	}
+	hdrOut, err := io.ReadAll(hr)
+	if closeErr := hr.Close(); closeErr != nil {
+		t.Fatalf("Close(header): %v", closeErr)
+	}
+	if err != nil {
+		t.Fatalf("ReadAll(header): %v", err)
+	}
+	if !bytes.Equal(hdrOut, data[:ltx.HeaderSize]) {
+		t.Fatalf("unexpected header: got %d bytes, want %d", len(hdrOut), ltx.HeaderSize)
+	}
+
+	// Suffix range read (e.g., ResumableReader / index read)
+	pr, err := rc.OpenLTXFile(ctx, 0, ltx.TXID(1), ltx.TXID(1), ltx.HeaderSize, 0)
+	if err != nil {
+		t.Fatalf("OpenLTXFile(payload): %v", err)
+	}
+	payloadOut, err := io.ReadAll(pr)
+	if closeErr := pr.Close(); closeErr != nil {
+		t.Fatalf("Close(payload): %v", closeErr)
+	}
+	if err != nil {
+		t.Fatalf("ReadAll(payload): %v", err)
+	}
+	if !bytes.Equal(payloadOut, data[ltx.HeaderSize:]) {
+		t.Fatalf("unexpected payload: got %q, want %q", payloadOut, data[ltx.HeaderSize:])
+	}
+
+	// Missing object maps JSON 404 to os.ErrNotExist
+	if _, err := rc.OpenLTXFile(ctx, 0, ltx.TXID(99), ltx.TXID(99), 0, 0); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("OpenLTXFile(missing) error = %v, want %v", err, os.ErrNotExist)
 	}
 }

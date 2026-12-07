@@ -16,7 +16,6 @@ import (
 	"cloud.google.com/go/storage"
 	"github.com/superfly/ltx"
 	"google.golang.org/api/iterator"
-	"google.golang.org/api/option"
 
 	"github.com/benbjohnson/litestream"
 	"github.com/benbjohnson/litestream/internal"
@@ -85,15 +84,12 @@ func (c *ReplicaClient) Init(ctx context.Context) (err error) {
 	}
 
 	// Prefer JSON object reads. Against STORAGE_EMULATOR_HOST backends such as
-	// fake-gcs-server, the client's default reader path can return
+	// fake-gcs-server, the client's default XML reader path can return
 	// "object doesn't exist" from NewRangeReader even when Attrs succeeds and
-	// the JSON alt=media download API works. WithJSONReads is also valid
-	// against production GCS.
-	opts := []option.ClientOption{storage.WithJSONReads()}
-	if os.Getenv("STORAGE_EMULATOR_HOST") != "" {
-		opts = append(opts, option.WithoutAuthentication())
-	}
-	if c.client, err = storage.NewClient(context.WithoutCancel(ctx), opts...); err != nil {
+	// the JSON alt=media download API works. WithJSONReads is also recommended
+	// against production GCS, and storage.NewClient handles emulator auth
+	// automatically when STORAGE_EMULATOR_HOST is set.
+	if c.client, err = storage.NewClient(context.WithoutCancel(ctx), storage.WithJSONReads()); err != nil {
 		return fmt.Errorf("failed to create GCS client (bucket: %s): %w", c.Bucket, err)
 	}
 	c.bkt = c.client.Bucket(c.Bucket)
