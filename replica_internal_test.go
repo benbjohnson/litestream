@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1443,67 +1444,153 @@ func TestReplica_Follow_GapFillPartialProgress(t *testing.T) {
 	}
 }
 
-func TestApplyLTXFile_CorruptOrTruncatedLeavesDBUntouched(t *testing.T) {
+type followSpoolReader struct {
+	io.Reader
+	close func() error
+}
+
+func (r followSpoolReader) Close() error { return r.close() }
+
+func TestApplyLTXFile_Spool(t *testing.T) {
 	const pageSize = 4096
+	for _, storage := range []string{"Memory", "Disk"} {
+		t.Run(storage, func(t *testing.T) {
+			pages := [][]byte{newSQLiteHeaderPage(pageSize)}
+			if storage == "Disk" {
+				random := rand.NewChaCha8([32]byte{})
+				for range followMemorySpoolLimit/pageSize + 2 {
+					page := make([]byte, pageSize)
+					_, _ = random.Read(page)
+					pages = append(pages, page)
+				}
+			}
+			valid := mustBuildSnapshotLTX(t, 2, 2, pageSize, pages)
+			corrupt := bytes.Clone(valid)
+			corrupt[len(corrupt)-1] ^= 0xff
+			for _, tc := range []struct {
+				name string
+				data []byte
+			}{
+				{"Valid", valid},
+				{"CorruptChecksum", corrupt},
+				{"TruncatedStream", valid[:len(valid)-8]},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					wantDisk := storage == "Disk"
+					if (len(tc.data) > followMemorySpoolLimit) != wantDisk {
+						t.Fatalf("unexpected fixture size %d", len(tc.data))
+					}
+					dir := t.TempDir()
+					dbPath := filepath.Join(dir, "follower.db")
+					original := bytes.Repeat([]byte{0xab}, pageSize*2)
+					if err := os.WriteFile(dbPath, original, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					f, err := os.OpenFile(dbPath, os.O_RDWR, 0)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer f.Close()
 
-	origPage1 := newSQLiteHeaderPage(pageSize)
-	binary.BigEndian.PutUint32(origPage1[24:28], 7)
-	binary.BigEndian.PutUint32(origPage1[28:32], 2)
-	binary.BigEndian.PutUint32(origPage1[92:96], 7)
-	origPage2 := bytes.Repeat([]byte{0x11}, pageSize)
-	origDB := append(bytes.Clone(origPage1), origPage2...)
+					closed := false
+					client := &followTestReplicaClient{}
+					client.OpenLTXFileFunc = func(context.Context, int, ltx.TXID, ltx.TXID, int64, int64) (io.ReadCloser, error) {
+						return followSpoolReader{bytes.NewReader(tc.data), func() error {
+							closed = true
+							if tc.name == "Valid" {
+								entries, err := os.ReadDir(dir)
+								if err != nil {
+									return err
+								}
+								if wantDisk && (len(entries) != 2 || !strings.HasPrefix(entries[0].Name(), followSpoolPrefix(dbPath))) {
+									t.Errorf("expected disk spool beside database, got %v", entries)
+								} else if !wantDisk && len(entries) != 1 {
+									t.Errorf("unexpected disk spool: %v", entries)
+								}
+							}
+							return nil
+						}}, nil
+					}
+					r := NewReplicaWithClient(nil, client)
+					err = r.applyLTXFile(t.Context(), f, &ltx.FileInfo{MinTXID: 2, MaxTXID: 2}, pageSize, 0)
+					if (err == nil) != (tc.name == "Valid") || !closed {
+						t.Fatalf("apply error=%v, reader closed=%t", err, closed)
+					}
+					got, err := os.ReadFile(dbPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if tc.name == "Valid" {
+						if len(got) != len(pages)*pageSize || !bytes.Equal(got[:24], pages[0][:24]) || !bytes.Equal(got[pageSize:], bytes.Join(pages[1:], nil)) {
+							t.Fatal("applied database does not match LTX pages")
+						}
+					} else if !bytes.Equal(got, original) {
+						t.Fatal("invalid LTX stream modified database")
+					}
+					if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+						t.Fatalf("after apply: entries=%v, err=%v", entries, err)
+					}
+				})
+			}
+		})
+	}
+}
 
-	newPage1 := newSQLiteHeaderPage(pageSize)
-	newPage2 := bytes.Repeat([]byte{0x99}, pageSize)
-	validLTX := mustBuildSnapshotLTX(t, 2, 2, pageSize, [][]byte{newPage1, newPage2})
-
-	corruptChecksum := bytes.Clone(validLTX)
-	corruptChecksum[len(corruptChecksum)-1] ^= 0xFF
-	truncated := bytes.Clone(validLTX[:len(validLTX)/2])
-
-	for _, tt := range []struct {
-		name string
-		data []byte
-	}{
-		{"CorruptChecksum", corruptChecksum},
-		{"TruncatedStream", truncated},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
+func TestReplica_Follow_Startup(t *testing.T) {
+	for _, wal := range []string{"Absent", "Empty", "NonEmpty"} {
+		t.Run(wal, func(t *testing.T) {
 			dir := t.TempDir()
-			dbPath := filepath.Join(dir, "follower.db")
-			if err := os.WriteFile(dbPath, origDB, 0o600); err != nil {
+			path := filepath.Join(dir, "follow[1].db")
+			page := newSQLiteHeaderPage(4096)
+			page[18], page[19] = 2, 2
+			if err := os.WriteFile(path, page, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			f, err := os.OpenFile(dbPath, os.O_RDWR, 0)
-			if err != nil {
-				t.Fatal(err)
+			if wal != "Absent" {
+				var data []byte
+				if wal == "NonEmpty" {
+					data = []byte("stale frames")
+				}
+				if err := os.WriteFile(path+"-wal", data, 0o600); err != nil {
+					t.Fatal(err)
+				}
 			}
-			defer f.Close()
-
+			orphan := followSpoolPrefix(path) + "123.ltx"
+			keep := []string{followSpoolPrefix("other.db") + "456.ltx", ".litestream-follow-789.ltx", orphan + ".bak", "unrelated"}
+			for _, name := range append(slices.Clone(keep), orphan) {
+				if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			polled := false
 			client := &followTestReplicaClient{}
-			client.OpenLTXFileFunc = func(context.Context, int, ltx.TXID, ltx.TXID, int64, int64) (io.ReadCloser, error) {
-				return io.NopCloser(bytes.NewReader(tt.data)), nil
+			client.LTXFilesFunc = func(context.Context, int, ltx.TXID, bool) (ltx.FileIterator, error) {
+				polled = true
+				cancel()
+				return ltx.NewFileInfoSliceIterator(nil), nil
 			}
-
-			r := NewReplicaWithClient(nil, client)
-			if err := r.applyLTXFile(t.Context(), f, &ltx.FileInfo{Level: 0, MinTXID: 2, MaxTXID: 2}, pageSize, 0); err == nil {
-				t.Fatal("expected error applying invalid LTX file")
+			err := NewReplicaWithClient(nil, client).follow(ctx, path, 1, time.Millisecond, 0)
+			if wal == "NonEmpty" {
+				if err == nil || !strings.Contains(err.Error(), "non-empty WAL") || polled {
+					t.Fatalf("follow error=%v, polled=%t", err, polled)
+				}
+				if data, err := os.ReadFile(path); err != nil || !bytes.Equal(data, page) {
+					t.Fatalf("expected unchanged database, read error=%v", err)
+				}
+				return
 			}
-
-			gotDB, err := os.ReadFile(dbPath)
-			if err != nil {
-				t.Fatal(err)
+			if err != nil || !polled {
+				t.Fatalf("follow error=%v, polled=%t", err, polled)
 			}
-			if !bytes.Equal(gotDB, origDB) {
-				t.Fatal("database file was modified despite corrupt/truncated LTX stream")
+			if _, err := os.Stat(filepath.Join(dir, orphan)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("stat orphan: %v", err)
 			}
-
-			entries, err := os.ReadDir(dir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(entries) != 1 || entries[0].Name() != "follower.db" {
-				t.Fatalf("unexpected temp files left behind: %d entries", len(entries))
+			for _, name := range keep {
+				if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+					t.Fatal(err)
+				}
 			}
 		})
 	}
