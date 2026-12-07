@@ -870,3 +870,109 @@ func TestReplicaClient_OpenLTXFile_OpenErrorReturnsLTXError(t *testing.T) {
 		}
 	})
 }
+
+func TestReplicaClient_WriteLTXFile_NoOverwrite(t *testing.T) {
+	t1 := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	t2 := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+
+	for _, level := range []int{0, 1} {
+		t.Run(fmt.Sprintf("Level%d", level), func(t *testing.T) {
+			tmpDir := t.TempDir()
+			c := file.NewReplicaClient(tmpDir)
+
+			first := createLTXDataAt(1, 1, []byte("first payload longer"), t1)
+			second := createLTXDataAt(1, 1, []byte("second"), t2)
+
+			if _, err := c.WriteLTXFile(context.Background(), level, 1, 1, bytes.NewReader(first)); err != nil {
+				t.Fatalf("first WriteLTXFile failed: %v", err)
+			}
+
+			_, err := c.WriteLTXFile(context.Background(), level, 1, 1, bytes.NewReader(second))
+			if !errors.Is(err, os.ErrExist) {
+				t.Fatalf("expected os.ErrExist, got %v", err)
+			}
+			if !errors.Is(err, litestream.ErrLTXExists) {
+				t.Fatalf("expected litestream.ErrLTXExists, got %v", err)
+			}
+
+			path := c.LTXFilePath(level, 1, 1)
+			got, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, first) {
+				t.Fatalf("existing file was overwritten: got %d bytes, want %d bytes", len(got), len(first))
+			}
+
+			fi, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !fi.ModTime().UTC().Equal(t1) {
+				t.Fatalf("ModTime=%v, want %v", fi.ModTime().UTC(), t1)
+			}
+
+			if tmpFiles := findTmpFiles(t, tmpDir); len(tmpFiles) > 0 {
+				t.Fatalf("found leftover .tmp files: %v", tmpFiles)
+			}
+		})
+	}
+}
+
+func TestReplicaClient_WriteLTXFile_AllowsSnapshotOverwrite(t *testing.T) {
+	tmpDir := t.TempDir()
+	c := file.NewReplicaClient(tmpDir)
+
+	t1 := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	t2 := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	first := createLTXDataAt(1, 5, []byte("old snapshot"), t1)
+	second := createLTXDataAt(1, 5, []byte("new snapshot payload"), t2)
+
+	if _, err := c.WriteLTXFile(context.Background(), litestream.SnapshotLevel, 1, 5, bytes.NewReader(first)); err != nil {
+		t.Fatalf("first snapshot WriteLTXFile failed: %v", err)
+	}
+	info, err := c.WriteLTXFile(context.Background(), litestream.SnapshotLevel, 1, 5, bytes.NewReader(second))
+	if err != nil {
+		t.Fatalf("second snapshot WriteLTXFile failed: %v", err)
+	}
+	if info.Size != int64(len(second)) {
+		t.Fatalf("Size=%d, want %d", info.Size, len(second))
+	}
+
+	path := c.LTXFilePath(litestream.SnapshotLevel, 1, 5)
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, second) {
+		t.Fatalf("snapshot not overwritten: got %q, want %q", got, second)
+	}
+
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fi.ModTime().UTC().Equal(t2) {
+		t.Fatalf("ModTime=%v, want %v", fi.ModTime().UTC(), t2)
+	}
+
+	if tmpFiles := findTmpFiles(t, tmpDir); len(tmpFiles) > 0 {
+		t.Fatalf("found leftover .tmp files: %v", tmpFiles)
+	}
+}
+
+func createLTXDataAt(minTXID, maxTXID ltx.TXID, data []byte, ts time.Time) []byte {
+	hdr := ltx.Header{
+		Version:   ltx.Version,
+		PageSize:  4096,
+		Commit:    1,
+		MinTXID:   minTXID,
+		MaxTXID:   maxTXID,
+		Timestamp: ts.UnixMilli(),
+	}
+	if minTXID != 1 {
+		hdr.PreApplyChecksum = ltx.ChecksumFlag
+	}
+	headerBytes, _ := hdr.MarshalBinary()
+	return append(headerBytes, data...)
+}

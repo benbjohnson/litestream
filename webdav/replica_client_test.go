@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path"
 	"strconv"
 	"strings"
@@ -286,6 +287,161 @@ func TestReplicaClient_LTXFiles_UseMetadata_ContextCanceledDuringRead(t *testing
 	}
 }
 
+func TestReplicaClient_WriteLTXFile_NoOverwrite(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		urlPath string
+		cPath   string
+		level   int
+		reqPath string
+	}{
+		{name: "RootURL_L0", urlPath: "", cPath: "/db", level: 0},
+		{name: "PrefixURL_L1", urlPath: "/dav/prefix", cPath: "db", level: 1},
+		{
+			name:    "DoubleSlashURL_NestedPath",
+			urlPath: "/dav//",
+			cPath:   "backups/db",
+			level:   0,
+			reqPath: "/dav//" + litestream.LTXFilePath("backups/db", 0, 1, 1),
+		},
+		{
+			name:    "EscapedSpaceURL_NestedPath",
+			urlPath: "/my%20dav/",
+			cPath:   "backups/db",
+			level:   0,
+			reqPath: "/my%20dav/" + litestream.LTXFilePath("backups/db", 0, 1, 1),
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := newFakeWebDAVServer()
+			ts := httptest.NewServer(srv)
+			defer ts.Close()
+
+			c := newTestReplicaClient(ts.URL + tt.urlPath)
+			c.Path = tt.cPath
+
+			first := buildLTXPayload(1, 1, []byte("first-payload-content"))
+			second := buildLTXPayload(1, 1, []byte("second"))
+
+			if _, err := c.WriteLTXFile(context.Background(), tt.level, 1, 1, bytes.NewReader(first)); err != nil {
+				t.Fatalf("first WriteLTXFile failed: %v", err)
+			}
+
+			_, err := c.WriteLTXFile(context.Background(), tt.level, 1, 1, bytes.NewReader(second))
+			if !errors.Is(err, os.ErrExist) {
+				t.Fatalf("expected os.ErrExist on overwrite, got %v", err)
+			}
+			if !errors.Is(err, litestream.ErrLTXExists) {
+				t.Fatalf("expected litestream.ErrLTXExists on overwrite, got %v", err)
+			}
+
+			rc, err := c.OpenLTXFile(context.Background(), tt.level, 1, 1, 0, 0)
+			if err != nil {
+				t.Fatalf("OpenLTXFile failed: %v", err)
+			}
+			defer rc.Close()
+
+			got, err := io.ReadAll(rc)
+			if err != nil {
+				t.Fatalf("ReadAll failed: %v", err)
+			}
+			if !bytes.Equal(got, first) {
+				t.Fatalf("stored bytes changed after rejected overwrite: got %q, want %q", got, first)
+			}
+
+			reqPath := tt.reqPath
+			if reqPath == "" {
+				reqPath = path.Join("/", tt.urlPath, litestream.LTXFilePath(tt.cPath, tt.level, 1, 1))
+			}
+			if gotHeader := srv.putIfNoneMatch[reqPath]; len(gotHeader) != 2 || gotHeader[0] != "*" || gotHeader[1] != "*" {
+				t.Fatalf("If-None-Match headers for %s = %v, want [* *]", reqPath, gotHeader)
+			}
+		})
+	}
+}
+
+func TestReplicaClient_WriteLTXFile_AllowsSnapshotOverwrite(t *testing.T) {
+	srv := newFakeWebDAVServer()
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	c := newTestReplicaClient(ts.URL)
+	c.Path = "/db"
+
+	first := buildLTXPayload(1, 5, []byte("snapshot-v1-long"))
+	second := buildLTXPayload(1, 5, []byte("snapshot-v2"))
+
+	if _, err := c.WriteLTXFile(context.Background(), litestream.SnapshotLevel, 1, 5, bytes.NewReader(first)); err != nil {
+		t.Fatalf("first snapshot WriteLTXFile failed: %v", err)
+	}
+	if _, err := c.WriteLTXFile(context.Background(), litestream.SnapshotLevel, 1, 5, bytes.NewReader(second)); err != nil {
+		t.Fatalf("second snapshot WriteLTXFile failed: %v", err)
+	}
+
+	rc, err := c.OpenLTXFile(context.Background(), litestream.SnapshotLevel, 1, 5, 0, 0)
+	if err != nil {
+		t.Fatalf("OpenLTXFile failed: %v", err)
+	}
+	defer rc.Close()
+
+	got, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatalf("ReadAll failed: %v", err)
+	}
+	if !bytes.Equal(got, second) {
+		t.Fatalf("snapshot bytes = %q, want %q", got, second)
+	}
+
+	reqPath := litestream.LTXFilePath(c.Path, litestream.SnapshotLevel, 1, 5)
+	for _, hdr := range srv.putIfNoneMatch[reqPath] {
+		if hdr != "" {
+			t.Fatalf("expected empty If-None-Match for snapshot level, got %q", hdr)
+		}
+	}
+}
+
+func TestReplicaClient_WriteLTXFile_Concurrent(t *testing.T) {
+	srv := newFakeWebDAVServer()
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	c := newTestReplicaClient(ts.URL)
+	c.Path = "/db"
+	if err := c.Init(context.Background()); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+
+	const workers = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := range workers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			payload := buildLTXPayload(1, 1, fmt.Appendf(nil, "worker-%d", id))
+			_, err := c.WriteLTXFile(context.Background(), 0, 1, 1, bytes.NewReader(payload))
+			errs <- err
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+
+	var succeeded, existed int
+	for err := range errs {
+		switch {
+		case err == nil:
+			succeeded++
+		case errors.Is(err, os.ErrExist):
+			existed++
+		default:
+			t.Fatalf("unexpected concurrent WriteLTXFile error: %v", err)
+		}
+	}
+	if succeeded != 1 || existed != workers-1 {
+		t.Fatalf("concurrent WriteLTXFile succeeded=%d existed=%d, want 1 and %d", succeeded, existed, workers-1)
+	}
+}
+
 // newTestReplicaClient returns a replica client pointed at a test server.
 func newTestReplicaClient(baseURL string) *webdav.ReplicaClient {
 	c := webdav.NewReplicaClient()
@@ -317,6 +473,7 @@ func buildLTXPayloadAt(minTXID, maxTXID ltx.TXID, timestamp time.Time, payload [
 type fakeWebDAVServer struct {
 	mu                sync.Mutex
 	files             map[string][]byte
+	putIfNoneMatch    map[string][]string
 	ignoreRange       bool
 	deleteReturn404   map[string]bool
 	propfindReturn404 map[string]bool
@@ -325,6 +482,7 @@ type fakeWebDAVServer struct {
 func newFakeWebDAVServer() *fakeWebDAVServer {
 	return &fakeWebDAVServer{
 		files:             make(map[string][]byte),
+		putIfNoneMatch:    make(map[string][]string),
 		deleteReturn404:   make(map[string]bool),
 		propfindReturn404: make(map[string]bool),
 	}
@@ -340,6 +498,15 @@ func (s *fakeWebDAVServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "MKCOL":
 		w.WriteHeader(http.StatusCreated)
 	case http.MethodPut:
+		ifm := r.Header.Get("If-None-Match")
+		s.putIfNoneMatch[r.URL.Path] = append(s.putIfNoneMatch[r.URL.Path], ifm)
+		if ifm == "*" {
+			if _, exists := s.files[r.URL.Path]; exists {
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+		}
 		body, _ := io.ReadAll(r.Body)
 		s.files[r.URL.Path] = body
 		w.WriteHeader(http.StatusCreated)
