@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -4210,4 +4211,346 @@ func TestReplicaClient_BareBucketRootPrefix(t *testing.T) {
 			t.Fatalf("got TXIDs %v, want [1]", got)
 		}
 	})
+}
+
+func TestReplicaClient_LTXFiles_StartAfter(t *testing.T) {
+	type listCall struct {
+		prefix        string
+		hasStartAfter bool
+		startAfter    string
+		returnedCount int
+	}
+
+	newServer := func(t *testing.T, keys []string, pageSize int, ignoreStartAfter bool) (*httptest.Server, *[]listCall, *[]string) {
+		t.Helper()
+		sortedKeys := append([]string(nil), keys...)
+		slices.Sort(sortedKeys)
+
+		var (
+			mu       sync.Mutex
+			calls    []listCall
+			headKeys []string
+		)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer r.Body.Close()
+
+			if r.Method == http.MethodHead {
+				key := strings.TrimPrefix(r.URL.EscapedPath(), "/test-bucket/")
+				if unesc, err := url.PathUnescape(key); err == nil {
+					key = unesc
+				}
+				mu.Lock()
+				headKeys = append(headKeys, key)
+				mu.Unlock()
+				w.Header().Set("X-Amz-Meta-Litestream-Timestamp", "2026-10-30T00:00:00Z")
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+
+			if r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2" {
+				q := r.URL.Query()
+				prefix := q.Get("prefix")
+				hasStartAfter := q.Has("start-after")
+				startAfter := q.Get("start-after")
+				contToken := q.Get("continuation-token")
+
+				var matched []string
+				for _, k := range sortedKeys {
+					if !strings.HasPrefix(k, prefix) {
+						continue
+					}
+					if !ignoreStartAfter && contToken == "" && hasStartAfter && k <= startAfter {
+						continue
+					}
+					if contToken != "" && k <= contToken {
+						continue
+					}
+					matched = append(matched, k)
+				}
+
+				truncated := false
+				nextToken := ""
+				if pageSize > 0 && len(matched) > pageSize {
+					matched = matched[:pageSize]
+					truncated = true
+					nextToken = matched[len(matched)-1]
+				}
+
+				mu.Lock()
+				calls = append(calls, listCall{
+					prefix:        prefix,
+					hasStartAfter: hasStartAfter,
+					startAfter:    startAfter,
+					returnedCount: len(matched),
+				})
+				mu.Unlock()
+
+				var b strings.Builder
+				b.WriteString(`<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`)
+				fmt.Fprintf(&b, `<IsTruncated>%t</IsTruncated>`, truncated)
+				if nextToken != "" {
+					fmt.Fprintf(&b, `<NextContinuationToken>%s</NextContinuationToken>`, nextToken)
+				}
+				for _, k := range matched {
+					fmt.Fprintf(&b, `<Contents><Key>%s</Key><Size>128</Size><LastModified>2026-10-30T00:00:00Z</LastModified></Contents>`, k)
+				}
+				b.WriteString(`</ListBucketResult>`)
+				w.Header().Set("Content-Type", "application/xml")
+				_, _ = io.WriteString(w, b.String())
+				return
+			}
+
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(srv.Close)
+		return srv, &calls, &headKeys
+	}
+
+	newClient := func(t *testing.T, endpoint, path string) *ReplicaClient {
+		t.Helper()
+		c := NewReplicaClient()
+		c.Bucket = "test-bucket"
+		c.Path = path
+		c.Region = "us-east-1"
+		c.Endpoint = endpoint
+		c.ForcePathStyle = true
+		c.AccessKeyID = "test"
+		c.SecretAccessKey = "test"
+		c.SkipVerify = true
+		c.SetLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))
+		return c
+	}
+
+	collectTXIDs := func(t *testing.T, itr ltx.FileIterator) []ltx.TXID {
+		t.Helper()
+		defer itr.Close()
+		var got []ltx.TXID
+		for itr.Next() {
+			got = append(got, itr.Item().MinTXID)
+		}
+		if err := itr.Err(); err != nil {
+			t.Fatalf("iterator error = %v", err)
+		}
+		return got
+	}
+
+	makeKeys := func(prefix string, txids ...ltx.TXID) []string {
+		keys := make([]string, 0, len(txids))
+		for _, id := range txids {
+			keys = append(keys, prefix+ltx.FormatFilename(id, id))
+		}
+		return keys
+	}
+
+	tests := []struct {
+		name              string
+		path              string
+		level             int
+		keys              []string
+		seek              ltx.TXID
+		pageSize          int
+		useMetadata       bool
+		ignoreStartAfter  bool
+		wantHasStartAfter bool
+		wantStartAfter    string
+		wantTXIDs         []ltx.TXID
+		wantReturnedCount int
+		wantHeadCount     int
+	}{
+		{
+			name:              "SeekZero_OmitsStartAfter",
+			path:              "backups/db",
+			level:             1,
+			keys:              makeKeys("backups/db/0001/", 1, 2, 3),
+			seek:              0,
+			wantHasStartAfter: false,
+			wantTXIDs:         []ltx.TXID{1, 2, 3},
+			wantReturnedCount: 3,
+		},
+		{
+			name:              "SeekOne_IncludesExactBoundary",
+			path:              "backups/db",
+			level:             1,
+			keys:              makeKeys("backups/db/0001/", 1, 2, 3),
+			seek:              1,
+			wantHasStartAfter: true,
+			wantStartAfter:    "backups/db/0001/0000000000000001",
+			wantTXIDs:         []ltx.TXID{1, 2, 3},
+			wantReturnedCount: 3,
+		},
+		{
+			name:              "SeekExactMatch_SkipsEarlierKeysServerSide",
+			path:              "backups/db",
+			level:             1,
+			keys:              makeKeys("backups/db/0001/", 1, 2, 3, 4, 5, 6, 7),
+			seek:              5,
+			wantHasStartAfter: true,
+			wantStartAfter:    "backups/db/0001/0000000000000005",
+			wantTXIDs:         []ltx.TXID{5, 6, 7},
+			wantReturnedCount: 3,
+		},
+		{
+			name:              "SeekInGap_ReturnsNextHigherTXID",
+			path:              "backups/db",
+			level:             1,
+			keys:              makeKeys("backups/db/0001/", 1, 3, 6, 8),
+			seek:              4,
+			wantHasStartAfter: true,
+			wantStartAfter:    "backups/db/0001/0000000000000004",
+			wantTXIDs:         []ltx.TXID{6, 8},
+			wantReturnedCount: 2,
+		},
+		{
+			name:              "SeekPastAllFiles_ReturnsEmpty",
+			path:              "backups/db",
+			level:             1,
+			keys:              makeKeys("backups/db/0001/", 1, 2, 3),
+			seek:              100,
+			wantHasStartAfter: true,
+			wantStartAfter:    "backups/db/0001/0000000000000064",
+			wantTXIDs:         nil,
+			wantReturnedCount: 0,
+		},
+		{
+			name:              "SeekMaxUint64_ExactBoundary",
+			path:              "backups/db",
+			level:             1,
+			keys:              makeKeys("backups/db/0001/", math.MaxUint64-1, math.MaxUint64),
+			seek:              math.MaxUint64,
+			wantHasStartAfter: true,
+			wantStartAfter:    "backups/db/0001/ffffffffffffffff",
+			wantTXIDs:         []ltx.TXID{math.MaxUint64},
+			wantReturnedCount: 1,
+		},
+		{
+			name:              "BareBucketRoot_SetsStartAfterWithoutLeadingPath",
+			path:              "",
+			level:             1,
+			keys:              makeKeys("0001/", 1, 2, 3, 4),
+			seek:              3,
+			wantHasStartAfter: true,
+			wantStartAfter:    "0001/0000000000000003",
+			wantTXIDs:         []ltx.TXID{3, 4},
+			wantReturnedCount: 2,
+		},
+		{
+			name:              "MultiPageWithSeek_SkipsEarlierPages",
+			path:              "backups/db",
+			level:             1,
+			keys:              makeKeys("backups/db/0001/", 1, 2, 3, 4, 5, 6, 7, 8, 9),
+			seek:              5,
+			pageSize:          2,
+			wantHasStartAfter: true,
+			wantStartAfter:    "backups/db/0001/0000000000000005",
+			wantTXIDs:         []ltx.TXID{5, 6, 7, 8, 9},
+			wantReturnedCount: 5,
+		},
+		{
+			name:              "UseMetadataWithSeek_SkipsHeadObjectBelowSeek",
+			path:              "backups/db",
+			level:             1,
+			keys:              makeKeys("backups/db/0001/", 1, 2, 3, 4, 5),
+			seek:              4,
+			useMetadata:       true,
+			wantHasStartAfter: true,
+			wantStartAfter:    "backups/db/0001/0000000000000004",
+			wantTXIDs:         []ltx.TXID{4, 5},
+			wantReturnedCount: 2,
+			wantHeadCount:     2,
+		},
+		{
+			name:              "ServerIgnoresStartAfter_ClientFilterStillProtects",
+			path:              "backups/db",
+			level:             1,
+			keys:              makeKeys("backups/db/0001/", 1, 2, 3, 4, 5),
+			seek:              4,
+			ignoreStartAfter:  true,
+			wantHasStartAfter: true,
+			wantStartAfter:    "backups/db/0001/0000000000000004",
+			wantTXIDs:         []ltx.TXID{4, 5},
+			wantReturnedCount: 5,
+		},
+		{
+			name:  "RangeFilesSpanningAndStartingAtSeek",
+			path:  "backups/db",
+			level: 1,
+			keys: []string{
+				"backups/db/0001/" + ltx.FormatFilename(1, 2),
+				"backups/db/0001/" + ltx.FormatFilename(3, 6), // spans seek=5, MinTXID < 5 -> skipped
+				"backups/db/0001/" + ltx.FormatFilename(5, 9), // starts at seek=5, MinTXID == 5 -> included
+				"backups/db/0001/" + ltx.FormatFilename(10, 12),
+			},
+			seek:              5,
+			wantHasStartAfter: true,
+			wantStartAfter:    "backups/db/0001/0000000000000005",
+			wantTXIDs:         []ltx.TXID{5, 10},
+			wantReturnedCount: 2,
+		},
+		{
+			name:  "NonLTXAndNestedKeysAfterStartAfter_Ignored",
+			path:  "backups/db",
+			level: 1,
+			keys: []string{
+				"backups/db/0001/" + ltx.FormatFilename(1, 1),
+				"backups/db/0001/0000000000000005-notes.txt",
+				"backups/db/0001/" + ltx.FormatFilename(5, 5),
+				"backups/db/0001/nested/" + ltx.FormatFilename(6, 6),
+				"backups/db/0001/" + ltx.FormatFilename(7, 7),
+			},
+			seek:              5,
+			wantHasStartAfter: true,
+			wantStartAfter:    "backups/db/0001/0000000000000005",
+			wantTXIDs:         []ltx.TXID{5, 7},
+			wantReturnedCount: 4,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv, calls, headKeys := newServer(t, tt.keys, tt.pageSize, tt.ignoreStartAfter)
+			c := newClient(t, srv.URL, tt.path)
+
+			itr, err := c.LTXFiles(t.Context(), tt.level, tt.seek, tt.useMetadata)
+			if err != nil {
+				t.Fatalf("LTXFiles() error = %v", err)
+			}
+			gotTXIDs := collectTXIDs(t, itr)
+			if !slices.Equal(gotTXIDs, tt.wantTXIDs) {
+				t.Fatalf("got TXIDs %v, want %v", gotTXIDs, tt.wantTXIDs)
+			}
+
+			// Find the level-listing call(s) (skipping any root-prefix probe when path == "").
+			wantPrefix := "0001/"
+			if tt.path != "" {
+				wantPrefix = tt.path + "/0001/"
+			}
+			var (
+				levelCalls         []listCall
+				levelReturnedCount int
+			)
+			for _, call := range *calls {
+				if call.prefix == wantPrefix {
+					levelCalls = append(levelCalls, call)
+					levelReturnedCount += call.returnedCount
+				}
+			}
+			if len(levelCalls) == 0 {
+				t.Fatalf("expected at least one ListObjectsV2 call for prefix %q, got calls: %+v", wantPrefix, *calls)
+			}
+			firstCall := levelCalls[0]
+			if firstCall.hasStartAfter != tt.wantHasStartAfter {
+				t.Fatalf("first ListObjectsV2 hasStartAfter = %v (value %q), want %v", firstCall.hasStartAfter, firstCall.startAfter, tt.wantHasStartAfter)
+			}
+			if tt.wantHasStartAfter && firstCall.startAfter != tt.wantStartAfter {
+				t.Fatalf("first ListObjectsV2 start-after = %q, want %q", firstCall.startAfter, tt.wantStartAfter)
+			}
+			if levelReturnedCount != tt.wantReturnedCount {
+				t.Fatalf("server returned %d objects for prefix %q, want %d", levelReturnedCount, wantPrefix, tt.wantReturnedCount)
+			}
+			if len(*headKeys) != tt.wantHeadCount {
+				t.Fatalf("HeadObject count = %d (%v), want %d", len(*headKeys), *headKeys, tt.wantHeadCount)
+			}
+		})
+	}
 }

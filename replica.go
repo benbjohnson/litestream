@@ -297,7 +297,12 @@ func (r *Replica) uploadLTXFile(ctx context.Context, level int, minTXID, maxTXID
 // remote L0 files above the gap so sync can skip re-uploading them. When no
 // gap exists, l0Files is nil.
 func (r *Replica) calcPos(ctx context.Context) (pos ltx.Pos, l0Files []ltx.FileInfo, err error) {
-	l1Info, err := r.MaxLTXFileInfo(ctx, 1)
+	var l1Info ltx.FileInfo
+	if r.db != nil && r.db.Replica == r {
+		l1Info, err = r.db.MaxLTXFileInfo(ctx, 1)
+	} else {
+		l1Info, err = r.MaxLTXFileInfo(ctx, 1)
+	}
 	if err != nil {
 		return pos, nil, fmt.Errorf("max l1 ltx file: %w", err)
 	}

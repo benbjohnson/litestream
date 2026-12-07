@@ -1734,11 +1734,20 @@ func newFileIterator(ctx context.Context, client *ReplicaClient, pathPrefix stri
 		metadataCache: make(map[string]time.Time),
 	}
 
-	// Create paginator for listing objects with level prefix
-	itr.paginator = s3.NewListObjectsV2Paginator(client.s3, &s3.ListObjectsV2Input{
+	// Create paginator for listing objects with level prefix.
+	// When seek > 0, set StartAfter to prefix + seek.String() so S3 skips keys
+	// with MinTXID < seek server-side. Because LTX filenames are formatted as
+	// "<16-hex-minTXID>-<16-hex-maxTXID>.ltx", every valid key with MinTXID >= seek
+	// is strictly greater than prefix + seek.String() in UTF-8 lexicographical order,
+	// while every key with MinTXID < seek is strictly less.
+	input := &s3.ListObjectsV2Input{
 		Bucket: aws.String(client.Bucket),
 		Prefix: aws.String(prefix),
-	})
+	}
+	if seek != 0 {
+		input.StartAfter = aws.String(prefix + seek.String())
+	}
+	itr.paginator = s3.NewListObjectsV2Paginator(client.s3, input)
 
 	return itr
 }
