@@ -940,6 +940,15 @@ func (db *DB) Close(ctx context.Context) (err error) {
 	db.cancel()
 	db.wg.Wait()
 
+	// Stop the replica monitor before acquiring execSem so an in-flight replica
+	// sync taking a fallback snapshot cannot deadlock waiting for execSem while
+	// Close waits for syncSem.
+	if db.Replica != nil {
+		if e := db.Replica.Stop(false); e != nil && err == nil {
+			err = e
+		}
+	}
+
 	// Acquire without honoring caller cancellation: the cleanup below
 	// (read lock release, handle closes, state reset) must always run or
 	// the DB is left half-closed with its read lock held. Semaphore
@@ -960,7 +969,7 @@ func (db *DB) Close(ctx context.Context) (err error) {
 	// Ensure replicas perform a final sync and stop replicating.
 	if db.Replica != nil {
 		if db.db != nil {
-			if e := db.syncReplicaWithRetry(ctx); e != nil && err == nil {
+			if e := db.syncReplicaWithRetry(withExecHeld(ctx)); e != nil && err == nil {
 				err = e
 			}
 		}
@@ -2977,11 +2986,24 @@ func (db *DB) SnapshotReader(ctx context.Context) (ltx.Pos, io.ReadCloser, error
 	return pos.pos, r, nil
 }
 
+type execHeldContextKey struct{}
+
+func withExecHeld(ctx context.Context) context.Context {
+	return context.WithValue(ctx, execHeldContextKey{}, true)
+}
+
+func isExecHeld(ctx context.Context) bool {
+	held, _ := ctx.Value(execHeldContextKey{}).(bool)
+	return held
+}
+
 func (db *DB) snapshotPosition(ctx context.Context) (*snapshotReadPosition, error) {
-	if err := db.lockExec(ctx); err != nil {
-		return nil, err
+	if !isExecHeld(ctx) {
+		if err := db.lockExec(ctx); err != nil {
+			return nil, err
+		}
+		defer db.execSem.Release(1)
 	}
-	defer db.execSem.Release(1)
 
 	if err := db.checkStartupReady(); err != nil {
 		return nil, err

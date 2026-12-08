@@ -20,6 +20,256 @@ import (
 	"github.com/benbjohnson/litestream/file"
 )
 
+func TestCompactor_SnapshotBaselineWarnsOnce(t *testing.T) {
+	client := file.NewReplicaClient(t.TempDir())
+	var logs bytes.Buffer
+	c := litestream.NewCompactor(client, slog.New(slog.NewTextHandler(&logs, nil)).With("db", "test.db"))
+	createTestLTXFile(t, client, 0, 1, 1)
+	createTestLTXFile(t, client, 0, 3, 3)
+	createTestLTXFile(t, client, litestream.SnapshotLevel, 1, 5)
+	// First pass preserves the contiguous prefix before the gap.
+	info, err := c.Compact(t.Context(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.MinTXID != 1 || info.MaxTXID != 1 {
+		t.Fatalf("prefix range=%#v, want 1-1", info)
+	}
+	for range 3 {
+		if _, err := c.Compact(t.Context(), 1); !errors.Is(err, litestream.ErrNoCompaction) {
+			t.Fatal(err)
+		}
+	}
+	if n := strings.Count(logs.String(), "historical continuity abandoned"); n != 1 {
+		t.Fatalf("warning count=%d: %s", n, logs.String())
+	}
+	for _, field := range []string{"level=WARN", "db=test.db", "src_level=0", "dst_level=1", "expected_txid=0000000000000002", "actual_txid=0000000000000003", "snapshot_max_txid=0000000000000005", "retired_min_txid=0000000000000002", "retired_max_txid=0000000000000005", "local healing unavailable"} {
+		if !strings.Contains(logs.String(), field) {
+			t.Fatalf("missing %q: %s", field, logs.String())
+		}
+	}
+}
+
+func TestCompactor_SnapshotBaselineStraddler(t *testing.T) {
+	for _, skipped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("skipped=%v", skipped), func(t *testing.T) {
+			client := file.NewReplicaClient(t.TempDir())
+			c := litestream.NewCompactor(client, slog.Default())
+			createTestLTXFile(t, client, 1, 1, 3)
+			if skipped {
+				createTestLTXFile(t, client, 1, 5, 90)
+			}
+			createTestLTXFile(t, client, 1, 95, 110)
+			createTestLTXFile(t, client, litestream.SnapshotLevel, 1, 100)
+
+			// Compaction preserves contiguous prefixes before gaps rather than discarding them.
+			var info *ltx.FileInfo
+			var err error
+			passes := 2
+			if skipped {
+				passes = 3
+			}
+			for range passes {
+				info, err = c.Compact(t.Context(), 2)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if info.MinTXID != 95 || info.MaxTXID != 110 {
+				t.Fatalf("straddler relabeled: %#v", info)
+			}
+		})
+	}
+}
+
+type gapProbeReader struct {
+	io.Reader
+	closed bool
+}
+
+func (r *gapProbeReader) Close() error {
+	r.closed = true
+	return nil
+}
+
+func TestCompactor_SnapshotBaselineLocalProbe(t *testing.T) {
+	for _, probeErr := range []error{nil, fmt.Errorf("wrapped: %w", os.ErrNotExist), os.ErrPermission} {
+		t.Run(fmt.Sprint(probeErr), func(t *testing.T) {
+			client := file.NewReplicaClient(t.TempDir())
+			c := litestream.NewCompactor(client, slog.Default())
+			createTestLTXFile(t, client, 1, 1, 2)
+			createTestLTXFile(t, client, 0, 6, 6)
+			createTestLTXFile(t, client, litestream.SnapshotLevel, 1, 5)
+			gapCalls := 0
+			c.SourceGapHandler = func(level int, expected, actual ltx.TXID) {
+				gapCalls++
+				if level != 0 || expected != 3 || actual != 6 {
+					t.Fatalf("gap handler: level=%d expected=%s actual=%s", level, expected, actual)
+				}
+			}
+			probes := 0
+			probe := &gapProbeReader{Reader: bytes.NewReader(nil)}
+			c.LocalFileOpener = func(level int, minTXID, maxTXID ltx.TXID) (io.ReadCloser, error) {
+				if minTXID != 3 {
+					return nil, os.ErrNotExist
+				}
+				probes++
+				if probeErr != nil {
+					return nil, probeErr
+				}
+				return probe, nil
+			}
+			_, err := c.Compact(t.Context(), 1)
+			if probes != 1 {
+				t.Fatalf("probe count=%d", probes)
+			}
+			wantGapCalls := 0
+			if probeErr == nil {
+				wantGapCalls = 1
+			}
+			if gapCalls != wantGapCalls {
+				t.Fatalf("gap handler calls=%d, want %d", gapCalls, wantGapCalls)
+			}
+			switch {
+			case probeErr == nil:
+				if !probe.closed {
+					t.Fatal("local probe reader not closed")
+				}
+				if !errors.Is(err, litestream.ErrNoCompaction) {
+					t.Fatalf("available local file skipped: %v", err)
+				}
+			case errors.Is(probeErr, os.ErrNotExist):
+				if err != nil {
+					t.Fatal(err)
+				}
+			default:
+				if !errors.Is(err, probeErr) {
+					t.Fatalf("probe error lost: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestCompactor_CompactSnapshotBaselineWithoutDestination(t *testing.T) {
+	client := file.NewReplicaClient(t.TempDir())
+	compactor := litestream.NewCompactor(client, slog.Default())
+	for _, txid := range []ltx.TXID{1, 2, 5, 6, 7} {
+		createTestLTXFile(t, client, 0, txid, txid)
+	}
+	createTestLTXFile(t, client, litestream.SnapshotLevel, 1, 5)
+
+	// First pass preserves the contiguous historical prefix before the gap.
+	prefix, err := compactor.Compact(t.Context(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prefix.MinTXID != 1 || prefix.MaxTXID != 2 {
+		t.Fatalf("unexpected prefix range: %#v", prefix)
+	}
+
+	// Second pass adopts the covering snapshot baseline and compacts after it.
+	suffix, err := compactor.Compact(t.Context(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if suffix.MinTXID != 6 || suffix.MaxTXID != 7 {
+		t.Fatalf("unexpected suffix range: %#v", suffix)
+	}
+	if err := compactor.VerifyLevelConsistency(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type countingLTXClient struct {
+	litestream.ReplicaClient
+	listCalls map[int]int
+}
+
+func (c *countingLTXClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+	c.listCalls[level]++
+	return c.ReplicaClient.LTXFiles(ctx, level, seek, useMetadata)
+}
+
+func TestCompactor_VerifyLevelConsistency_MultipleGapsCachesSnapshot(t *testing.T) {
+	base := file.NewReplicaClient(t.TempDir())
+	client := &countingLTXClient{ReplicaClient: base, listCalls: make(map[int]int)}
+	compactor := litestream.NewCompactor(client, slog.Default())
+
+	// Three retired gaps at L1, all covered by a single snapshot at TXID 10.
+	createTestLTXFile(t, base, 1, 1, 2)
+	createTestLTXFile(t, base, 1, 5, 6)
+	createTestLTXFile(t, base, 1, 9, 10)
+	createTestLTXFile(t, base, 1, 11, 12)
+	createTestLTXFile(t, base, litestream.SnapshotLevel, 1, 10)
+
+	if err := compactor.VerifyLevelConsistency(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+	if got := client.listCalls[litestream.SnapshotLevel]; got != 1 {
+		t.Fatalf("VerifyLevelConsistency snapshot lists=%d, want 1", got)
+	}
+
+	client.listCalls[litestream.SnapshotLevel] = 0
+	replica := litestream.NewReplica(nil)
+	replica.Client = client
+	errs, err := replica.ValidateLevel(t.Context(), 1)
+	if err != nil || len(errs) != 0 {
+		t.Fatalf("ValidateLevel errs=%v err=%v", errs, err)
+	}
+	if got := client.listCalls[litestream.SnapshotLevel]; got != 1 {
+		t.Fatalf("ValidateLevel snapshot lists=%d, want 1", got)
+	}
+}
+
+func TestCompactor_CompactSnapshotBaseline(t *testing.T) {
+	for _, snapshotTXID := range []ltx.TXID{0, 2, 3, 4, 6} {
+		t.Run(snapshotTXID.String(), func(t *testing.T) {
+			client := file.NewReplicaClient(t.TempDir())
+			compactor := litestream.NewCompactor(client, slog.Default())
+			createTestLTXFile(t, client, 1, 1, 2)
+			for txid := ltx.TXID(4); txid <= 6; txid++ {
+				createTestLTXFile(t, client, 0, txid, txid)
+			}
+			if snapshotTXID != 0 {
+				createTestLTXFile(t, client, litestream.SnapshotLevel, 1, snapshotTXID)
+			}
+			info, err := compactor.Compact(t.Context(), 1)
+			if snapshotTXID < 3 || snapshotTXID == 6 {
+				if !errors.Is(err, litestream.ErrNoCompaction) {
+					t.Fatalf("info=%v err=%v, want no compaction", info, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.MinTXID != snapshotTXID+1 || info.MaxTXID != 6 {
+				t.Fatalf("unexpected range: %#v", info)
+			}
+			if err := compactor.VerifyLevelConsistency(t.Context(), 1); err != nil {
+				t.Fatal(err)
+			}
+			replica := litestream.NewReplica(nil)
+			replica.Client = client
+			validation, err := replica.ValidateLevel(t.Context(), 1)
+			if err != nil || len(validation) != 0 {
+				t.Fatalf("validation=%v err=%v", validation, err)
+			}
+			if err := client.DeleteLTXFiles(t.Context(), []*ltx.FileInfo{{Level: litestream.SnapshotLevel, MinTXID: 1, MaxTXID: snapshotTXID}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := compactor.VerifyLevelConsistency(t.Context(), 1); err == nil {
+				t.Fatal("deleted snapshot still covers gap")
+			}
+			validation, err = replica.ValidateLevel(t.Context(), 1)
+			if err != nil || len(validation) != 1 {
+				t.Fatalf("validation after snapshot deletion=%v err=%v", validation, err)
+			}
+		})
+	}
+}
+
 func TestCompactor_Compact(t *testing.T) {
 	t.Run("L0ToL1", func(t *testing.T) {
 		client := file.NewReplicaClient(t.TempDir())

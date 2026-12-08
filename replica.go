@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -38,7 +39,8 @@ var errReplicaWaitForData = errors.New("no position, waiting for data")
 // The replica manages periodic synchronization and maintaining the current
 // replica position.
 type Replica struct {
-	db *DB
+	db                  *DB
+	snapshotTransitions snapshotTransitionLog
 
 	mu  sync.RWMutex
 	pos ltx.Pos // current replicated position
@@ -241,7 +243,29 @@ func (r *Replica) syncOnce(ctx context.Context, maxSyncLTXFiles int) (result rep
 			return result, nil
 		}
 		if err := r.uploadLTXFile(ctx, 0, txID, txID); err != nil {
-			return result, err
+			ltxErr, ok := errors.AsType[*LTXError](err)
+			if !ok || ltxErr.Op != "open" ||
+				ltxErr.Path != r.db.LTXPath(0, txID, txID) || !errors.Is(ltxErr.Err, fs.ErrNotExist) {
+				return result, err
+			}
+			next, _ := slices.BinarySearchFunc(r.remoteL0Files, txID+1, func(info ltx.FileInfo, target ltx.TXID) int {
+				return cmp.Compare(info.MinTXID, target)
+			})
+			if next == len(r.remoteL0Files) {
+				return result, err
+			}
+
+			gapMaxTXID := r.remoteL0Files[next].MinTXID - 1
+			r.Logger().Warn("local L0 file missing during gap heal, forcing snapshot",
+				"gap_min_txid", txID.String(),
+				"gap_max_txid", gapMaxTXID.String())
+			info, err := r.db.Snapshot(ctx)
+			if err != nil {
+				return result, fmt.Errorf("snapshot for missing local L0 gap %s-%s: %w", txID, gapMaxTXID, err)
+			}
+			r.SetPos(ltx.Pos{TXID: info.MaxTXID})
+			result.synced = true
+			break
 		}
 		r.SetPos(ltx.Pos{TXID: txID})
 		result.synced = true
@@ -293,11 +317,11 @@ func (r *Replica) uploadLTXFile(ctx context.Context, level int, minTXID, maxTXID
 }
 
 // calcPos returns the position replication should resume from for level 0.
-// Files already compacted into level 1 are ignored. If a TXID gap exists in
-// the remaining L0 files, the returned position stops just before the gap so
-// the missing files are re-uploaded from disk, and l0Files contains the sorted
-// remote L0 files above the gap so sync can skip re-uploading them. When no
-// gap exists, l0Files is nil.
+// Files already covered by level 1 or a snapshot are ignored. If a TXID gap
+// exists in the remaining L0 files, the returned position stops just before
+// the gap so the missing files are re-uploaded from disk, and l0Files contains
+// the sorted remote L0 files above the gap so sync can skip re-uploading them.
+// When no gap exists, l0Files is nil.
 func (r *Replica) calcPos(ctx context.Context) (pos ltx.Pos, l0Files []ltx.FileInfo, err error) {
 	var l1Info ltx.FileInfo
 	if r.db != nil && r.db.Replica == r {
@@ -333,9 +357,31 @@ func (r *Replica) calcPos(ctx context.Context) (pos ltx.Pos, l0Files []ltx.FileI
 	txID := l1Info.MaxTXID
 	for i, info := range l0Files {
 		if info.MaxTXID <= txID {
-			continue // already compacted into L1
+			continue // already covered by L1 or a snapshot
 		}
 		if txID != 0 && info.MinTXID > txID+1 {
+			localUnavailable := true
+			if r.db != nil {
+				_, err := os.Stat(r.db.LTXPath(0, txID+1, txID+1))
+				switch {
+				case err == nil:
+					localUnavailable = false
+				case !errors.Is(err, fs.ErrNotExist):
+					return pos, nil, fmt.Errorf("stat local gap file: %w", err)
+				}
+			}
+			var snapshotInfo ltx.FileInfo
+			if localUnavailable {
+				snapshotInfo, err = r.MaxLTXFileInfo(ctx, SnapshotLevel)
+				if err != nil {
+					return pos, nil, fmt.Errorf("max snapshot ltx file: %w", err)
+				}
+			}
+			if snapshotInfo.MaxTXID >= info.MinTXID-1 {
+				r.snapshotTransitions.warn(ctx, r.Logger(), 0, SnapshotLevel, txID+1, info.MinTXID, snapshotInfo.MaxTXID, txID+1)
+				txID = max(snapshotInfo.MaxTXID, info.MaxTXID)
+				continue
+			}
 			r.Logger().Warn("txid gap detected in remote L0 files, resuming replication before gap",
 				"ltx_level", 0,
 				"expected_min_txid", txID+1,
@@ -1459,6 +1505,22 @@ func (r *Replica) fillFollowGap(ctx context.Context, f *os.File, afterTXID ltx.T
 		}
 	}
 
+	if gapMinTXID > currentTXID+1 {
+		snapshot, err := r.MaxLTXFileInfo(ctx, SnapshotLevel)
+		if err != nil {
+			return currentTXID, fmt.Errorf("max snapshot ltx file: %w", err)
+		}
+		if snapshot.MaxTXID > currentTXID && snapshot.MaxTXID >= gapMinTXID-1 {
+			if err := r.applyLTXFile(ctx, f, &snapshot, pageSize, lockTimeout); err != nil {
+				return currentTXID, fmt.Errorf(
+					"apply snapshot gap-fill ltx file (level=%d, min=%s, max=%s): %w",
+					snapshot.Level, snapshot.MinTXID, snapshot.MaxTXID, err,
+				)
+			}
+			return snapshot.MaxTXID, nil
+		}
+	}
+
 	return currentTXID, nil
 }
 
@@ -2334,6 +2396,8 @@ func (r *Replica) ValidateLevel(ctx context.Context, level int) ([]ValidationErr
 
 	var errors []ValidationError
 	var prevInfo *ltx.FileInfo
+	var snapshot ltx.FileInfo
+	var snapshotLoaded bool
 
 	for itr.Next() {
 		info := itr.Item()
@@ -2361,6 +2425,17 @@ func (r *Replica) ValidateLevel(ctx context.Context, level int) ([]ValidationErr
 		expectedMinTXID := prevInfo.MaxTXID + 1
 		if info.MinTXID != expectedMinTXID {
 			if info.MinTXID > expectedMinTXID {
+				if !snapshotLoaded {
+					snapshot, err = r.MaxLTXFileInfo(ctx, SnapshotLevel)
+					if err != nil {
+						return nil, fmt.Errorf("snapshot baseline: %w", err)
+					}
+					snapshotLoaded = true
+				}
+				if snapshot.MaxTXID >= info.MinTXID-1 {
+					prevInfo = info
+					continue
+				}
 				errors = append(errors, ValidationError{
 					Level:    level,
 					Type:     "gap",

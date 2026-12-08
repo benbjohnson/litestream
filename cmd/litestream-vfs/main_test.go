@@ -717,6 +717,12 @@ func TestVFS_OverlappingTransactionCommitStorm(t *testing.T) {
 	var writerWG sync.WaitGroup
 	writer := func(account int) {
 		defer writerWG.Done()
+		conn, err := primary.Conn(context.Background())
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
 		rnd := rand.New(rand.NewSource(time.Now().UnixNano() + int64(account)))
 		for {
 			select {
@@ -725,15 +731,15 @@ func TestVFS_OverlappingTransactionCommitStorm(t *testing.T) {
 			default:
 			}
 			amount := rnd.Intn(200) - 100
-			if _, err := primary.Exec("BEGIN IMMEDIATE"); err != nil {
+			if _, err := conn.ExecContext(context.Background(), "BEGIN IMMEDIATE"); err != nil {
 				continue
 			}
-			if _, err := primary.Exec("INSERT INTO ledger (account, amount, created_at) VALUES (?, ?, strftime('%s','now'))", account, amount); err != nil {
-				primary.Exec("ROLLBACK")
+			if _, err := conn.ExecContext(context.Background(), "INSERT INTO ledger (account, amount, created_at) VALUES (?, ?, strftime('%s','now'))", account, amount); err != nil {
+				_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
 				continue
 			}
-			if _, err := primary.Exec("COMMIT"); err != nil {
-				primary.Exec("ROLLBACK")
+			if _, err := conn.ExecContext(context.Background(), "COMMIT"); err != nil {
+				_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
 				continue
 			}
 			// Slow down writes to allow background monitor to keep up
