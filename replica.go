@@ -123,7 +123,7 @@ func (r *Replica) Start(ctx context.Context) error {
 	ctx, r.cancel = context.WithCancel(ctx)
 
 	// Start goroutine to replicate data.
-	r.wg.Go(func() { ; r.monitor(ctx) })
+	r.wg.Go(func() { r.monitor(ctx) })
 
 	return nil
 }

@@ -7,7 +7,6 @@ import (
 	"context"
 	"math/rand"
 	"os"
-	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,12 +19,12 @@ func TestVFS_RaceStressHarness(t *testing.T) {
 	if os.Getenv("LITESTREAM_ALLOW_RACE") != "1" {
 		t.Skip("set LITESTREAM_ALLOW_RACE=1 to run unstable race harness; modernc.org/sqlite checkptr panics are still unresolved")
 	}
-	if !runtime.RaceEnabled() {
+	if !raceEnabled {
 		t.Skip("requires go test -race")
 	}
 
 	client := file.NewReplicaClient(t.TempDir())
-	db, primary := openReplicatedPrimary(t, client, 20*time.Millisecond, 20*time.Millisecond)
+	_, primary := openReplicatedPrimary(t, client, 20*time.Millisecond, 20*time.Millisecond)
 	defer testingutil.MustCloseSQLDB(t, primary)
 
 	if _, err := primary.Exec("CREATE TABLE stress (id INTEGER PRIMARY KEY, value TEXT)"); err != nil {

@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	_ "github.com/mattn/go-sqlite3"
 )
 
 // S3Config holds S3-specific configuration
@@ -1133,4 +1135,21 @@ func PrintSoakTestAnalysis(t *testing.T, analysis *SoakTestAnalysis) {
 		t.Log("  All rows present with perfect continuity")
 	}
 	t.Log("")
+}
+
+// getRowCountFromPath gets row count from a database file path.
+func getRowCountFromPath(dbPath, table string) (int, error) {
+	db, err := sql.Open("sqlite3", dbPath)
+	if err != nil {
+		return 0, err
+	}
+	defer db.Close()
+
+	var count int
+	query := fmt.Sprintf("SELECT COUNT(*) FROM %s", table)
+	if err := db.QueryRow(query).Scan(&count); err != nil {
+		return 0, err
+	}
+
+	return count, nil
 }

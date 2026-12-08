@@ -4,13 +4,10 @@ package integration
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
-
-	_ "github.com/mattn/go-sqlite3"
 )
 
 // TestOvernightS3Soak runs an 8-hour overnight soak test against real AWS S3.
@@ -327,21 +324,4 @@ func logS3Metrics(t *testing.T, db *TestDB, s3URL string) {
 	if s3Size := GetS3StorageSize(t, s3URL); s3Size > 0 {
 		t.Logf("    Total storage: %.2f MB", float64(s3Size)/(1024*1024))
 	}
-}
-
-// getRowCountFromPath gets row count from a database file path
-func getRowCountFromPath(dbPath, table string) (int, error) {
-	db, err := sql.Open("sqlite3", dbPath)
-	if err != nil {
-		return 0, err
-	}
-	defer db.Close()
-
-	var count int
-	query := fmt.Sprintf("SELECT COUNT(*) FROM %s", table)
-	if err := db.QueryRow(query).Scan(&count); err != nil {
-		return 0, err
-	}
-
-	return count, nil
 }

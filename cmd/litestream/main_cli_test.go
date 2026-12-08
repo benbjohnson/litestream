@@ -219,7 +219,6 @@ func TestMainHarness(t *testing.T) {
 	os.Args = append([]string{"litestream"}, args...)
 	if filename := os.Getenv("LITESTREAM_TEST_CANCEL_FILE"); filename != "" {
 		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
 		go func() {
 			for {
 				if _, err := os.Stat(filename); err == nil {
@@ -233,7 +232,9 @@ func TestMainHarness(t *testing.T) {
 				}
 			}
 		}()
-		if err := NewMain().Run(ctx, args); err != nil {
+		err := NewMain().Run(ctx, args)
+		cancel()
+		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}

@@ -922,7 +922,7 @@ func (db *DB) Open() (err error) {
 
 	// Start monitoring SQLite database in a separate goroutine.
 	if db.MonitorInterval > 0 {
-		db.wg.Go(func() { ; db.monitor() })
+		db.wg.Go(db.monitor)
 	}
 
 	// Mark as opened only after successful initialization.
@@ -973,7 +973,9 @@ func (db *DB) Close(ctx context.Context) (err error) {
 				err = e
 			}
 		}
-		db.Replica.Stop(true)
+		if e := db.Replica.Stop(true); e != nil && err == nil {
+			err = e
+		}
 	}
 
 	// Release the read lock to allow other applications to handle checkpointing.

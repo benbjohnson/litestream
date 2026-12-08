@@ -134,14 +134,24 @@ func fetchPageIndexData(ctx context.Context, client ReplicaClient, info *ltx.Fil
 	if len(b) < ltx.TrailerSize+8 {
 		return nil, fmt.Errorf("ltx file too short to contain a page index: %d bytes", len(b))
 	}
+	if info.Size < ltx.TrailerSize+8 {
+		return nil, fmt.Errorf("ltx file too short to contain a page index: %d bytes", info.Size)
+	}
 
 	size := binary.BigEndian.Uint64(b[len(b)-ltx.TrailerSize-8:])
-	if off := len(b) - int(size) - ltx.TrailerSize - 8; off > 0 {
+	maxIndexSize := info.Size - ltx.TrailerSize - 8
+	if size > uint64(maxIndexSize) { //nolint:gosec // maxIndexSize >= 0 checked above
+		return nil, fmt.Errorf("invalid ltx page index size: %d exceeds available %d bytes", size, maxIndexSize)
+	}
+	indexSize := int64(size) //nolint:gosec // bounded by maxIndexSize <= math.MaxInt64
+	if avail := int64(len(b) - ltx.TrailerSize - 8); indexSize <= avail {
+		off := int(avail - indexSize)
 		return io.NopCloser(bytes.NewReader(b[off:])), nil
 	}
 
 	// Otherwise read the file from the start of the page index.
-	f, err = client.OpenLTXFile(ctx, info.Level, info.MinTXID, info.MaxTXID, info.Size-ltx.TrailerSize-8-int64(size), 0)
+	pageIndexOffset := maxIndexSize - indexSize
+	f, err = client.OpenLTXFile(ctx, info.Level, info.MinTXID, info.MaxTXID, pageIndexOffset, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open ltx file: %w", err)
 	}
