@@ -243,12 +243,15 @@ func (r *Replica) syncOnce(ctx context.Context, maxSyncLTXFiles int) (result rep
 			return result, nil
 		}
 		if err := r.uploadLTXFile(ctx, 0, txID, txID); err != nil {
-			var ltxErr *LTXError
+			ltxErr, ok := errors.AsType[*LTXError](err)
+			if !ok || ltxErr.Op != "open" ||
+				ltxErr.Path != r.db.LTXPath(0, txID, txID) || !errors.Is(ltxErr.Err, fs.ErrNotExist) {
+				return result, err
+			}
 			next, _ := slices.BinarySearchFunc(r.remoteL0Files, txID+1, func(info ltx.FileInfo, target ltx.TXID) int {
 				return cmp.Compare(info.MinTXID, target)
 			})
-			if !errors.As(err, &ltxErr) || ltxErr.Op != "open" ||
-				ltxErr.Path != r.db.LTXPath(0, txID, txID) || !errors.Is(ltxErr.Err, fs.ErrNotExist) || next == len(r.remoteL0Files) {
+			if next == len(r.remoteL0Files) {
 				return result, err
 			}
 
@@ -1502,6 +1505,22 @@ func (r *Replica) fillFollowGap(ctx context.Context, f *os.File, afterTXID ltx.T
 		}
 	}
 
+	if gapMinTXID > currentTXID+1 {
+		snapshot, err := r.MaxLTXFileInfo(ctx, SnapshotLevel)
+		if err != nil {
+			return currentTXID, fmt.Errorf("max snapshot ltx file: %w", err)
+		}
+		if snapshot.MaxTXID > currentTXID && snapshot.MaxTXID >= gapMinTXID-1 {
+			if err := r.applyLTXFile(ctx, f, &snapshot, pageSize, lockTimeout); err != nil {
+				return currentTXID, fmt.Errorf(
+					"apply snapshot gap-fill ltx file (level=%d, min=%s, max=%s): %w",
+					snapshot.Level, snapshot.MinTXID, snapshot.MaxTXID, err,
+				)
+			}
+			return snapshot.MaxTXID, nil
+		}
+	}
+
 	return currentTXID, nil
 }
 
@@ -2377,6 +2396,8 @@ func (r *Replica) ValidateLevel(ctx context.Context, level int) ([]ValidationErr
 
 	var errors []ValidationError
 	var prevInfo *ltx.FileInfo
+	var snapshot ltx.FileInfo
+	var snapshotLoaded bool
 
 	for itr.Next() {
 		info := itr.Item()
@@ -2404,9 +2425,12 @@ func (r *Replica) ValidateLevel(ctx context.Context, level int) ([]ValidationErr
 		expectedMinTXID := prevInfo.MaxTXID + 1
 		if info.MinTXID != expectedMinTXID {
 			if info.MinTXID > expectedMinTXID {
-				snapshot, err := r.MaxLTXFileInfo(ctx, SnapshotLevel)
-				if err != nil {
-					return nil, fmt.Errorf("snapshot baseline: %w", err)
+				if !snapshotLoaded {
+					snapshot, err = r.MaxLTXFileInfo(ctx, SnapshotLevel)
+					if err != nil {
+						return nil, fmt.Errorf("snapshot baseline: %w", err)
+					}
+					snapshotLoaded = true
 				}
 				if snapshot.MaxTXID >= info.MinTXID-1 {
 					prevInfo = info

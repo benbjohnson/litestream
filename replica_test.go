@@ -199,6 +199,169 @@ func TestReplica_SnapshotCoveredGapPrefersLocalHeal(t *testing.T) {
 	}
 }
 
+func TestDB_Close_MissingLocalL0SnapshotFallbackDoesNotDeadlock(t *testing.T) {
+	db, sqldb := testingutil.MustOpenDBs(t)
+	db.ShutdownSyncTimeout = 0
+	defer func() { _ = sqldb.Close() }()
+
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqldb.ExecContext(t.Context(), `CREATE TABLE t (id INT)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		if _, err := sqldb.ExecContext(t.Context(), `INSERT INTO t (id) VALUES (?)`, i); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Replica.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	dpos, err := db.Pos()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create an unhealable interior L0 gap discovered only during Close's final replica sync.
+	gapTXID := dpos.TXID - 1
+	if err := db.Replica.Client.DeleteLTXFiles(t.Context(), []*ltx.FileInfo{
+		{Level: 0, MinTXID: gapTXID, MaxTXID: gapTXID},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(db.LTXPath(0, gapTXID, gapTXID)); err != nil {
+		t.Fatal(err)
+	}
+	db.Replica.InvalidatePos()
+
+	closeCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := db.Close(closeCtx); err != nil {
+		t.Fatalf("Close with missing local L0 gap failed: %v", err)
+	}
+}
+
+func TestReplica_Follow_SnapshotGapRecovery(t *testing.T) {
+	db, sqldb := testingutil.MustOpenDBs(t)
+	defer testingutil.MustCloseDBs(t, db, sqldb)
+
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqldb.ExecContext(t.Context(), `CREATE TABLE t (id INT)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Replica.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Restore initial follower DB at TXID 2 and record the -txid sidecar for follow resume.
+	followPath := filepath.Join(t.TempDir(), "follower.db")
+	opt := litestream.NewRestoreOptions()
+	opt.OutputPath = followPath
+	if err := db.Replica.Restore(t.Context(), opt); err != nil {
+		t.Fatal(err)
+	}
+	initPos, err := db.Pos()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(followPath+"-txid", []byte(initPos.TXID.String()+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write several more transactions, create a covering snapshot, delete intermediate L0s, and add one more L0.
+	for i := range 3 {
+		if _, err := sqldb.ExecContext(t.Context(), `INSERT INTO t (id) VALUES (?)`, i); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Replica.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	snapInfo, err := db.Snapshot(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Delete L0 files 3..snapInfo.MaxTXID so follow mode hits a gap only covered by L9 snapshot.
+	var toDelete []*ltx.FileInfo
+	for txid := ltx.TXID(3); txid <= snapInfo.MaxTXID; txid++ {
+		toDelete = append(toDelete, &ltx.FileInfo{Level: 0, MinTXID: txid, MaxTXID: txid})
+	}
+	if err := db.Replica.Client.DeleteLTXFiles(t.Context(), toDelete); err != nil {
+		t.Fatal(err)
+	}
+	// Write one more transaction after the snapshot.
+	if _, err := sqldb.ExecContext(t.Context(), `INSERT INTO t (id) VALUES (99)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Replica.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	finalPos, err := db.Pos()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Run Follow until the follower catches up to finalPos.TXID.
+	followCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	followOpt := litestream.NewRestoreOptions()
+	followOpt.OutputPath = followPath
+	followOpt.Follow = true
+	followOpt.FollowInterval = 5 * time.Millisecond
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- db.Replica.Restore(followCtx, followOpt)
+	}()
+
+	txidPath := followPath + "-txid"
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(txidPath); err == nil {
+			if txid, err := ltx.ParseTXID(strings.TrimSpace(string(b))); err == nil && txid == finalPos.TXID {
+				cancel()
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := <-errCh; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("follow failed: %v", err)
+	}
+
+	// Verify follower database contains all rows including row 99.
+	rdb, err := sql.Open("sqlite", followPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rdb.Close() }()
+	var count int
+	if err := rdb.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM t`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 4 {
+		t.Fatalf("follower row count=%d, want 4", count)
+	}
+}
+
 func TestReplica_InvalidatePos_MissingLocalL0FallsBackToSnapshot(t *testing.T) {
 	for _, scheduler := range []bool{false, true} {
 		t.Run(fmt.Sprintf("store=%v", scheduler), func(t *testing.T) {

@@ -1909,6 +1909,13 @@ func TestVFSFile_PollSnapshotGapReplacesIndex(t *testing.T) {
 			if _, err := f.ReadAt(buf, 0); err != nil {
 				t.Fatal(err)
 			}
+			// Warm page 3 in the LRU cache before the shrink so we verify cache purge.
+			if _, err := f.ReadAt(buf, 8192); err != nil {
+				t.Fatal(err)
+			}
+			if buf[0] != 'a' {
+				t.Fatalf("initial page 3=%q, want a", buf[0])
+			}
 			if locked {
 				if err := f.Lock(sqlite3vfs.LockShared); err != nil {
 					t.Fatal(err)
@@ -1948,6 +1955,117 @@ func TestVFSFile_PollSnapshotGapReplacesIndex(t *testing.T) {
 				t.Fatal("retired page remains readable")
 			}
 		})
+	}
+}
+
+func TestVFSFile_PollMixedSnapshotL0AndL1Gap(t *testing.T) {
+	f, client := openVFSFileAtSnapshot(t, 2, 'a')
+
+	snapshot := buildLTXFixtureRangeWithPages(t, 1, 6, 4096, []uint32{1, 2, 3}, 's')
+	snapshot.info.Level = SnapshotLevel
+	client.addFixture(t, snapshot)
+
+	for txid := ltx.TXID(7); txid <= 9; txid++ {
+		client.addFixture(t, buildLTXFixtureRangeWithPages(t, txid, txid, 4096, []uint32{2, 3}, 'l'))
+	}
+	l1 := buildLTXFixtureRangeWithPages(t, 10, 12, 4096, []uint32{3}, 'c')
+	l1.info.Level = 1
+	client.addFixture(t, l1)
+
+	if err := f.pollReplicaClient(t.Context()); err != nil {
+		t.Fatalf("poll mixed snapshot+L0+L1: %v", err)
+	}
+	if f.Pos().TXID != 12 {
+		t.Fatalf("pos=%s, want 12", f.Pos().TXID)
+	}
+
+	buf := make([]byte, 4096)
+	for pgno, want := range map[uint32]byte{1: 's', 2: 'l', 3: 'c'} {
+		if _, err := f.ReadAt(buf, int64(pgno-1)*4096); err != nil {
+			t.Fatalf("read page %d: %v", pgno, err)
+		}
+		if buf[0] != want {
+			t.Fatalf("page %d=%q, want %q", pgno, buf[0], want)
+		}
+	}
+}
+
+func TestVFSFile_PollHydratedSnapshotShrinkTruncates(t *testing.T) {
+	client := newMockReplicaClient()
+	prefix := buildLTXFixtureRangeWithPages(t, 1, 2, 4096, []uint32{1, 2, 3}, 'a')
+	prefix.info.Level = SnapshotLevel
+	client.addFixture(t, prefix)
+
+	f := NewVFSFile(client, "hydrated-shrink.db", slog.Default())
+	f.hydrationPath = filepath.Join(t.TempDir(), "hydrated-shrink.db")
+	if err := f.Open(); err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	waitForHydration(t, f)
+
+	snapshot := buildLTXFixtureRangeWithPages(t, 1, 6, 4096, []uint32{1, 2}, 'b')
+	snapshot.info.Level = SnapshotLevel
+	client.addFixture(t, snapshot)
+
+	if err := f.pollReplicaClient(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if f.Pos().TXID != 6 {
+		t.Fatalf("pos=%s, want 6", f.Pos().TXID)
+	}
+
+	buf := make([]byte, 4096)
+	if _, err := f.ReadAt(buf, 0); err != nil {
+		t.Fatal(err)
+	}
+	if buf[0] != 'b' {
+		t.Fatalf("page 1=%q, want b", buf[0])
+	}
+	if n, err := f.ReadAt(buf, 8192); err == nil && n != 0 {
+		t.Fatalf("retired page 3 still readable from truncated hydrated file: n=%d", n)
+	}
+	fi, err := os.Stat(f.hydrationPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Size() != 8192 {
+		t.Fatalf("hydrated file size=%d, want 8192", fi.Size())
+	}
+}
+
+func TestVFSFile_HydrationCatchUpAcrossSnapshotAdoption(t *testing.T) {
+	client := newMockReplicaClient()
+	prefix := buildLTXFixtureRangeWithPages(t, 1, 2, 4096, []uint32{1, 2}, 'a')
+	prefix.info.Level = SnapshotLevel
+	client.addFixture(t, prefix)
+
+	h := NewHydrator(filepath.Join(t.TempDir(), "catchup.db"), false, 4096, client, slog.Default())
+	if err := h.Init(); err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	if err := h.Restore(t.Context(), []*ltx.FileInfo{prefix.info}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an unhealable L0 gap covered by snapshot 1-6 (no L0 3..6).
+	snapshot := buildLTXFixtureRangeWithPages(t, 1, 6, 4096, []uint32{1, 2}, 'b')
+	snapshot.info.Level = SnapshotLevel
+	client.addFixture(t, snapshot)
+
+	if err := h.CatchUp(t.Context(), 2, 6); err != nil {
+		t.Fatalf("CatchUp across snapshot adoption: %v", err)
+	}
+	if h.TXID() != 6 {
+		t.Fatalf("hydrator txid=%s, want 6", h.TXID())
+	}
+	buf := make([]byte, 4096)
+	if _, err := h.ReadAt(buf, 0); err != nil {
+		t.Fatal(err)
+	}
+	if buf[0] != 'b' {
+		t.Fatalf("hydrated page 1=%q, want b", buf[0])
 	}
 }
 

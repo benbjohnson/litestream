@@ -823,6 +823,13 @@ func (h *Hydrator) Restore(ctx context.Context, infos []*ltx.FileInfo) (retErr e
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
+	if _, err := h.file.Seek(0, io.SeekStart); err != nil {
+		cancel()
+		_ = pr.CloseWithError(err)
+		<-compactionDone
+		return fmt.Errorf("seek hydration file: %w", err)
+	}
+
 	dec := newRestoreDecoder(pr)
 	decodeErr := dec.DecodeDatabaseTo(h.file)
 	_ = pr.CloseWithError(decodeErr)
@@ -841,6 +848,9 @@ func (h *Hydrator) Restore(ctx context.Context, infos []*ltx.FileInfo) (retErr e
 }
 
 // CatchUp applies updates from LTX files between fromTXID and toTXID.
+// If contiguous L0 files cannot reach toTXID (e.g., due to compaction or a
+// snapshot-healed gap), it rebuilds the hydration file from a fresh restore
+// plan through toTXID.
 func (h *Hydrator) CatchUp(ctx context.Context, fromTXID, toTXID ltx.TXID) error {
 	h.logger.Debug("catching up hydration", "from", fromTXID, "to", toTXID)
 
@@ -851,9 +861,13 @@ func (h *Hydrator) CatchUp(ctx context.Context, fromTXID, toTXID ltx.TXID) error
 	}
 	defer itr.Close()
 
+	current := fromTXID
 	for itr.Next() {
 		info := itr.Item()
-		if info.MaxTXID > toTXID {
+		if info.MaxTXID <= current {
+			continue
+		}
+		if info.MinTXID > current+1 || info.MaxTXID > toTXID {
 			break
 		}
 
@@ -861,9 +875,32 @@ func (h *Hydrator) CatchUp(ctx context.Context, fromTXID, toTXID ltx.TXID) error
 			return fmt.Errorf("apply ltx to hydrated file: %w", err)
 		}
 
+		current = info.MaxTXID
 		h.mu.Lock()
-		h.txid = info.MaxTXID
+		h.txid = current
 		h.mu.Unlock()
+	}
+	if err := itr.Err(); err != nil {
+		return fmt.Errorf("iterate ltx files for catch-up: %w", err)
+	}
+	if err := itr.Close(); err != nil {
+		return fmt.Errorf("close ltx iterator for catch-up: %w", err)
+	}
+
+	if current < toTXID {
+		infos, err := CalcRestorePlan(ctx, h.client, toTXID, time.Time{}, h.logger)
+		if err != nil {
+			return fmt.Errorf("calc restore plan for catch-up: %w", err)
+		}
+		if err := h.Truncate(0); err != nil {
+			return fmt.Errorf("truncate hydration file for catch-up: %w", err)
+		}
+		if err := h.Restore(ctx, infos); err != nil {
+			return fmt.Errorf("restore hydration file for catch-up: %w", err)
+		}
+		if h.TXID() < toTXID {
+			return fmt.Errorf("hydration catch-up incomplete: reached txid %s, want %s", h.TXID(), toTXID)
+		}
 	}
 
 	return nil
@@ -1579,7 +1616,7 @@ func (f *VFSFile) runHydration(infos []*ltx.FileInfo) {
 			f.logger.Error("hydration catch-up failed", "error", err)
 			return
 		}
-		hydrationTXID = currentTXID
+		hydrationTXID = f.hydrator.TXID()
 	}
 	defer f.mu.Unlock()
 
@@ -2549,6 +2586,13 @@ func (f *VFSFile) Unlock(elock sqlite3vfs.LockType) error {
 		f.logger.Debug("cache invalidated all pages", "count", count)
 		// Invalidate entire cache since we replaced the index
 		f.cache.Purge()
+		if f.hydrator != nil && (f.hydrator.Complete() || f.hydrationReady) && f.commit > 0 {
+			if err := f.hydrator.Truncate(int64(f.commit) * int64(f.pageSize)); err != nil {
+				f.hydrationReady = false
+				f.hydrator.Disable()
+				hydrationErr = errors.Join(hydrationErr, fmt.Errorf("truncate hydration file: %w", err))
+			}
+		}
 	} else if len(f.pending) > 0 {
 		// Merge pending into index
 		count := len(f.pending)
@@ -2809,15 +2853,15 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 		return fmt.Errorf("poll L0: %w", err)
 	}
 	level1, err := f.pollLevel(ctx, 1, maxTXID1Snapshot, level0.commit, maxTXID1AnchoredSnapshot, maxTXID1CoveredSnapshot)
-	var gapErr *pollGapError
-	if err != nil && !errors.As(err, &gapErr) {
+	gapErr, ok := errors.AsType[*pollGapError](err)
+	if err != nil && !ok {
 		return fmt.Errorf("poll L1: %w", err)
 	}
 	coveredTXID := max(pos.TXID, level0.maxTXID)
 	if gapErr != nil && coveredTXID > level1.maxTXID {
 		level1, err = f.pollLevel(ctx, 1, coveredTXID, level0.commit, false, coveredTXID)
-		gapErr = nil
-		if err != nil && !errors.As(err, &gapErr) {
+		gapErr, ok = errors.AsType[*pollGapError](err)
+		if err != nil && !ok {
 			return fmt.Errorf("poll L1: %w", err)
 		}
 	}
@@ -2832,7 +2876,7 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 		if snapshotErr != nil {
 			return fmt.Errorf("snapshot baseline: %w", snapshotErr)
 		}
-		if snapshot.MaxTXID > coveredTXID && (gapErr == nil || snapshot.MaxTXID >= gapErr.next.MinTXID-1) {
+		if snapshot.MaxTXID > coveredTXID {
 			idx, snapshotErr := FetchPageIndex(ctx, f.client, &snapshot)
 			if snapshotErr != nil {
 				return fmt.Errorf("snapshot page index: %w", snapshotErr)
@@ -2845,7 +2889,7 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 			if err != nil {
 				return fmt.Errorf("poll L0 after snapshot: %w", err)
 			}
-			level1, err = f.pollLevel(ctx, 1, snapshot.MaxTXID, level0.commit, false, snapshot.MaxTXID)
+			level1, err = f.pollLevel(ctx, 1, level0.maxTXID, level0.commit, false, level0.maxTXID)
 			level0.createdAt = latestTime(level0.createdAt, snapshot.CreatedAt)
 			level1.createdAt = latestTime(level1.createdAt, snapshot.CreatedAt)
 			combined = idx
@@ -2920,11 +2964,16 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 	}
 	applied := make(map[uint32]ltx.PageIndexElem)
 	mergePageIndexes(target, baseline, combined, applied)
-	for k := range applied {
-		// Invalidate cache if we're updating the main index
-		if targetIsMain {
-			f.cache.Remove(k)
-			invalidateN++
+	if replaceIndex && targetIsMain {
+		f.cache.Purge()
+		invalidateN = len(applied)
+	} else {
+		for k := range applied {
+			// Invalidate cache if we're updating the main index
+			if targetIsMain {
+				f.cache.Remove(k)
+				invalidateN++
+			}
 		}
 	}
 
@@ -2960,6 +3009,13 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 			f.hydrationReady = false
 			f.hydrator.Disable()
 			return fmt.Errorf("apply hydration updates: %w", err)
+		}
+		if replaceIndex && targetIsMain && newCommit > 0 {
+			if err := f.hydrator.Truncate(int64(newCommit) * int64(f.pageSize)); err != nil {
+				f.hydrationReady = false
+				f.hydrator.Disable()
+				return fmt.Errorf("truncate hydration file: %w", err)
+			}
 		}
 	}
 

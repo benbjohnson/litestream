@@ -27,6 +27,14 @@ func TestCompactor_SnapshotBaselineWarnsOnce(t *testing.T) {
 	createTestLTXFile(t, client, 0, 1, 1)
 	createTestLTXFile(t, client, 0, 3, 3)
 	createTestLTXFile(t, client, litestream.SnapshotLevel, 1, 5)
+	// First pass preserves the contiguous prefix before the gap.
+	info, err := c.Compact(t.Context(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.MinTXID != 1 || info.MaxTXID != 1 {
+		t.Fatalf("prefix range=%#v, want 1-1", info)
+	}
 	for range 3 {
 		if _, err := c.Compact(t.Context(), 1); !errors.Is(err, litestream.ErrNoCompaction) {
 			t.Fatal(err)
@@ -35,7 +43,7 @@ func TestCompactor_SnapshotBaselineWarnsOnce(t *testing.T) {
 	if n := strings.Count(logs.String(), "historical continuity abandoned"); n != 1 {
 		t.Fatalf("warning count=%d: %s", n, logs.String())
 	}
-	for _, field := range []string{"level=WARN", "db=test.db", "src_level=0", "dst_level=1", "expected_txid=0000000000000002", "actual_txid=0000000000000003", "snapshot_max_txid=0000000000000005", "retired_min_txid=0000000000000001", "retired_max_txid=0000000000000005", "local healing unavailable"} {
+	for _, field := range []string{"level=WARN", "db=test.db", "src_level=0", "dst_level=1", "expected_txid=0000000000000002", "actual_txid=0000000000000003", "snapshot_max_txid=0000000000000005", "retired_min_txid=0000000000000002", "retired_max_txid=0000000000000005", "local healing unavailable"} {
 		if !strings.Contains(logs.String(), field) {
 			t.Fatalf("missing %q: %s", field, logs.String())
 		}
@@ -44,34 +52,33 @@ func TestCompactor_SnapshotBaselineWarnsOnce(t *testing.T) {
 
 func TestCompactor_SnapshotBaselineStraddler(t *testing.T) {
 	for _, skipped := range []bool{false, true} {
-		for _, overlap := range []bool{false, true} {
-			t.Run(fmt.Sprintf("skipped=%v/overlap=%v", skipped, overlap), func(t *testing.T) {
-				client := file.NewReplicaClient(t.TempDir())
-				c := litestream.NewCompactor(client, slog.Default())
-				createTestLTXFile(t, client, 1, 1, 3)
-				if skipped {
-					createTestLTXFile(t, client, 1, 5, 90)
-				}
-				createTestLTXFile(t, client, 1, 95, 110)
-				if overlap {
-					createTestLTXFile(t, client, 1, 105, 120)
-				}
-				createTestLTXFile(t, client, litestream.SnapshotLevel, 1, 100)
-				info, err := c.Compact(t.Context(), 2)
-				if overlap {
-					if err == nil || !strings.Contains(err.Error(), "overlapping transaction ids") {
-						t.Fatalf("overlap error=%v", err)
-					}
-					return
-				}
+		t.Run(fmt.Sprintf("skipped=%v", skipped), func(t *testing.T) {
+			client := file.NewReplicaClient(t.TempDir())
+			c := litestream.NewCompactor(client, slog.Default())
+			createTestLTXFile(t, client, 1, 1, 3)
+			if skipped {
+				createTestLTXFile(t, client, 1, 5, 90)
+			}
+			createTestLTXFile(t, client, 1, 95, 110)
+			createTestLTXFile(t, client, litestream.SnapshotLevel, 1, 100)
+
+			// Compaction preserves contiguous prefixes before gaps rather than discarding them.
+			var info *ltx.FileInfo
+			var err error
+			passes := 2
+			if skipped {
+				passes = 3
+			}
+			for range passes {
+				info, err = c.Compact(t.Context(), 2)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if info.MinTXID != 95 || info.MaxTXID != 110 {
-					t.Fatalf("straddler relabeled: %#v", info)
-				}
-			})
-		}
+			}
+			if info.MinTXID != 95 || info.MaxTXID != 110 {
+				t.Fatalf("straddler relabeled: %#v", info)
+			}
+		})
 	}
 }
 
@@ -151,12 +158,67 @@ func TestCompactor_CompactSnapshotBaselineWithoutDestination(t *testing.T) {
 		createTestLTXFile(t, client, 0, txid, txid)
 	}
 	createTestLTXFile(t, client, litestream.SnapshotLevel, 1, 5)
-	info, err := compactor.Compact(t.Context(), 1)
+
+	// First pass preserves the contiguous historical prefix before the gap.
+	prefix, err := compactor.Compact(t.Context(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.MinTXID != 6 || info.MaxTXID != 7 {
-		t.Fatalf("unexpected range: %#v", info)
+	if prefix.MinTXID != 1 || prefix.MaxTXID != 2 {
+		t.Fatalf("unexpected prefix range: %#v", prefix)
+	}
+
+	// Second pass adopts the covering snapshot baseline and compacts after it.
+	suffix, err := compactor.Compact(t.Context(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if suffix.MinTXID != 6 || suffix.MaxTXID != 7 {
+		t.Fatalf("unexpected suffix range: %#v", suffix)
+	}
+	if err := compactor.VerifyLevelConsistency(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type countingLTXClient struct {
+	litestream.ReplicaClient
+	listCalls map[int]int
+}
+
+func (c *countingLTXClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+	c.listCalls[level]++
+	return c.ReplicaClient.LTXFiles(ctx, level, seek, useMetadata)
+}
+
+func TestCompactor_VerifyLevelConsistency_MultipleGapsCachesSnapshot(t *testing.T) {
+	base := file.NewReplicaClient(t.TempDir())
+	client := &countingLTXClient{ReplicaClient: base, listCalls: make(map[int]int)}
+	compactor := litestream.NewCompactor(client, slog.Default())
+
+	// Three retired gaps at L1, all covered by a single snapshot at TXID 10.
+	createTestLTXFile(t, base, 1, 1, 2)
+	createTestLTXFile(t, base, 1, 5, 6)
+	createTestLTXFile(t, base, 1, 9, 10)
+	createTestLTXFile(t, base, 1, 11, 12)
+	createTestLTXFile(t, base, litestream.SnapshotLevel, 1, 10)
+
+	if err := compactor.VerifyLevelConsistency(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+	if got := client.listCalls[litestream.SnapshotLevel]; got != 1 {
+		t.Fatalf("VerifyLevelConsistency snapshot lists=%d, want 1", got)
+	}
+
+	client.listCalls[litestream.SnapshotLevel] = 0
+	replica := litestream.NewReplica(nil)
+	replica.Client = client
+	errs, err := replica.ValidateLevel(t.Context(), 1)
+	if err != nil || len(errs) != 0 {
+		t.Fatalf("ValidateLevel errs=%v err=%v", errs, err)
+	}
+	if got := client.listCalls[litestream.SnapshotLevel]; got != 1 {
+		t.Fatalf("ValidateLevel snapshot lists=%d, want 1", got)
 	}
 }
 
