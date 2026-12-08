@@ -98,6 +98,16 @@ CGO_ENABLED=1 go test -tags vfs -run '^$' \
   -fuzz '^FuzzVFSReplicaReadPatterns$' -fuzztime 30s ./cmd/litestream-vfs
 ```
 
+Legacy v0.3 backup fuzz tests check filename boundaries and verify that the file
+replica lists WAL segments in numerical position order. Their seed cases run
+with ordinary `go test`. Run a bounded fuzz session with:
+
+```bash
+go test -run '^$' -fuzz '^FuzzV3SnapshotFilename$' -fuzztime 10s .
+go test -run '^$' -fuzz '^FuzzV3WALFilename$' -fuzztime 10s .
+go test -run '^$' -fuzz '^FuzzV3WALSegmentOrdering$' -fuzztime 10s ./file
+```
+
 Use coverage output to find branches the chosen tests missed. Include the relevant build tags when measuring code behind a tag.
 
 ```bash
