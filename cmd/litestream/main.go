@@ -644,6 +644,10 @@ func ReadConfig(configPath string, expandEnv bool) (Config, error) {
 
 // ParseConfig unmarshals config from a reader.
 // If expandEnv is true then environment variables are expanded in the config.
+// With expansion enabled, ${VAR:-default} uses the literal default when VAR is
+// unset or empty. Defaults may contain colons. Expansion is single-pass, and
+// the first closing brace ends the expression. Nested expressions and the shell
+// operators ${VAR-default} and ${VAR:+alt} are unsupported.
 func ParseConfig(r io.Reader, expandEnv bool) (_ Config, err error) {
 	config := DefaultConfig()
 
@@ -656,19 +660,21 @@ func ParseConfig(r io.Reader, expandEnv bool) (_ Config, err error) {
 	// Expand environment variables, if enabled.
 	if expandEnv {
 		buf = []byte(os.Expand(string(buf), func(key string) string {
-			if key == "PID" {
-				return strconv.Itoa(os.Getpid())
-			}
 			// ${VAR:-default} takes the default when VAR is unset or empty,
 			// as in a POSIX shell. os.Expand passes the whole "VAR:-default"
 			// as the key, so it has to be split here.
-			if name, def, ok := strings.Cut(key, ":-"); ok {
-				if v := os.Getenv(name); v != "" {
-					return v
-				}
+			name, def, hasDefault := strings.Cut(key, ":-")
+			if name == "" {
+				return os.Getenv(key)
+			}
+			if name == "PID" {
+				return strconv.Itoa(os.Getpid())
+			}
+			value := os.Getenv(name)
+			if hasDefault && value == "" {
 				return def
 			}
-			return os.Getenv(key)
+			return value
 		}))
 	}
 
