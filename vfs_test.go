@@ -181,7 +181,7 @@ func TestVFSFileMonitorStopsOnCancel(t *testing.T) {
 	f := &VFSFile{client: client, logger: slog.Default(), PollInterval: 5 * time.Millisecond}
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
-	wg.Go(func() { ; f.monitorReplicaClient(ctx) })
+	wg.Go(func() { f.monitorReplicaClient(ctx) })
 
 	deadline := time.Now().Add(200 * time.Millisecond)
 	for time.Now().Before(deadline) {

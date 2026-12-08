@@ -5644,7 +5644,7 @@ func TestDB_EnforceL0RetentionByTime_CachedL1(t *testing.T) {
 			db.L0Retention = time.Hour
 			client := &retentionTestClient{testReplicaClient: &testReplicaClient{}, l1MaxTXID: maxTXID}
 			db.Replica = NewReplicaWithClient(db, client)
-			for i := 0; i < 2; i++ {
+			for range 2 {
 				if err := db.EnforceL0RetentionByTime(t.Context()); err != nil {
 					t.Fatal(err)
 				}

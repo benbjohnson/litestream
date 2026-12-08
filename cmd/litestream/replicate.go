@@ -8,11 +8,11 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	_ "net/http/pprof"
 	"os"
 	"os/exec"
 	"os/signal"
 	"strings"
+	"time"
 
 	"github.com/mattn/go-shellwords"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -474,8 +474,8 @@ func (c *ReplicateCommand) Run(ctx context.Context) (err error) {
 
 		slog.Info("serving metrics on", "url", fmt.Sprintf("http://%s/metrics", hostport))
 		go func() {
-			http.Handle("/metrics", promhttp.Handler())
-			if err := http.ListenAndServe(c.Config.Addr, nil); err != nil {
+			srv := NewMetricsServer(c.Config.Addr)
+			if err := srv.ListenAndServe(); err != nil {
 				slog.Error("cannot start metrics server", "error", err)
 			}
 		}()
@@ -684,4 +684,16 @@ start, stop, sync, register, unregister, info, and list. Enable it in the config
 	  path: /tmp/litestream.sock
 
 `[1:], DefaultConfigPath())
+}
+
+// NewMetricsServer returns an HTTP server configured to serve only Prometheus
+// metrics with a bounded ReadHeaderTimeout.
+func NewMetricsServer(addr string) *http.Server {
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", promhttp.Handler())
+	return &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
 }

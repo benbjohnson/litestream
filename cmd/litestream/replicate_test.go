@@ -3,6 +3,8 @@ package main_test
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -375,6 +377,34 @@ func TestReplicateCommand_Run_PathIsDirectory(t *testing.T) {
 		dbPath := filepath.Join(t.TempDir(), "db.sqlite")
 		if err := run(t, "-config", writeConfig(t, dbPath)); err != nil {
 			t.Fatalf("unexpected error for a database that does not exist yet: %v", err)
+		}
+	})
+}
+
+func TestNewMetricsServer(t *testing.T) {
+	srv := main.NewMetricsServer("127.0.0.1:9093")
+	if srv.Addr != "127.0.0.1:9093" {
+		t.Fatalf("Addr = %q, want %q", srv.Addr, "127.0.0.1:9093")
+	}
+	if srv.ReadHeaderTimeout <= 0 {
+		t.Fatalf("ReadHeaderTimeout = %v, want > 0", srv.ReadHeaderTimeout)
+	}
+
+	t.Run("serves /metrics", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		srv.Handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /metrics status = %d, want %d", rec.Code, http.StatusOK)
+		}
+	})
+
+	t.Run("does not expose /debug/pprof/", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/debug/pprof/", nil)
+		srv.Handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET /debug/pprof/ status = %d, want %d", rec.Code, http.StatusNotFound)
 		}
 	})
 }

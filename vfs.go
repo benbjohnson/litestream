@@ -1295,7 +1295,7 @@ func (f *VFSFile) Open() error {
 	}
 
 	// Continuously monitor the replica client for new LTX files.
-	f.wg.Go(func() { ; f.monitorReplicaClient(f.ctx) })
+	f.wg.Go(func() { f.monitorReplicaClient(f.ctx) })
 
 	// Start periodic sync goroutine if write support is enabled
 	if f.writeEnabled && f.syncInterval > 0 {
@@ -1303,7 +1303,7 @@ func (f *VFSFile) Open() error {
 		f.syncStop = make(chan struct{})
 		stopCh := f.syncStop
 		tickerCh := f.syncTicker.C
-		f.wg.Go(func() { ; f.syncLoop(stopCh, tickerCh) })
+		f.wg.Go(func() { f.syncLoop(stopCh, tickerCh) })
 	}
 
 	// Start compaction monitors if enabled
@@ -1348,7 +1348,7 @@ func (f *VFSFile) openNewDatabase() error {
 	}
 
 	// Start monitoring for new LTX files (in case another writer creates the database)
-	f.wg.Go(func() { ; f.monitorReplicaClient(f.ctx) })
+	f.wg.Go(func() { f.monitorReplicaClient(f.ctx) })
 
 	// Start periodic sync goroutine
 	if f.syncInterval > 0 {
@@ -1356,7 +1356,7 @@ func (f *VFSFile) openNewDatabase() error {
 		f.syncStop = make(chan struct{})
 		stopCh := f.syncStop
 		tickerCh := f.syncTicker.C
-		f.wg.Go(func() { ; f.syncLoop(stopCh, tickerCh) })
+		f.wg.Go(func() { f.syncLoop(stopCh, tickerCh) })
 	}
 
 	// Start compaction monitors if enabled
@@ -2106,7 +2106,7 @@ func (f *VFSFile) SetWriteEnabledWithTimeout(enabled bool, timeout time.Duration
 		f.syncStop = make(chan struct{})
 		stopCh := f.syncStop
 		tickerCh := f.syncTicker.C
-		f.wg.Go(func() { ; f.syncLoop(stopCh, tickerCh) })
+		f.wg.Go(func() { f.syncLoop(stopCh, tickerCh) })
 	}
 
 	f.writeEnabled = true
@@ -2135,14 +2135,6 @@ func (f *VFSFile) syncLoop(stopCh <-chan struct{}, tickerCh <-chan time.Time) {
 			}
 		}
 	}
-}
-
-// syncToRemote syncs dirty pages to the remote replica.
-// This function acquires f.mu internally.
-func (f *VFSFile) syncToRemote() error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.syncToRemoteWithLock()
 }
 
 // syncToRemoteWithLock syncs dirty pages to the remote replica.

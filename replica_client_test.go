@@ -3,10 +3,12 @@ package litestream_test
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"math/rand"
 	"os"
 	"slices"
@@ -1135,4 +1137,166 @@ func TestFetchPageIndex_ShortRead(t *testing.T) {
 	} else if !strings.Contains(err.Error(), "too short") {
 		t.Fatalf("unexpected error: %v", err)
 	}
+}
+
+func TestFetchPageIndex_CorruptFooterSize(t *testing.T) {
+	tests := []struct {
+		name         string
+		payloadLen   int
+		infoSize     int64
+		footerSize   uint64
+		wantErrMatch string
+	}{
+		{
+			name:         "uint64 max overflows int to negative",
+			payloadLen:   64,
+			infoSize:     64,
+			footerSize:   math.MaxUint64,
+			wantErrMatch: "invalid ltx page index size",
+		},
+		{
+			name:         "large uint64 previously panicked slicing past len(b)",
+			payloadLen:   64,
+			infoSize:     64,
+			footerSize:   math.MaxUint64 - 99,
+			wantErrMatch: "invalid ltx page index size",
+		},
+		{
+			name:         "size exceeds file size without overflow",
+			payloadLen:   64,
+			infoSize:     64,
+			footerSize:   64,
+			wantErrMatch: "invalid ltx page index size",
+		},
+		{
+			name:         "info size smaller than footer",
+			payloadLen:   64,
+			infoSize:     10,
+			footerSize:   0,
+			wantErrMatch: "too short",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var openCalls int
+			client := &mock.ReplicaClient{
+				OpenLTXFileFunc: func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+					openCalls++
+					if offset < 0 {
+						t.Fatalf("OpenLTXFile called with negative offset %d", offset)
+					}
+					buf := make([]byte, tt.payloadLen)
+					binary.BigEndian.PutUint64(buf[len(buf)-ltx.TrailerSize-8:], tt.footerSize)
+					return io.NopCloser(bytes.NewReader(buf)), nil
+				},
+			}
+
+			_, err := litestream.FetchPageIndex(t.Context(), client, &ltx.FileInfo{
+				Level:   0,
+				MinTXID: 1,
+				MaxTXID: 1,
+				Size:    tt.infoSize,
+			})
+			if err == nil {
+				t.Fatalf("expected error matching %q, got nil", tt.wantErrMatch)
+			}
+			if !strings.Contains(err.Error(), tt.wantErrMatch) {
+				t.Fatalf("unexpected error %q, want substring %q", err.Error(), tt.wantErrMatch)
+			}
+			if openCalls != 1 {
+				t.Fatalf("expected 1 OpenLTXFile call, got %d", openCalls)
+			}
+		})
+	}
+}
+
+func TestFetchPageIndex_ExactBoundaryAndFallback(t *testing.T) {
+	// Encode a valid LTX file with a single page so FetchPageIndex can decode its index.
+	var ltxBuf bytes.Buffer
+	enc, err := ltx.NewEncoder(&ltxBuf)
+	if err != nil {
+		t.Fatalf("new encoder: %v", err)
+	}
+	if err := enc.EncodeHeader(ltx.Header{
+		Version:   ltx.Version,
+		PageSize:  4096,
+		Commit:    1,
+		MinTXID:   1,
+		MaxTXID:   1,
+		Timestamp: time.Now().UnixMilli(),
+	}); err != nil {
+		t.Fatalf("encode header: %v", err)
+	}
+	if err := enc.EncodePage(ltx.PageHeader{Pgno: 1}, make([]byte, 4096)); err != nil {
+		t.Fatalf("encode page: %v", err)
+	}
+	enc.SetPostApplyChecksum(ltx.ChecksumFlag | 1)
+	if err := enc.Close(); err != nil {
+		t.Fatalf("close encoder: %v", err)
+	}
+	full := ltxBuf.Bytes()
+	footerSize := binary.BigEndian.Uint64(full[len(full)-ltx.TrailerSize-8:])
+	pageIndexStart := int64(len(full)) - ltx.TrailerSize - 8 - int64(footerSize) //nolint:gosec // valid encoded LTX footer size
+
+	t.Run("exact boundary off==0 avoids second fetch", func(t *testing.T) {
+		var openCalls int
+		client := &mock.ReplicaClient{
+			OpenLTXFileFunc: func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+				openCalls++
+				// Return starting exactly at pageIndexStart so off == 0.
+				return io.NopCloser(bytes.NewReader(full[pageIndexStart:])), nil
+			},
+		}
+
+		idx, err := litestream.FetchPageIndex(t.Context(), client, &ltx.FileInfo{
+			Level:   0,
+			MinTXID: 1,
+			MaxTXID: 1,
+			Size:    int64(len(full)),
+		})
+		if err != nil {
+			t.Fatalf("FetchPageIndex failed: %v", err)
+		}
+		if openCalls != 1 {
+			t.Fatalf("expected 1 OpenLTXFile call when off==0, got %d", openCalls)
+		}
+		if _, ok := idx[1]; !ok {
+			t.Fatalf("expected page 1 in index, got %v", idx)
+		}
+	})
+
+	t.Run("fallback fetch uses exact positive page index offset", func(t *testing.T) {
+		var offsets []int64
+		client := &mock.ReplicaClient{
+			OpenLTXFileFunc: func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+				offsets = append(offsets, offset)
+				if len(offsets) == 1 {
+					// Return only the footer + 1 byte of the index to force the fallback fetch.
+					tailStart := len(full) - ltx.TrailerSize - 8 - 1
+					return io.NopCloser(bytes.NewReader(full[tailStart:])), nil
+				}
+				return io.NopCloser(bytes.NewReader(full[offset:])), nil
+			},
+		}
+
+		idx, err := litestream.FetchPageIndex(t.Context(), client, &ltx.FileInfo{
+			Level:   0,
+			MinTXID: 1,
+			MaxTXID: 1,
+			Size:    int64(len(full)),
+		})
+		if err != nil {
+			t.Fatalf("FetchPageIndex failed: %v", err)
+		}
+		if len(offsets) != 2 {
+			t.Fatalf("expected 2 OpenLTXFile calls, got %d (%v)", len(offsets), offsets)
+		}
+		if offsets[1] != pageIndexStart {
+			t.Fatalf("fallback offset = %d, want %d", offsets[1], pageIndexStart)
+		}
+		if _, ok := idx[1]; !ok {
+			t.Fatalf("expected page 1 in index, got %v", idx)
+		}
+	})
 }
