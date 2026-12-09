@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"io"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -16,22 +17,18 @@ import (
 )
 
 func TestStore_SyncDB_ConcurrentCapture(t *testing.T) {
-	db, sqlDB := testingutil.MustOpenDBs(t)
-	defer testingutil.MustCloseDBs(t, db, sqlDB)
 	ctx := t.Context()
-	_, err := sqlDB.ExecContext(ctx, "CREATE TABLE sync_target (value INTEGER)")
-	require.NoError(t, err)
-	require.NoError(t, db.SyncAndWait(ctx))
-	_, err = sqlDB.ExecContext(ctx, "INSERT INTO sync_target VALUES (1)")
-	require.NoError(t, err)
+	baseClient := testingutil.NewFileReplicaClient(t)
+	var intercept atomic.Bool
 	var uploadedThrough ltx.TXID
-	client := db.Replica.Client
-	db.Replica.Client = &mock.ReplicaClient{
-		LTXFilesFunc:    client.LTXFiles,
-		OpenLTXFileFunc: client.OpenLTXFile,
+	var db *litestream.DB
+	var sqlDB *sql.DB
+	wrapper := &mock.ReplicaClient{
+		LTXFilesFunc:    baseClient.LTXFiles,
+		OpenLTXFileFunc: baseClient.OpenLTXFile,
 		WriteLTXFileFunc: func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, reader io.Reader) (*ltx.FileInfo, error) {
-			info, err := client.WriteLTXFile(ctx, level, minTXID, maxTXID, reader)
-			if err != nil || uploadedThrough != 0 {
+			info, err := baseClient.WriteLTXFile(ctx, level, minTXID, maxTXID, reader)
+			if err != nil || !intercept.Load() || uploadedThrough != 0 {
 				return info, err
 			}
 			uploadedThrough = maxTXID
@@ -44,6 +41,14 @@ func TestStore_SyncDB_ConcurrentCapture(t *testing.T) {
 			return info, nil
 		},
 	}
+	db, sqlDB = testingutil.MustOpenDBsWithClient(t, wrapper)
+	defer testingutil.MustCloseDBs(t, db, sqlDB)
+	_, err := sqlDB.ExecContext(ctx, "CREATE TABLE sync_target (value INTEGER)")
+	require.NoError(t, err)
+	require.NoError(t, db.SyncAndWait(ctx))
+	_, err = sqlDB.ExecContext(ctx, "INSERT INTO sync_target VALUES (1)")
+	require.NoError(t, err)
+	intercept.Store(true)
 	store := litestream.NewStore([]*litestream.DB{db}, litestream.CompactionLevels{{Level: 0}})
 	result, err := store.SyncDB(ctx, db.Path(), true)
 	require.NoError(t, err)

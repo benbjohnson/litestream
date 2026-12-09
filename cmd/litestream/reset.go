@@ -120,7 +120,7 @@ func (c *ResetCommand) Run(ctx context.Context, args []string) (err error) {
 		return fmt.Errorf("reset failed: %w", err)
 	}
 
-	fmt.Println("Reset complete. Next replication sync will create a fresh snapshot.")
+	fmt.Println("Reset complete. The previous replica destination is fenced read-only; recover to a new, exclusive destination before resuming replication.")
 	return nil
 }
 
@@ -150,11 +150,10 @@ func localLTXFiles(root string) ([]string, error) {
 // Usage prints the help screen to STDOUT.
 func (c *ResetCommand) Usage() {
 	fmt.Printf(`
-The reset command clears local Litestream state for a database.
-
-This is useful for recovering from corrupted or missing LTX files. The reset
-removes local LTX files from the metadata directory, forcing Litestream to
-create a fresh snapshot on the next sync. The database file itself is not
+The reset command clears local Litestream state for a database and fences the
+previously bound replica destination so in-flight uploads cannot collide with
+newly generated LTX files. Stop the running Litestream process first, then
+recover to a new, exclusive destination. The database file itself is not
 modified.
 
 Usage:

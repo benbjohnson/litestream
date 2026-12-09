@@ -4503,22 +4503,19 @@ func TestReplicaMonitor_RecoversFromPositionError(t *testing.T) {
 	first := db.LastSuccessfulSyncAt()
 
 	// The monitor must survive the position error and auto-recover by
-	// resetting local state, after which syncs succeed again.
+	// resetting local state and fencing the destination so regenerated TXIDs
+	// cannot collide with any in-flight upload.
 	for {
-		if err := db.Sync(ctx); err == nil {
+		if err := db.Replica.Sync(ctx); errors.Is(err, ErrRecoveryRequired) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("db.Sync never recovered; replica monitor likely exited on position error")
+			t.Fatal("replica did not fence after auto-recovery; replica monitor likely exited on position error")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-
-	for !db.LastSuccessfulSyncAt().After(first) {
-		if time.Now().After(deadline) {
-			t.Fatal("replication did not resume after auto-recovery")
-		}
-		time.Sleep(time.Millisecond)
+	if db.LastSuccessfulSyncAt().After(first) {
+		t.Fatal("replication should not resume on fenced destination after auto-recovery")
 	}
 }
 
@@ -5316,6 +5313,7 @@ func TestDB_ClosePreservesSharedRetentionMetrics(t *testing.T) {
 			}
 		})
 	}
+	b.bindingVerified = true
 	if err := b.EnforceL0RetentionByTime(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -5761,6 +5759,7 @@ func TestDB_EnforceL0RetentionByTime_CachedL1(t *testing.T) {
 			db.L0Retention = time.Hour
 			client := &retentionTestClient{testReplicaClient: &testReplicaClient{}, l1MaxTXID: maxTXID}
 			db.Replica = NewReplicaWithClient(db, client)
+			db.bindingVerified = true
 			for range 2 {
 				if err := db.EnforceL0RetentionByTime(t.Context()); err != nil {
 					t.Fatal(err)
@@ -5812,6 +5811,7 @@ func TestDB_EnforceL0RetentionByTime_IteratorError(t *testing.T) {
 				client.nextErr = failure
 			}
 			db.Replica = NewReplicaWithClient(db, client)
+			db.bindingVerified = true
 			if err := db.EnforceL0RetentionByTime(t.Context()); !errors.Is(err, failure) {
 				t.Fatalf("error=%v, want %v", err, failure)
 			}
@@ -5846,6 +5846,7 @@ func testL0RetentionMonitor(t *testing.T, run func(*testing.T, *DB, *retentionTe
 		db.opened = true
 		client := &retentionTestClient{testReplicaClient: &testReplicaClient{}, l1MaxTXID: 1}
 		db.Replica = NewReplicaWithClient(db, client)
+		db.bindingVerified = true
 		store := NewStore([]*DB{db}, nil)
 		store.L0RetentionCheckInterval = 15 * time.Second
 		db.L0Retention = time.Hour
@@ -5958,9 +5959,11 @@ func TestStore_L0RetentionMonitor_Reset(t *testing.T) {
 		if err := db.ResetLocalState(t.Context()); err != nil {
 			t.Fatal(err)
 		}
+		// ResetLocalState fences the destination, so L0 retention must not
+		// issue any further remote LISTs or deletes against it.
 		advance(15 * time.Second)
-		if client.listCounts != [2]int{2, 2} {
-			t.Fatalf("LIST counts after reset=%v, want [2 2]", client.listCounts)
+		if client.listCounts != [2]int{1, 1} {
+			t.Fatalf("LIST counts after fenced reset=%v, want [1 1]", client.listCounts)
 		}
 	})
 }
@@ -5972,6 +5975,7 @@ func TestDB_EnforceL0RetentionByTime_Cancellation(t *testing.T) {
 			resume := make(chan struct{})
 			client := &retentionTestClient{testReplicaClient: &testReplicaClient{}, l1MaxTXID: 1, listStarted: make(chan struct{}, 2), listResume: resume}
 			db.Replica = NewReplicaWithClient(db, client)
+			db.bindingVerified = true
 			first := make(chan error, 1)
 			go func() { first <- db.EnforceL0RetentionByTime(t.Context()) }()
 			<-client.listStarted

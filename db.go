@@ -85,6 +85,21 @@ type DB struct {
 	startupVerified            bool
 	afterPassiveBarrierRelease func()
 
+	// Write-once snapshots captured in Open() before starting goroutines.
+	boundReplica  *Replica
+	replicaClient ReplicaClient
+	destinationID string
+
+	// Cross-process maintenance lock held shared while DB is open.
+	maintLock     *os.File
+	skipMaintLock bool
+
+	// Durable destination binding and fail-closed recovery fence state.
+	bindingMu       sync.Mutex
+	binding         *replicaBinding
+	bindingVerified bool
+	recoveryErr     *RecoveryRequiredError
+
 	// last file info for each level
 	maxLTXFileInfos struct {
 		sync.Mutex
@@ -466,8 +481,10 @@ func (db *DB) SetLogger(logger *slog.Logger) {
 	if db.compactor != nil {
 		db.compactor.setLogger(logger.With(LogKeySubsystem, LogSubsystemCompactor))
 	}
-	if db.Replica != nil && db.Replica.Client != nil {
-		db.Replica.Client.SetLogger(db.Replica.Logger())
+	if db.Replica != nil {
+		if client := db.currentClient(); client != nil {
+			client.SetLogger(db.Replica.Logger())
+		}
 	}
 }
 
@@ -618,6 +635,25 @@ func (db *DB) LTXDir() string {
 // This is useful for recovering from corrupted or missing LTX files.
 // The database file itself is not modified.
 func (db *DB) ResetLocalState(ctx context.Context) error {
+	db.mu.RLock()
+	opened := db.opened
+	db.mu.RUnlock()
+	if !opened {
+		lock, err := acquireExclusiveMaintLock(db.metaPath)
+		if err != nil {
+			return err
+		}
+		defer releaseMaintLock(lock)
+	} else {
+		if r := db.activeReplica(); r != nil {
+			_ = r.Stop(false)
+		}
+		if err := db.execSem.Acquire(ctx, 1); err != nil {
+			return err
+		}
+		defer db.execSem.Release(1)
+	}
+
 	if err := db.l0Retention.sem.Acquire(ctx, 1); err != nil {
 		return err
 	}
@@ -627,6 +663,15 @@ func (db *DB) ResetLocalState(ctx context.Context) error {
 	db.Logger.Info("resetting local litestream state",
 		"meta_path", db.metaPath,
 		"ltx_dir", db.LTXDir())
+
+	// Durably fence the bound destination before removing local LTX files so
+	// subsequent syncs cannot reuse the old destination with regenerated TXIDs.
+	db.bindingMu.Lock()
+	fenceErr := db.persistFenceLocked(db.newRecoveryRequiredError("local state was reset"))
+	db.bindingMu.Unlock()
+	if fenceErr != nil {
+		return fmt.Errorf("persist recovery fence before reset: %w", fenceErr)
+	}
 
 	// Remove all LTX files
 	if err := os.RemoveAll(db.LTXDir()); err != nil && !os.IsNotExist(err) {
@@ -640,7 +685,7 @@ func (db *DB) ResetLocalState(ctx context.Context) error {
 
 	db.invalidatePosCache()
 
-	db.Logger.Info("local state reset complete, next sync will create fresh snapshot")
+	db.Logger.Info("local state reset complete; recovery to a new destination is required before resuming replication")
 	return nil
 }
 
@@ -801,8 +846,17 @@ type SyncStatus struct {
 // remote L0 files from replica storage (reusing the cached L1 max TXID when
 // populated), so this method may perform I/O.
 func (db *DB) SyncStatus(ctx context.Context) (SyncStatus, error) {
-	if db.Replica == nil {
+	r := db.activeReplica()
+	if r == nil {
 		return SyncStatus{}, fmt.Errorf("no replica configured")
+	}
+	if ctx.Err() == nil {
+		if err := db.ensurePublicationAllowed(ctx); err != nil {
+			if errors.Is(err, ErrDBNotReady) {
+				return SyncStatus{}, nil
+			}
+			return SyncStatus{}, err
+		}
 	}
 
 	localPos, err := db.Pos()
@@ -810,7 +864,7 @@ func (db *DB) SyncStatus(ctx context.Context) (SyncStatus, error) {
 		return SyncStatus{}, fmt.Errorf("local position: %w", err)
 	}
 
-	remotePos, _, err := db.Replica.calcPos(ctx)
+	remotePos, _, err := r.calcPos(ctx)
 	if err != nil {
 		return SyncStatus{}, fmt.Errorf("remote position: %w", err)
 	}
@@ -825,14 +879,15 @@ func (db *DB) SyncStatus(ctx context.Context) (SyncStatus, error) {
 // SyncAndWait performs a full sync: WAL to LTX files, then LTX files to remote
 // replica. Blocks until both stages complete.
 func (db *DB) SyncAndWait(ctx context.Context) error {
-	if db.Replica == nil {
+	r := db.activeReplica()
+	if r == nil {
 		return fmt.Errorf("no replica configured")
 	}
 
 	if err := db.Sync(ctx); err != nil {
 		return fmt.Errorf("db sync: %w", err)
 	}
-	if err := db.Replica.Sync(ctx); err != nil {
+	if err := r.Sync(ctx); err != nil {
 		return fmt.Errorf("replica sync: %w", err)
 	}
 	return nil
@@ -902,21 +957,40 @@ func (db *DB) Open() (err error) {
 		return fmt.Errorf("minimum checkpoint page count required")
 	}
 
-	// Clear old temporary files that my have been left from a crash.
+	// Acquire shared cross-process maintenance lock BEFORE removing temp files
+	// so Open() cannot unlink an in-progress offline recovery binding file.
+	if !db.skipMaintLock {
+		lock, err := acquireSharedMaintLock(db.metaPath)
+		if err != nil {
+			return err
+		}
+		db.maintLock = lock
+	}
+
+	// Clear old temporary files that may have been left from a crash.
 	if err := removeTmpFiles(db.metaPath); err != nil {
+		releaseMaintLock(db.maintLock)
+		db.maintLock = nil
 		return fmt.Errorf("cannot remove tmp files: %w", err)
 	}
 
-	// Set the compactor client once before starting any goroutines.
+	// Freeze replica, client, destination ID, and compactor client once before
+	// starting any goroutines. Never mutated after Open().
+	db.boundReplica = db.Replica
+	db.replicaClient = db.Replica.Client
+	db.destinationID = replicaDestinationID(db.Replica.DestinationID(), db.replicaClient)
+	db.Replica.boundClient = db.replicaClient
 	db.compactor.VerifyCompaction = db.VerifyCompaction
 	db.compactor.RetentionEnabled = db.RetentionEnabled
-	db.compactor.client = db.Replica.Client
+	db.compactor.client = db.replicaClient
 
 	db.mu.Lock()
 	err = db.initLocal(db.ctx)
 	db.mu.Unlock()
 	if err != nil {
 		db.cancel()
+		releaseMaintLock(db.maintLock)
+		db.maintLock = nil
 		return fmt.Errorf("initialize local database: %w", err)
 	}
 
@@ -943,8 +1017,9 @@ func (db *DB) Close(ctx context.Context) (err error) {
 	// Stop the replica monitor before acquiring execSem so an in-flight replica
 	// sync taking a fallback snapshot cannot deadlock waiting for execSem while
 	// Close waits for syncSem.
-	if db.Replica != nil {
-		if e := db.Replica.Stop(false); e != nil && err == nil {
+	r := db.activeReplica()
+	if r != nil {
+		if e := r.Stop(false); e != nil && err == nil {
 			err = e
 		}
 	}
@@ -959,21 +1034,21 @@ func (db *DB) Close(ctx context.Context) (err error) {
 	}
 	defer db.execSem.Release(1)
 
-	// Perform a final db sync, if initialized.
-	if db.db != nil {
+	// Perform a final db sync, if initialized and not fenced.
+	if db.db != nil && !db.isFenced() {
 		if _, e := db.syncLocked(ctx, 0); e != nil {
 			err = e
 		}
 	}
 
-	// Ensure replicas perform a final sync and stop replicating.
-	if db.Replica != nil {
-		if db.db != nil {
+	// Ensure replicas perform a final sync (unless fenced) and stop replicating.
+	if r != nil {
+		if db.db != nil && !db.isFenced() {
 			if e := db.syncReplicaWithRetry(withExecHeld(ctx)); e != nil && err == nil {
 				err = e
 			}
 		}
-		if e := db.Replica.Stop(true); e != nil && err == nil {
+		if e := r.Stop(true); e != nil && err == nil {
 			err = e
 		}
 	}
@@ -985,17 +1060,32 @@ func (db *DB) Close(ctx context.Context) (err error) {
 		}
 	}
 
+	// Drain any in-flight L0 retention before releasing resources.
+	if semErr := db.l0Retention.sem.Acquire(context.WithoutCancel(ctx), 1); semErr == nil {
+		db.l0Retention.sem.Release(1)
+	}
+
 	db.mu.Lock()
 	sqlDB := db.db
 	f := db.f
+	maintLock := db.maintLock
 	db.db = nil
 	db.f = nil
+	db.maintLock = nil
 	db.opened = false
 	db.replicaInitialized = false
 	db.startupVerified = false
 	db.syncState = syncState{}
 	db.rtx = nil
 	db.mu.Unlock()
+
+	db.bindingMu.Lock()
+	db.binding = nil
+	db.bindingVerified = false
+	db.recoveryErr = nil
+	db.bindingMu.Unlock()
+
+	releaseMaintLock(maintLock)
 
 	if sqlDB != nil {
 		if e := sqlDB.Close(); e != nil && err == nil {
@@ -1085,6 +1175,8 @@ func (db *DB) syncReplicaWithRetry(ctx context.Context) error {
 					"duration", time.Since(startTime))
 			}
 			return nil
+		} else if errors.Is(err, ErrRecoveryRequired) {
+			return err
 		} else {
 			lastErr = err
 		}
@@ -1166,6 +1258,9 @@ func (db *DB) init(ctx context.Context) error {
 	}
 
 	if db.Replica != nil {
+		if err := db.verifyReplicaBinding(ctx, db.db); err != nil {
+			return err
+		}
 		if err := db.checkDatabaseBehindReplica(ctx); err != nil {
 			return fmt.Errorf("check database behind replica: %w", err)
 		}
@@ -1769,7 +1864,7 @@ func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 	}
 
 	// Get replica position from remote
-	replicaInfo, err := db.Replica.MaxLTXFileInfo(ctx, 0)
+	replicaInfo, err := db.activeReplica().MaxLTXFileInfo(ctx, 0)
 	if err != nil {
 		return fmt.Errorf("get replica position: %w", err)
 	} else if replicaInfo.MaxTXID == 0 {
@@ -1797,7 +1892,7 @@ func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 
 	// Fetch latest L0 LTX file from replica
 	minTXID, maxTXID := replicaInfo.MinTXID, replicaInfo.MaxTXID
-	reader, err := db.Replica.Client.OpenLTXFile(ctx, 0, minTXID, maxTXID, 0, 0)
+	reader, err := db.currentClient().OpenLTXFile(ctx, 0, minTXID, maxTXID, 0, 0)
 	if err != nil {
 		return fmt.Errorf("open remote L0 file: %w", err)
 	}
@@ -3216,6 +3311,9 @@ func snapshotHeaderWALRange(maxOffset, frameSize int64) (offset, size int64) {
 // Returns metadata for the newly written compaction file. Returns ErrNoCompaction
 // if no new files are available to be compacted.
 func (db *DB) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, error) {
+	if err := db.ensurePublicationAllowed(ctx); err != nil {
+		return nil, err
+	}
 	if err := db.checkStartupReady(); err != nil {
 		return nil, err
 	}
@@ -3240,13 +3338,16 @@ func (db *DB) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, error) 
 // position, so operators can force a re-upload (replicate -force-snapshot).
 // Callers that want to skip duplicates check first, as Store.CompactDB does.
 func (db *DB) Snapshot(ctx context.Context) (*ltx.FileInfo, error) {
+	if err := db.ensurePublicationAllowed(ctx); err != nil {
+		return nil, err
+	}
 	pos, r, err := db.SnapshotReader(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = r.Close() }()
 
-	info, err := db.Replica.Client.WriteLTXFile(ctx, SnapshotLevel, 1, pos.TXID, r)
+	info, err := db.currentClient().WriteLTXFile(ctx, SnapshotLevel, 1, pos.TXID, r)
 	if err != nil {
 		return info, err
 	}
@@ -3260,10 +3361,14 @@ func (db *DB) Snapshot(ctx context.Context) (*ltx.FileInfo, error) {
 
 // EnforceSnapshotRetention enforces retention of the snapshot level in the database by timestamp.
 func (db *DB) EnforceSnapshotRetention(ctx context.Context, timestamp time.Time) (minSnapshotTXID ltx.TXID, err error) {
+	if err := db.ensurePublicationAllowed(ctx); err != nil {
+		return 0, err
+	}
 	db.Logger.Debug("enforcing snapshot retention", "timestamp", timestamp)
 
+	client := db.currentClient()
 	// Normal operation - use fast timestamps
-	itr, err := db.Replica.Client.LTXFiles(ctx, SnapshotLevel, 0, false)
+	itr, err := client.LTXFiles(ctx, SnapshotLevel, 0, false)
 	if err != nil {
 		return 0, fmt.Errorf("fetch ltx files: %w", err)
 	}
@@ -3306,7 +3411,7 @@ func (db *DB) EnforceSnapshotRetention(ctx context.Context, timestamp time.Time)
 	// Remove files marked for deletion from remote storage (unless retention disabled).
 	if !db.RetentionEnabled {
 		db.Logger.Debug("skipping remote deletion (retention disabled)", "ltx_level", SnapshotLevel, "count", len(deleted))
-	} else if err := db.Replica.Client.DeleteLTXFiles(ctx, deleted); err != nil {
+	} else if err := client.DeleteLTXFiles(ctx, deleted); err != nil {
 		return 0, fmt.Errorf("remove ltx files: %w", err)
 	}
 
@@ -3332,6 +3437,9 @@ func (db *DB) EnforceL0RetentionByTime(ctx context.Context) error {
 }
 
 func (db *DB) enforceL0Retention(ctx context.Context, force bool) (err error) {
+	if err := db.ensurePublicationAllowed(ctx); err != nil {
+		return err
+	}
 	if err := db.l0Retention.sem.Acquire(ctx, 1); err != nil {
 		return err
 	}
@@ -3372,7 +3480,7 @@ func (db *DB) enforceL0Retention(ctx context.Context, force bool) (err error) {
 	}
 
 	threshold := now.Add(-db.L0Retention)
-	itr, err := db.Replica.Client.LTXFiles(ctx, 0, 0, false)
+	itr, err := db.currentClient().LTXFiles(ctx, 0, 0, false)
 	if err != nil {
 		return fmt.Errorf("fetch l0 files: %w", err)
 	}
@@ -3465,7 +3573,7 @@ func (db *DB) enforceL0Retention(ctx context.Context, force bool) (err error) {
 
 	if !db.RetentionEnabled {
 		db.Logger.Debug("skipping remote deletion (retention disabled)", "ltx_level", 0, "count", len(deleted))
-	} else if err := db.Replica.Client.DeleteLTXFiles(ctx, deleted); err != nil {
+	} else if err := db.currentClient().DeleteLTXFiles(ctx, deleted); err != nil {
 		return fmt.Errorf("remove expired l0 files: %w", err)
 	}
 
@@ -3477,6 +3585,9 @@ func (db *DB) enforceL0Retention(ctx context.Context, force bool) (err error) {
 // EnforceRetentionByTXID enforces retention so that any LTX files below
 // the target TXID are deleted. Always keep at least one file.
 func (db *DB) EnforceRetentionByTXID(ctx context.Context, level int, txID ltx.TXID) (err error) {
+	if err := db.ensurePublicationAllowed(ctx); err != nil {
+		return err
+	}
 	return db.compactor.EnforceRetentionByTXID(ctx, level, txID)
 }
 
@@ -3617,7 +3728,7 @@ func (db *DB) MaxLTXFileInfo(ctx context.Context, level int) (ltx.FileInfo, erro
 		return *info, nil
 	}
 
-	remoteInfo, err := db.Replica.MaxLTXFileInfo(ctx, level)
+	remoteInfo, err := db.activeReplica().MaxLTXFileInfo(ctx, level)
 	if err != nil {
 		return ltx.FileInfo{}, fmt.Errorf("cannot determine L%d max ltx file for %q: %w", level, db.Path(), err)
 	}

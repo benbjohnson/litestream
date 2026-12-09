@@ -615,8 +615,8 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	db := NewDB(expandedPath)
 
 	// Create replica and attach client.
-	replica := NewReplica(db)
-	replica.Client = client
+	replica := NewReplicaWithClient(db, client)
+	replica.SetDestinationID(CanonicalDestinationURL(req.ReplicaURL))
 	db.Replica = replica
 
 	// Register database with store (this also opens the database).

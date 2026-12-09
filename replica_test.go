@@ -87,13 +87,14 @@ func setupRemoteL0Gap(t *testing.T, db *litestream.DB, sqldb *sql.DB) (gapTXID, 
 }
 
 func TestReplica_InvalidatePos_HealsL0Gap(t *testing.T) {
-	db, sqldb := testingutil.MustOpenDBs(t)
+	client := &l0WriteRecordingClient{ReplicaClient: testingutil.NewFileReplicaClient(t)}
+	db, sqldb := testingutil.MustOpenDBsWithClient(t, client)
 	defer testingutil.MustCloseDBs(t, db, sqldb)
 
 	gapTXID, maxTXID := setupRemoteL0Gap(t, db, sqldb)
 
-	client := &l0WriteRecordingClient{ReplicaClient: db.Replica.Client}
-	db.Replica.Client = client
+	client.txIDs = nil
+	client.snapshotTXIDs = nil
 	db.Replica.InvalidatePos()
 	if err := db.Replica.Sync(t.Context()); err != nil {
 		t.Fatal(err)
@@ -119,7 +120,8 @@ func TestReplica_InvalidatePos_HealsL0Gap(t *testing.T) {
 func TestReplica_SnapshotCoveredGapPrefersLocalHeal(t *testing.T) {
 	for _, trigger := range []string{"compaction", "invalidation"} {
 		t.Run(trigger, func(t *testing.T) {
-			db, sqldb := testingutil.MustOpenDBs(t)
+			client := &l0WriteRecordingClient{ReplicaClient: testingutil.NewFileReplicaClient(t)}
+			db, sqldb := testingutil.MustOpenDBsWithClient(t, client)
 			defer testingutil.MustCloseDBs(t, db, sqldb)
 			if err := db.Sync(t.Context()); err != nil {
 				t.Fatal(err)
@@ -158,8 +160,8 @@ func TestReplica_SnapshotCoveredGapPrefersLocalHeal(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			client := &l0WriteRecordingClient{ReplicaClient: db.Replica.Client}
-			db.Replica.Client = client
+			client.txIDs = nil
+			client.snapshotTXIDs = nil
 			if trigger == "compaction" {
 				if _, err := db.Compact(t.Context(), 1); !errors.Is(err, litestream.ErrNoCompaction) {
 					t.Fatalf("compaction bypassed heal: %v", err)
@@ -365,7 +367,8 @@ func TestReplica_Follow_SnapshotGapRecovery(t *testing.T) {
 func TestReplica_InvalidatePos_MissingLocalL0FallsBackToSnapshot(t *testing.T) {
 	for _, scheduler := range []bool{false, true} {
 		t.Run(fmt.Sprintf("store=%v", scheduler), func(t *testing.T) {
-			db, sqldb := testingutil.MustOpenDBs(t)
+			client := &l0WriteRecordingClient{ReplicaClient: testingutil.NewFileReplicaClient(t)}
+			db, sqldb := testingutil.MustOpenDBsWithClient(t, client)
 			defer testingutil.MustCloseDBs(t, db, sqldb)
 			levels := litestream.CompactionLevels{{Level: 0}, {Level: 1, Interval: time.Nanosecond}, {Level: 2, Interval: time.Nanosecond}}
 			store := litestream.NewStore([]*litestream.DB{db}, levels)
@@ -433,8 +436,8 @@ func TestReplica_InvalidatePos_MissingLocalL0FallsBackToSnapshot(t *testing.T) {
 				}
 			}
 
-			client := &l0WriteRecordingClient{ReplicaClient: db.Replica.Client}
-			db.Replica.Client = client
+			client.txIDs = nil
+			client.snapshotTXIDs = nil
 			var logBuf bytes.Buffer
 			db.SetLogger(slog.New(slog.NewTextHandler(&logBuf, nil)))
 
@@ -623,7 +626,8 @@ func TestReplica_InvalidatePos_MissingLocalL0FallsBackToSnapshot(t *testing.T) {
 }
 
 func TestReplica_Sync(t *testing.T) {
-	db, sqldb := testingutil.MustOpenDBs(t)
+	c := file.NewReplicaClient(t.TempDir())
+	db, sqldb := testingutil.MustOpenDBsWithClient(t, c)
 	defer testingutil.MustCloseDBs(t, db, sqldb)
 
 	t.Log("initial sync")
@@ -641,8 +645,7 @@ func TestReplica_Sync(t *testing.T) {
 
 	t.Logf("position after sync: %s", dpos.String())
 
-	c := file.NewReplicaClient(t.TempDir())
-	r := litestream.NewReplicaWithClient(db, c)
+	r := db.Replica
 
 	if err := r.Sync(context.Background()); err != nil {
 		t.Fatal(err)
@@ -794,19 +797,24 @@ func TestReplica_RestoreAndReplicateAfterDataLoss(t *testing.T) {
 	}
 	t.Log("Step 3: Inserted new data (value=2) after restore")
 
-	// Sync new data
-	if err := db2.Sync(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := db2.Replica.Sync(ctx); err != nil {
-		t.Fatal(err)
+	// Syncing back into the old destination after total metadata loss must fail
+	// closed; recover offline to a new exclusive destination instead.
+	if err := db2.Sync(ctx); !errors.Is(err, litestream.ErrRecoveryRequired) {
+		t.Fatalf("expected ErrRecoveryRequired resuming on old destination after data loss, got %v", err)
 	}
 	if err := db2.Close(ctx); err != nil {
 		t.Fatal(err)
 	}
-	t.Log("Step 3 complete: New data synced")
 
-	// Step 4: Simulate second hard recovery and restore again
+	newReplicaClient := file.NewReplicaClient(t.TempDir())
+	if _, err := litestream.RecoverToNewDestination(ctx, dbPath, litestream.RecoveryOptions{
+		Client: newReplicaClient,
+	}); err != nil {
+		t.Fatalf("RecoverToNewDestination failed: %v", err)
+	}
+	t.Log("Step 3 complete: Recovered to new destination with value=2")
+
+	// Step 4: Simulate second hard recovery and restore again from new destination
 	if err := os.Remove(dbPath); err != nil {
 		t.Fatal(err)
 	}
@@ -823,7 +831,7 @@ func TestReplica_RestoreAndReplicateAfterDataLoss(t *testing.T) {
 	// Restore to a path with non-existent parent directory to verify it gets created
 	restoredPath := dbDir + "/restored/db.sqlite"
 	restoreOpt.OutputPath = restoredPath
-	if err := db2.Replica.Restore(ctx, restoreOpt); err != nil {
+	if err := litestream.NewReplicaWithClient(nil, newReplicaClient).Restore(ctx, restoreOpt); err != nil {
 		t.Fatal(err)
 	}
 	t.Log("Step 4 complete: Second restore from backup to path with non-existent parent")
@@ -2407,29 +2415,16 @@ func TestReplica_ContextCancellationNoLogs(t *testing.T) {
 	// The fix for issue #235 ensures that context.Canceled and context.DeadlineExceeded
 	// errors are filtered out in monitor functions to avoid spurious log messages.
 
-	db, sqldb := testingutil.MustOpenDBs(t)
-	defer testingutil.MustCloseDBs(t, db, sqldb)
-
-	// Create a buffer to capture log output
-	var logBuffer bytes.Buffer
-
-	// Create a custom logger that writes to our buffer
-	db.Logger = slog.New(slog.NewTextHandler(&logBuffer, &slog.HandlerOptions{
-		Level: slog.LevelDebug,
-	}))
-
-	// First, let's trigger a normal sync to ensure the DB is initialized
-	if err := db.Sync(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-
 	// Create a replica with a mock client that simulates context cancellation during Sync
-	syncCount := 0
+	var syncCount atomic.Int32
+	var monitorStarted atomic.Bool
 	mockClient := &mock.ReplicaClient{
 		LTXFilesFunc: func(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
-			syncCount++
-			// First few calls succeed, then return context.Canceled
-			if syncCount <= 2 {
+			if !monitorStarted.Load() {
+				return ltx.NewFileInfoSliceIterator(nil), nil
+			}
+			// First few calls succeed, then block until context cancellation.
+			if syncCount.Add(1) <= 2 {
 				// Return an empty iterator
 				return ltx.NewFileInfoSliceIterator(nil), nil
 			}
@@ -2450,7 +2445,25 @@ func TestReplica_ContextCancellationNoLogs(t *testing.T) {
 		},
 	}
 
-	r := litestream.NewReplicaWithClient(db, mockClient)
+	db, sqldb := testingutil.MustOpenDBsWithClient(t, mockClient)
+	defer testingutil.MustCloseDBs(t, db, sqldb)
+
+	// Create a buffer to capture log output
+	var logBuffer bytes.Buffer
+
+	// Create a custom logger that writes to our buffer
+	db.Logger = slog.New(slog.NewTextHandler(&logBuffer, &slog.HandlerOptions{
+		Level: slog.LevelDebug,
+	}))
+
+	// First, let's trigger a normal sync to ensure the DB is initialized
+	if err := db.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	monitorStarted.Store(true)
+	r := db.Replica
+	r.MonitorEnabled = true
 	r.SyncInterval = 50 * time.Millisecond // Short interval for testing
 
 	// Start the replica monitoring in a goroutine
@@ -2471,6 +2484,7 @@ func TestReplica_ContextCancellationNoLogs(t *testing.T) {
 	if err := r.Stop(true); err != nil {
 		t.Fatalf("failed to stop replica: %v", err)
 	}
+	monitorStarted.Store(false)
 
 	// Check the logs
 	logs := logBuffer.String()
@@ -3079,12 +3093,11 @@ func TestReplica_Restore_BothFormats(t *testing.T) {
 	})
 
 	t.Run("LTXOnlyWithTimestamp", func(t *testing.T) {
-		db, sqldb := testingutil.MustOpenDBs(t)
-		defer testingutil.MustCloseDBs(t, db, sqldb)
-
 		replicaDir := t.TempDir()
 		c := file.NewReplicaClient(replicaDir)
-		r := litestream.NewReplicaWithClient(db, c)
+		db, sqldb := testingutil.MustOpenDBsWithClient(t, c)
+		defer testingutil.MustCloseDBs(t, db, sqldb)
+		r := db.Replica
 
 		// Sync to create LTX files
 		if err := db.Sync(context.Background()); err != nil {
@@ -3168,9 +3181,6 @@ func TestReplica_Restore_BothFormats(t *testing.T) {
 	})
 
 	t.Run("BothFormats_LTXBetter", func(t *testing.T) {
-		db, sqldb := testingutil.MustOpenDBs(t)
-		defer testingutil.MustCloseDBs(t, db, sqldb)
-
 		replicaDir := t.TempDir()
 
 		// Create v0.3.x snapshot at time T-2h (older)
@@ -3188,7 +3198,9 @@ func TestReplica_Restore_BothFormats(t *testing.T) {
 
 		// Create LTX backup (more recent)
 		c := file.NewReplicaClient(replicaDir)
-		r := litestream.NewReplicaWithClient(db, c)
+		db, sqldb := testingutil.MustOpenDBsWithClient(t, c)
+		defer testingutil.MustCloseDBs(t, db, sqldb)
+		r := db.Replica
 
 		if err := db.Sync(context.Background()); err != nil {
 			t.Fatal(err)
@@ -3222,9 +3234,6 @@ func TestReplica_Restore_BothFormats(t *testing.T) {
 	})
 
 	t.Run("NoTimestamp_UsesLTX", func(t *testing.T) {
-		db, sqldb := testingutil.MustOpenDBs(t)
-		defer testingutil.MustCloseDBs(t, db, sqldb)
-
 		replicaDir := t.TempDir()
 
 		// Create v0.3.x snapshot
@@ -3238,7 +3247,9 @@ func TestReplica_Restore_BothFormats(t *testing.T) {
 
 		// Create LTX backup
 		c := file.NewReplicaClient(replicaDir)
-		r := litestream.NewReplicaWithClient(db, c)
+		db, sqldb := testingutil.MustOpenDBsWithClient(t, c)
+		defer testingutil.MustCloseDBs(t, db, sqldb)
+		r := db.Replica
 
 		if err := db.Sync(context.Background()); err != nil {
 			t.Fatal(err)
@@ -3587,7 +3598,9 @@ func TestReplica_Restore_Follow(t *testing.T) {
 	ctx := context.Background()
 
 	// Create source database with initial data.
-	db, sqldb := testingutil.MustOpenDBs(t)
+	replicaDir := t.TempDir()
+	c := file.NewReplicaClient(replicaDir)
+	db, sqldb := testingutil.MustOpenDBsWithClient(t, c)
 	defer testingutil.MustCloseDBs(t, db, sqldb)
 
 	if _, err := sqldb.ExecContext(ctx, `CREATE TABLE test(id INTEGER PRIMARY KEY, value TEXT)`); err != nil {
@@ -3602,9 +3615,7 @@ func TestReplica_Restore_Follow(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	replicaDir := t.TempDir()
-	c := file.NewReplicaClient(replicaDir)
-	r := litestream.NewReplicaWithClient(db, c)
+	r := db.Replica
 
 	if err := r.Sync(ctx); err != nil {
 		t.Fatal(err)
@@ -3705,7 +3716,9 @@ func TestReplica_Restore_Follow(t *testing.T) {
 }
 
 func TestReplica_Restore_Follow_ContextCancellation(t *testing.T) {
-	db, sqldb := testingutil.MustOpenDBs(t)
+	replicaDir := t.TempDir()
+	c := file.NewReplicaClient(replicaDir)
+	db, sqldb := testingutil.MustOpenDBsWithClient(t, c)
 	defer testingutil.MustCloseDBs(t, db, sqldb)
 
 	// Create initial data and replicate.
@@ -3716,9 +3729,7 @@ func TestReplica_Restore_Follow_ContextCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	replicaDir := t.TempDir()
-	c := file.NewReplicaClient(replicaDir)
-	r := litestream.NewReplicaWithClient(db, c)
+	r := db.Replica
 	if err := r.Sync(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -3765,7 +3776,9 @@ func TestReplica_Restore_Follow_ContextCancellation(t *testing.T) {
 func TestReplica_Restore_Follow_WriteTXIDFile(t *testing.T) {
 	ctx := context.Background()
 
-	db, sqldb := testingutil.MustOpenDBs(t)
+	replicaDir := t.TempDir()
+	c := file.NewReplicaClient(replicaDir)
+	db, sqldb := testingutil.MustOpenDBsWithClient(t, c)
 	defer testingutil.MustCloseDBs(t, db, sqldb)
 
 	if _, err := sqldb.ExecContext(ctx, `CREATE TABLE test(id INTEGER PRIMARY KEY, value TEXT)`); err != nil {
@@ -3779,9 +3792,7 @@ func TestReplica_Restore_Follow_WriteTXIDFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	replicaDir := t.TempDir()
-	c := file.NewReplicaClient(replicaDir)
-	r := litestream.NewReplicaWithClient(db, c)
+	r := db.Replica
 	if err := r.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -3875,7 +3886,9 @@ func TestReplica_Restore_Follow_WriteTXIDFile(t *testing.T) {
 func TestReplica_Restore_Follow_CrashRecovery(t *testing.T) {
 	ctx := context.Background()
 
-	db, sqldb := testingutil.MustOpenDBs(t)
+	replicaDir := t.TempDir()
+	c := file.NewReplicaClient(replicaDir)
+	db, sqldb := testingutil.MustOpenDBsWithClient(t, c)
 	defer testingutil.MustCloseDBs(t, db, sqldb)
 
 	if _, err := sqldb.ExecContext(ctx, `CREATE TABLE test(id INTEGER PRIMARY KEY, value TEXT)`); err != nil {
@@ -3889,9 +3902,7 @@ func TestReplica_Restore_Follow_CrashRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	replicaDir := t.TempDir()
-	c := file.NewReplicaClient(replicaDir)
-	r := litestream.NewReplicaWithClient(db, c)
+	r := db.Replica
 	if err := r.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -4008,11 +4019,10 @@ func TestReplica_Restore_Follow_CrashRecovery(t *testing.T) {
 func TestReplica_Restore_Follow_ResumeAheadOfSnapshot(t *testing.T) {
 	ctx := context.Background()
 
-	db, sqldb := testingutil.MustOpenDBs(t)
-	defer testingutil.MustCloseDBs(t, db, sqldb)
-
 	c := file.NewReplicaClient(t.TempDir())
-	r := litestream.NewReplicaWithClient(db, c)
+	db, sqldb := testingutil.MustOpenDBsWithClient(t, c)
+	defer testingutil.MustCloseDBs(t, db, sqldb)
+	r := db.Replica
 
 	// Replicate several transactions as level-0 deltas (no snapshot).
 	if _, err := sqldb.ExecContext(ctx, `CREATE TABLE test(id INTEGER PRIMARY KEY, value TEXT)`); err != nil {
@@ -4171,7 +4181,9 @@ func TestReplica_Restore_Follow_NoTXIDFile(t *testing.T) {
 func TestReplica_Restore_Follow_StaleTXID(t *testing.T) {
 	ctx := context.Background()
 
-	db, sqldb := testingutil.MustOpenDBs(t)
+	replicaDir := t.TempDir()
+	c := file.NewReplicaClient(replicaDir)
+	db, sqldb := testingutil.MustOpenDBsWithClient(t, c)
 	defer testingutil.MustCloseDBs(t, db, sqldb)
 
 	if _, err := sqldb.ExecContext(ctx, `CREATE TABLE test(id INTEGER PRIMARY KEY, value TEXT)`); err != nil {
@@ -4181,9 +4193,7 @@ func TestReplica_Restore_Follow_StaleTXID(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	replicaDir := t.TempDir()
-	c := file.NewReplicaClient(replicaDir)
-	r := litestream.NewReplicaWithClient(db, c)
+	r := db.Replica
 	if err := r.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -4436,6 +4446,7 @@ func TestReplica_ColdStart_DeduplicatesL1Listing(t *testing.T) {
 	db.MonitorInterval = 0
 	db.L0Retention = time.Hour
 	db.Replica = litestream.NewReplicaWithClient(db, client)
+	db.Replica.SetDestinationID("file:" + replicaDir)
 	db.Replica.MonitorEnabled = false
 
 	levels := litestream.CompactionLevels{
@@ -4483,18 +4494,15 @@ func TestReplica_ColdStart_DeduplicatesL1Listing(t *testing.T) {
 		t.Fatalf("L1 LTXFiles calls after EnforceL0RetentionByTime = %d, want 1", got)
 	}
 
-	// 4. ResetLocalState clears the cache; subsequent calcPos must re-list L1.
+	// 4. ResetLocalState clears the cache and fences the destination.
 	if err := db.ResetLocalState(ctx); err != nil {
 		t.Fatalf("ResetLocalState() error = %v", err)
 	}
-	if err := db.Sync(ctx); err != nil {
-		t.Fatal(err)
-	}
 	db.Replica.InvalidatePos()
-	if err := db.Replica.Sync(ctx); err != nil {
-		t.Fatal(err)
+	if err := db.Replica.Sync(ctx); !errors.Is(err, litestream.ErrRecoveryRequired) {
+		t.Fatalf("Replica.Sync() after ResetLocalState = %v, want ErrRecoveryRequired", err)
 	}
-	if got := client.l1Calls.Load(); got != 2 {
-		t.Fatalf("L1 LTXFiles calls after ResetLocalState + Sync = %d, want 2", got)
+	if got := client.l1Calls.Load(); got != 1 {
+		t.Fatalf("L1 LTXFiles calls after fenced ResetLocalState = %d, want 1", got)
 	}
 }

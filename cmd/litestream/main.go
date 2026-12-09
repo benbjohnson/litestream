@@ -1496,9 +1496,97 @@ func NewReplicaFromConfig(c *ReplicaConfig, db *litestream.DB) (_ *litestream.Re
 		return nil, fmt.Errorf("unknown replica type in config: %q", c.ReplicaType())
 	}
 
+	r.SetDestinationID(replicaConfigDestinationID(c, r.Client))
 	r.Client.SetLogger(r.Logger())
 
 	return r, nil
+}
+
+func replicaConfigDestinationID(c *ReplicaConfig, client litestream.ReplicaClient) string {
+	switch c.ReplicaType() {
+	case "file":
+		if fc, ok := client.(*file.ReplicaClient); ok && fc.Path() != "" {
+			return litestream.CanonicalDestinationURL("file://" + fc.Path())
+		}
+		if c.Path != "" {
+			return litestream.CanonicalDestinationURL("file://" + c.Path)
+		}
+	case "s3":
+		if sc, ok := client.(*s3.ReplicaClient); ok && sc.Bucket != "" {
+			bucket := strings.TrimSpace(sc.Bucket)
+			p := strings.TrimPrefix(path.Clean("/"+strings.TrimSpace(sc.Path)), "/")
+			raw := "s3://" + bucket
+			if p != "" {
+				raw += "/" + p
+			}
+			if ep := strings.TrimSpace(sc.Endpoint); ep != "" {
+				raw += "?endpoint=" + url.QueryEscape(ep)
+			}
+			return litestream.CanonicalDestinationURL(raw)
+		}
+	case "gs":
+		if gc, ok := client.(*gs.ReplicaClient); ok && gc.Bucket != "" {
+			p := strings.TrimPrefix(path.Clean("/"+strings.TrimSpace(gc.Path)), "/")
+			if p != "" {
+				return litestream.CanonicalDestinationURL("gs://" + gc.Bucket + "/" + p)
+			}
+			return litestream.CanonicalDestinationURL("gs://" + gc.Bucket)
+		}
+	case "abs":
+		if ac, ok := client.(*abs.ReplicaClient); ok && ac.Bucket != "" {
+			p := strings.TrimPrefix(path.Clean("/"+strings.TrimSpace(ac.Path)), "/")
+			if ep := strings.TrimSpace(ac.Endpoint); ep != "" {
+				u := litestream.CanonicalDestinationURL(ep)
+				u = strings.TrimRight(u, "/") + "/" + ac.Bucket
+				if p != "" {
+					u = strings.TrimRight(u, "/") + "/" + p
+				}
+				return "abs+" + u
+			}
+			host := ac.Bucket
+			if ac.AccountName != "" {
+				host = ac.AccountName + "." + host
+			}
+			if p != "" {
+				return litestream.CanonicalDestinationURL("abs://" + host + "/" + p)
+			}
+			return litestream.CanonicalDestinationURL("abs://" + host)
+		}
+	case "sftp":
+		if sc, ok := client.(*sftp.ReplicaClient); ok && sc.Host != "" {
+			p := strings.TrimPrefix(path.Clean("/"+strings.TrimSpace(sc.Path)), "/")
+			if p != "" {
+				return litestream.CanonicalDestinationURL("sftp://" + sc.Host + "/" + p)
+			}
+			return litestream.CanonicalDestinationURL("sftp://" + sc.Host)
+		}
+	case "webdav":
+		if wc, ok := client.(*webdav.ReplicaClient); ok && wc.URL != "" {
+			u := litestream.CanonicalDestinationURL(wc.URL)
+			p := strings.TrimPrefix(path.Clean("/"+strings.TrimSpace(wc.Path)), "/")
+			if p != "" {
+				return strings.TrimRight(u, "/") + "/" + p
+			}
+			return u
+		}
+	case "nats":
+		if nc, ok := client.(*nats.ReplicaClient); ok && nc.BucketName != "" {
+			u := litestream.CanonicalDestinationURL(nc.URL)
+			return strings.TrimRight(u, "/") + "/" + nc.BucketName
+		}
+	case "oss":
+		if oc, ok := client.(*oss.ReplicaClient); ok && oc.Bucket != "" {
+			p := strings.TrimPrefix(path.Clean("/"+strings.TrimSpace(oc.Path)), "/")
+			if p != "" {
+				return litestream.CanonicalDestinationURL("oss://" + oc.Bucket + "/" + p)
+			}
+			return litestream.CanonicalDestinationURL("oss://" + oc.Bucket)
+		}
+	}
+	if c.URL != "" {
+		return litestream.CanonicalDestinationURL(c.URL)
+	}
+	return ""
 }
 
 // newFileReplicaClientFromConfig returns a new instance of file.ReplicaClient built from config.
