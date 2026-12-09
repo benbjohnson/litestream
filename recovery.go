@@ -367,6 +367,19 @@ func (db *DB) replicaBindingPath() string {
 	return filepath.Join(db.metaPath, replicaBindingFilename)
 }
 
+// isLegacyV3UpgradeDir reports whether db.metaPath contains v0.3.x generations/
+// metadata and no v0.5.x ltx/ directory yet.
+func (db *DB) isLegacyV3UpgradeDir() bool {
+	genInfo, err := os.Stat(filepath.Join(db.metaPath, "generations"))
+	if err != nil || !genInfo.IsDir() {
+		return false
+	}
+	if _, err := os.Stat(db.LTXDir()); !os.IsNotExist(err) {
+		return false
+	}
+	return true
+}
+
 func (db *DB) currentDestinationID() string {
 	if db.Replica == nil {
 		return ""
@@ -612,7 +625,12 @@ func (db *DB) evaluateLocalBinding(hasLitestreamSeq bool) error {
 		}
 
 		// No binding file exists on disk.
-		if hasLitestreamSeq {
+		// Allow an in-place v0.3.x -> v0.5.x upgrade when local v0.3.x
+		// generations/ metadata exists and no local ltx/ directory has ever
+		// been created: v0.3.x never writes LTX files, and verifyReplicaBindingLocked
+		// still requires zero remote LTX files across L0..SnapshotLevel before
+		// activating the binding.
+		if hasLitestreamSeq && !db.isLegacyV3UpgradeDir() {
 			_ = db.fenceRecoveryLocked(db.newRecoveryRequiredError(
 				"local metadata missing for previously initialized database",
 				currentDest,

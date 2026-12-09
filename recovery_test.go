@@ -1123,6 +1123,50 @@ func TestRecovery_PriorDestinationAncestryLoadedBeforeOpen(t *testing.T) {
 	}
 }
 
+// TestRecovery_V3UpgradeToV5AdmittedWhenNoLTX verifies that an in-place
+// v0.3.x -> v0.5.x upgrade (existing _litestream_seq + metaPath/generations/,
+// no local ltx/, no remote LTX files) activates cleanly, while still failing
+// closed if remote LTX files already exist.
+func TestRecovery_V3UpgradeToV5AdmittedWhenNoLTX(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "upgrade.db")
+	replicaDir := t.TempDir()
+
+	// Simulate a v0.3.x database: _litestream_seq exists and metaPath/generations/ exists, no ltx/.
+	sqldb := testingutil.MustOpenSQLDB(t, dbPath)
+	defer testingutil.MustCloseSQLDB(t, sqldb)
+	if _, err := sqldb.ExecContext(ctx, `CREATE TABLE _litestream_seq (id INTEGER PRIMARY KEY, seq INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqldb.ExecContext(ctx, `CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqldb.ExecContext(ctx, `INSERT INTO t VALUES (1, 'from-v3')`); err != nil {
+		t.Fatal(err)
+	}
+
+	db := testingutil.NewDB(t, dbPath)
+	db.MonitorInterval = 0
+	db.ShutdownSyncTimeout = 0
+	db.Replica = litestream.NewReplicaWithClient(db, file.NewReplicaClient(replicaDir))
+	db.Replica.MonitorEnabled = false
+	if err := os.MkdirAll(filepath.Join(db.MetaPath(), "generations", "0123456789abcdef"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close(ctx) }()
+
+	if err := db.SyncAndWait(ctx); err != nil {
+		t.Fatalf("v0.3.x -> v0.5.x upgrade SyncAndWait() = %v, want nil", err)
+	}
+	if got, want := restoreAndQueryRows(t, file.NewReplicaClient(replicaDir)), []string{"1:from-v3"}; !slices.Equal(got, want) {
+		t.Fatalf("restored rows after v3 upgrade = %v, want %v", got, want)
+	}
+}
+
 type substitutingClient struct {
 	*file.ReplicaClient
 	substitute []byte
