@@ -26,6 +26,9 @@ func TestStore_SyncDB_ConcurrentCapture(t *testing.T) {
 	require.NoError(t, err)
 	var uploadedThrough ltx.TXID
 	client := db.Replica.Client
+	if p, ok := client.(interface{ Path() string }); ok {
+		db.Replica.DestinationID = "file:" + p.Path()
+	}
 	db.Replica.Client = &mock.ReplicaClient{
 		LTXFilesFunc:    client.LTXFiles,
 		OpenLTXFileFunc: client.OpenLTXFile,

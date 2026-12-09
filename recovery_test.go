@@ -1216,6 +1216,118 @@ func TestRecovery_ClientSwappedUnderneathActiveBinding(t *testing.T) {
 	}
 }
 
+// TestRecovery_UnboundReplicaRejected verifies that constructing a separate
+// Replica attached to an already-bound DB cannot bypass admission and upload
+// to an unbound destination.
+func TestRecovery_UnboundReplicaRejected(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "db.sqlite")
+	boundDir := t.TempDir()
+	otherDir := t.TempDir()
+
+	sqldb := testingutil.MustOpenSQLDB(t, dbPath)
+	defer testingutil.MustCloseSQLDB(t, sqldb)
+	if _, err := sqldb.ExecContext(ctx, `CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqldb.ExecContext(ctx, `INSERT INTO t VALUES (1, 'A')`); err != nil {
+		t.Fatal(err)
+	}
+
+	db := testingutil.NewDB(t, dbPath)
+	db.MonitorInterval = 0
+	db.ShutdownSyncTimeout = 0
+	db.Replica = litestream.NewReplicaWithClient(db, file.NewReplicaClient(boundDir))
+	db.Replica.MonitorEnabled = false
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close(ctx) }()
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	otherClient := newFaultScheduleClient(otherDir, 0)
+	altReplica := litestream.NewReplicaWithClient(db, otherClient)
+	if err := altReplica.Sync(ctx); !errors.Is(err, litestream.ErrRecoveryRequired) {
+		t.Fatalf("unbound Replica.Sync() = %v, want ErrRecoveryRequired", err)
+	}
+	if otherClient.writes.Load() != 0 || otherClient.deletes.Load() != 0 {
+		t.Fatalf("unbound replica mutated target: writes=%d deletes=%d", otherClient.writes.Load(), otherClient.deletes.Load())
+	}
+}
+
+// TestRecovery_LegacyV3CannotReenterAfterV5Activation verifies that a leftover
+// metaPath/generations/ directory cannot re-admit a database to an old empty
+// destination once v0.5.x has already activated or cut over on that SQLite DB.
+func TestRecovery_LegacyV3CannotReenterAfterV5Activation(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "db.sqlite")
+	oldDir := t.TempDir()
+	newDir := t.TempDir()
+
+	sqldb := testingutil.MustOpenSQLDB(t, dbPath)
+	defer testingutil.MustCloseSQLDB(t, sqldb)
+	if _, err := sqldb.ExecContext(ctx, `CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqldb.ExecContext(ctx, `INSERT INTO t VALUES (1, 'A')`); err != nil {
+		t.Fatal(err)
+	}
+
+	oldClient := newFaultScheduleClient(oldDir, 1)
+	db1 := testingutil.NewDB(t, dbPath)
+	db1.MonitorInterval = 0
+	db1.ShutdownSyncTimeout = 0
+	db1.Replica = litestream.NewReplicaWithClient(db1, oldClient)
+	db1.Replica.MonitorEnabled = false
+	if err := db1.Open(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(db1.MetaPath(), "generations"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := db1.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db1.Replica.Sync(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected TXID 1 timeout, got %v", err)
+	}
+	if err := db1.ResetLocalState(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db1.RecoverToNewDestination(ctx, litestream.RecoveryCutoverOptions{
+		Client: file.NewReplicaClient(newDir),
+	}); err != nil {
+		t.Fatalf("RecoverToNewDestination() = %v", err)
+	}
+	metaPath := db1.MetaPath()
+	if err := db1.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate losing ltx/ and replica-binding.json while metaPath/generations/ survives.
+	if err := os.RemoveAll(metaPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(metaPath, "generations"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	oldClient.resetCounters()
+	db2 := testingutil.NewDB(t, dbPath)
+	db2.MonitorInterval = 0
+	db2.ShutdownSyncTimeout = 0
+	db2.Replica = litestream.NewReplicaWithClient(db2, oldClient)
+	db2.Replica.MonitorEnabled = false
+	if err := db2.Open(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db2.Close(ctx) }()
+
+	assertAllMutatorsFenced(t, ctx, db2, nil, oldClient)
+}
+
 type substitutingClient struct {
 	*file.ReplicaClient
 	substitute []byte

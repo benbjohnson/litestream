@@ -77,6 +77,11 @@ const (
 	// database rather than metaPath, it survives local metadata rollback.
 	litestreamSeqFailedUploadRowID = 2
 
+	// SQLite _litestream_seq row ID marking that this database has been
+	// activated under v0.5.x LTX replication. Once set, a leftover v0.3.x
+	// generations/ directory can never re-trigger legacy upgrade admission.
+	litestreamSeqV5ActivatedRowID = 3
+
 	defaultRecoveryHint = "Local replication metadata is ambiguous for this destination. " +
 		"Keep the old destination read-only for restores and recover by publishing a verified " +
 		"baseline to a newly allocated, exclusive destination."
@@ -596,10 +601,36 @@ func (db *DB) clearFailedUploadTXID(ctx context.Context) error {
 	return err
 }
 
+func (db *DB) recordV5Activated(ctx context.Context) error {
+	sqlDB := db.sqlDBPtr.Load()
+	if sqlDB == nil {
+		return nil
+	}
+	_, err := sqlDB.ExecContext(context.WithoutCancel(ctx),
+		`INSERT INTO _litestream_seq (id, seq) VALUES (?, 1) ON CONFLICT (id) DO UPDATE SET seq = 1`,
+		litestreamSeqV5ActivatedRowID)
+	return err
+}
+
+func (db *DB) hasV5Activated(ctx context.Context) (bool, error) {
+	sqlDB := db.sqlDBPtr.Load()
+	if sqlDB == nil {
+		return false, nil
+	}
+	var count int
+	err := sqlDB.QueryRowContext(ctx,
+		`SELECT COUNT(1) FROM _litestream_seq WHERE id = ?`,
+		litestreamSeqV5ActivatedRowID).Scan(&count)
+	if err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
 // evaluateLocalBinding inspects local SQLite initialization history and the
 // persisted replica-binding.json during initLocal(), before _litestream_seq is
 // created and before any background workers can mutate remote storage.
-func (db *DB) evaluateLocalBinding(hasLitestreamSeq bool) error {
+func (db *DB) evaluateLocalBinding(ctx context.Context, hasLitestreamSeq bool) error {
 	db.bindingMu.Lock()
 	defer db.bindingMu.Unlock()
 
@@ -625,12 +656,18 @@ func (db *DB) evaluateLocalBinding(hasLitestreamSeq bool) error {
 		}
 
 		// No binding file exists on disk.
-		// Allow an in-place v0.3.x -> v0.5.x upgrade when local v0.3.x
-		// generations/ metadata exists and no local ltx/ directory has ever
-		// been created: v0.3.x never writes LTX files, and verifyReplicaBindingLocked
-		// still requires zero remote LTX files across L0..SnapshotLevel before
-		// activating the binding.
-		if hasLitestreamSeq && !db.isLegacyV3UpgradeDir() {
+		// Allow an in-place v0.3.x -> v0.5.x upgrade ONLY when local v0.3.x
+		// generations/ metadata exists, no local ltx/ directory exists, AND
+		// SQLite has never been marked as v0.5.x-activated (row id=3).
+		allowV3Upgrade := false
+		if hasLitestreamSeq && db.isLegacyV3UpgradeDir() {
+			v5Activated, checkErr := db.hasV5Activated(ctx)
+			if checkErr != nil {
+				return fmt.Errorf("check v5 activation marker: %w", checkErr)
+			}
+			allowV3Upgrade = !v5Activated
+		}
+		if hasLitestreamSeq && !allowV3Upgrade {
 			_ = db.fenceRecoveryLocked(db.newRecoveryRequiredError(
 				"local metadata missing for previously initialized database",
 				currentDest,
@@ -751,37 +788,57 @@ func (db *DB) evaluateLocalBinding(hasLitestreamSeq bool) error {
 // configured replica destination. It is called by all mutating paths (sync,
 // upload, compaction, snapshot, retention, status) before touching remote state.
 func (db *DB) ensurePublicationAllowed(ctx context.Context) error {
+	_, err := db.admitPublicationClient(ctx)
+	return err
+}
+
+// admitPublicationClient atomically snapshots the bound Replica's client,
+// verifies it against the active destination binding, and returns that exact
+// ReplicaClient instance so callers perform I/O on the exact client that passed
+// admission (preventing TOCTOU client swaps between check and I/O).
+func (db *DB) admitPublicationClient(ctx context.Context) (ReplicaClient, error) {
 	db.bindingMu.Lock()
 	defer db.bindingMu.Unlock()
 
 	if db.recoveryErr != nil {
-		return db.recoveryErr
+		return nil, db.recoveryErr
 	}
+	if db.Replica == nil {
+		return nil, nil
+	}
+	db.Replica.mu.RLock()
+	explicit := db.Replica.DestinationID
+	client := db.Replica.Client
+	db.Replica.mu.RUnlock()
+	if client == nil {
+		return nil, nil
+	}
+
 	if db.bindingVerified {
 		// Guard against a caller mutating db.Replica.Client or DestinationID
 		// to a different destination underneath an already-verified binding.
 		if db.binding != nil && db.binding.Destination != "" {
-			if currentDest := db.currentDestinationID(); currentDest != "" && currentDest != db.binding.Destination {
+			if currentDest := replicaDestinationID(explicit, client); currentDest != "" && currentDest != db.binding.Destination {
 				_ = db.fenceRecoveryLocked(db.newRecoveryRequiredError(
 					fmt.Sprintf("replica destination %q changed underneath active binding %q", currentDest, db.binding.Destination),
 					currentDest,
 					0,
 					0,
 				))
-				return db.recoveryErr
+				return nil, db.recoveryErr
 			}
 		}
-		return nil
-	}
-	if db.Replica == nil || db.Replica.client() == nil {
-		return nil
+		return client, nil
 	}
 
-	return db.verifyReplicaBindingLocked(ctx)
+	if err := db.verifyReplicaBindingLocked(ctx, explicit, client); err != nil {
+		return nil, err
+	}
+	return client, nil
 }
 
-func (db *DB) verifyReplicaBindingLocked(ctx context.Context) error {
-	currentDest := db.currentDestinationID()
+func (db *DB) verifyReplicaBindingLocked(ctx context.Context, explicitDest string, client ReplicaClient) error {
+	currentDest := replicaDestinationID(explicitDest, client)
 
 	// Never grant publication/deletion authority before local SQLite
 	// initialization has attached to the database (so watermark checks in
@@ -870,7 +927,7 @@ func (db *DB) verifyReplicaBindingLocked(ctx context.Context) error {
 		return db.recoveryErr
 	}
 
-	remoteMaxTXID, err := db.remoteMaxTXIDAcrossLevels(ctx)
+	remoteMaxTXID, err := db.remoteMaxTXIDAcrossLevels(ctx, client)
 	if err != nil {
 		return fmt.Errorf("inspect remote replica position: %w", err)
 	}
@@ -885,6 +942,14 @@ func (db *DB) verifyReplicaBindingLocked(ctx context.Context) error {
 				remoteMaxTXID,
 			))
 			return db.recoveryErr
+		}
+		// If this activation upgraded a v0.3.x generations/ directory, record
+		// the one-way v0.5.x marker in SQLite so a leftover generations/ dir
+		// can never re-admit the DB after later meta loss or cutover.
+		if db.isLegacyV3UpgradeDir() {
+			if err := db.recordV5Activated(ctx); err != nil {
+				return fmt.Errorf("record v5 upgrade activation marker: %w", err)
+			}
 		}
 		next := *db.binding
 		next.State = replicaBindingStateActive
@@ -945,15 +1010,24 @@ func (db *DB) markLocalLTXCreated() error {
 	return nil
 }
 
-func (db *DB) remoteMaxTXIDAcrossLevels(ctx context.Context) (ltx.TXID, error) {
+func (db *DB) remoteMaxTXIDAcrossLevels(ctx context.Context, client ReplicaClient) (ltx.TXID, error) {
 	var maxTXID ltx.TXID
 	for level := 0; level <= SnapshotLevel; level++ {
 		var info ltx.FileInfo
 		var err error
 		if level == 1 {
-			info, err = db.MaxLTXFileInfo(ctx, 1)
+			info, err = db.MaxLTXFileInfo(withOpGateHeld(ctx), 1)
 		} else {
-			info, err = db.Replica.MaxLTXFileInfo(ctx, level)
+			itr, listErr := client.LTXFiles(ctx, level, 0, false)
+			if listErr != nil {
+				return 0, fmt.Errorf("list L%d files: %w", level, listErr)
+			}
+			for itr.Next() {
+				if item := itr.Item(); item.MaxTXID > info.MaxTXID {
+					info = *item
+				}
+			}
+			err = errors.Join(itr.Err(), itr.Close())
 		}
 		if err != nil {
 			return 0, fmt.Errorf("list L%d files: %w", level, err)
@@ -1173,6 +1247,9 @@ func (db *DB) RecoverToNewDestination(ctx context.Context, opt RecoveryCutoverOp
 	if err := db.clearFailedUploadTXID(ctx); err != nil {
 		return nil, fmt.Errorf("clear failed upload watermark: %w", err)
 	}
+	if err := db.recordV5Activated(ctx); err != nil {
+		return nil, fmt.Errorf("record v5 activation marker: %w", err)
+	}
 
 	db.mu.Lock()
 	db.lastLTXPage = nil
@@ -1195,6 +1272,12 @@ func (db *DB) RecoverToNewDestination(ctx context.Context, opt RecoveryCutoverOp
 		db.Replica.mu.Unlock()
 	}
 	db.compactor.setClient(opt.Client)
+
+	// Clear cached remote file infos AFTER swapping clients while opGate is
+	// drained so no stale L1 info from the old destination can remain cached.
+	db.maxLTXFileInfos.Lock()
+	db.maxLTXFileInfos.m = make(map[int]*ltx.FileInfo)
+	db.maxLTXFileInfos.Unlock()
 
 	fenceCutover := func(reason string, localTXID ltx.TXID) {
 		db.bindingMu.Lock()

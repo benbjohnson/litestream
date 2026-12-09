@@ -1326,7 +1326,7 @@ func (db *DB) initLocal(ctx context.Context) (err error) {
 		return err
 	}
 
-	if err := db.evaluateLocalBinding(seqTableCount > 0); err != nil {
+	if err := db.evaluateLocalBinding(ctx, seqTableCount > 0); err != nil {
 		return fmt.Errorf("evaluate replica binding: %w", err)
 	}
 
@@ -3302,17 +3302,17 @@ func (db *DB) Snapshot(ctx context.Context) (*ltx.FileInfo, error) {
 	defer release()
 	ctx = withOpGateHeld(ctx)
 
-	if err := db.ensurePublicationAllowed(ctx); err != nil {
+	if _, err := db.admitPublicationClient(ctx); err != nil {
 		return nil, err
 	}
-	client := db.Replica.client()
 	pos, r, err := db.SnapshotReader(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = r.Close() }()
 
-	if err := db.ensurePublicationAllowed(ctx); err != nil {
+	client, err := db.admitPublicationClient(ctx)
+	if err != nil {
 		return nil, err
 	}
 	info, err := client.WriteLTXFile(ctx, SnapshotLevel, 1, pos.TXID, r)
@@ -3336,10 +3336,10 @@ func (db *DB) EnforceSnapshotRetention(ctx context.Context, timestamp time.Time)
 	defer release()
 	ctx = withOpGateHeld(ctx)
 
-	if err := db.ensurePublicationAllowed(ctx); err != nil {
+	client, err := db.admitPublicationClient(ctx)
+	if err != nil {
 		return 0, err
 	}
-	client := db.Replica.client()
 	db.Logger.Debug("enforcing snapshot retention", "timestamp", timestamp)
 
 	// Normal operation - use fast timestamps
@@ -3384,8 +3384,12 @@ func (db *DB) EnforceSnapshotRetention(ctx context.Context, timestamp time.Time)
 	}
 
 	// Remove files marked for deletion from remote storage (unless retention disabled).
-	if err := db.ensurePublicationAllowed(ctx); err != nil {
+	admittedClient, err := db.admitPublicationClient(ctx)
+	if err != nil {
 		return 0, err
+	}
+	if admittedClient != client {
+		return 0, db.newRecoveryRequiredError("replica client changed during snapshot retention", db.currentDestinationID(), 0, 0)
 	}
 	if !db.RetentionEnabled {
 		db.Logger.Debug("skipping remote deletion (retention disabled)", "ltx_level", SnapshotLevel, "count", len(deleted))
@@ -3466,7 +3470,10 @@ func (db *DB) enforceL0Retention(ctx context.Context, force bool) (err error) {
 	}
 
 	threshold := now.Add(-db.L0Retention)
-	client := db.Replica.client()
+	client, err := db.admitPublicationClient(ctx)
+	if err != nil {
+		return err
+	}
 	itr, err := client.LTXFiles(ctx, 0, 0, false)
 	if err != nil {
 		return fmt.Errorf("fetch l0 files: %w", err)
@@ -3552,8 +3559,12 @@ func (db *DB) enforceL0Retention(ctx context.Context, force bool) (err error) {
 		return nil
 	}
 
-	if err := db.ensurePublicationAllowed(ctx); err != nil {
+	admittedClient, err := db.admitPublicationClient(ctx)
+	if err != nil {
 		return err
+	}
+	if admittedClient != client {
+		return db.newRecoveryRequiredError("replica client changed during L0 retention", db.currentDestinationID(), 0, 0)
 	}
 	for _, info := range deleted {
 		if err := db.deleteLocalLTXFile(0, info.MinTXID, info.MaxTXID); err != nil {
@@ -3717,6 +3728,12 @@ func (db *DB) CRC64(ctx context.Context) (uint64, ltx.Pos, error) {
 // MaxLTXFileInfo returns the metadata for the last LTX file in a level.
 // If cached, it will returned the local copy. Otherwise, it fetches from the replica.
 func (db *DB) MaxLTXFileInfo(ctx context.Context, level int) (ltx.FileInfo, error) {
+	_, release, err := db.opGate.acquire(ctx)
+	if err != nil {
+		return ltx.FileInfo{}, err
+	}
+	defer release()
+
 	db.maxLTXFileInfos.Lock()
 	defer db.maxLTXFileInfos.Unlock()
 

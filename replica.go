@@ -57,11 +57,14 @@ type Replica struct {
 	cancel func()
 
 	// Client used to connect to the remote replica.
+	// Must be configured before DB.Open() and must not be mutated concurrently
+	// while the DB is open; use DB.RecoverToNewDestination for cutover.
 	Client ReplicaClient
 
 	// DestinationID optionally records a stable, normalized locator for the
 	// remote destination (e.g. s3://bucket/path or file:/path) used in the
 	// local replica binding. If empty, it is derived from Client.
+	// Must not be mutated concurrently while the DB is open.
 	DestinationID string
 
 	// Time between syncs with the shadow WAL.
@@ -322,14 +325,27 @@ func (r *Replica) lockSync(ctx context.Context) error {
 }
 
 func (r *Replica) checkPublicationAllowed(ctx context.Context) error {
+	_, err := r.admitPublicationClient(ctx)
+	return err
+}
+
+func (r *Replica) admitPublicationClient(ctx context.Context) (ReplicaClient, error) {
 	if r.db == nil {
-		return nil
+		return r.client(), nil
 	}
-	return r.db.ensurePublicationAllowed(ctx)
+	if r.db.Replica != r {
+		return nil, &RecoveryRequiredError{
+			Reason:      "replica is not the bound replica for this database",
+			Destination: replicaDestinationID(r.DestinationID, r.client()),
+			Hint:        defaultRecoveryHint,
+		}
+	}
+	return r.db.admitPublicationClient(ctx)
 }
 
 func (r *Replica) uploadLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID) (err error) {
-	if err := r.checkPublicationAllowed(ctx); err != nil {
+	client, err := r.admitPublicationClient(ctx)
+	if err != nil {
 		return err
 	}
 	filename := r.db.LTXPath(level, minTXID, maxTXID)
@@ -339,7 +355,7 @@ func (r *Replica) uploadLTXFile(ctx context.Context, level int, minTXID, maxTXID
 	}
 	defer func() { _ = f.Close() }()
 
-	info, err := r.client().WriteLTXFile(ctx, level, minTXID, maxTXID, f)
+	info, err := client.WriteLTXFile(ctx, level, minTXID, maxTXID, f)
 	if err != nil {
 		if r.db != nil && level == 0 && !errors.Is(err, ErrRecoveryRequired) {
 			if markErr := r.db.recordFailedUploadTXID(ctx, minTXID); markErr != nil {
