@@ -305,6 +305,7 @@ func TestMCPServerCrossOriginProtection(t *testing.T) {
 		name       string
 		method     string
 		origins    []string
+		fetchSite  string
 		wantStatus int
 	}{
 		{name: "POST without Origin", method: http.MethodPost, wantStatus: http.StatusOK},
@@ -312,6 +313,9 @@ func TestMCPServerCrossOriginProtection(t *testing.T) {
 		{name: "HEAD without Origin", method: http.MethodHead, wantStatus: http.StatusMethodNotAllowed},
 		{name: "OPTIONS without Origin", method: http.MethodOptions, wantStatus: http.StatusMethodNotAllowed},
 		{name: "POST with foreign Origin", method: http.MethodPost, origins: []string{"https://evil.example.com"}, wantStatus: http.StatusForbidden},
+		{name: "POST with foreign Origin and forged Sec-Fetch-Site", method: http.MethodPost, origins: []string{"https://evil.example.com"}, fetchSite: "same-origin", wantStatus: http.StatusForbidden},
+		{name: "POST with same host wrong scheme", method: http.MethodPost, origins: []string{strings.Replace(httpServer.URL, "http://", "https://", 1)}, wantStatus: http.StatusForbidden},
+		{name: "POST with exact same Origin", method: http.MethodPost, origins: []string{httpServer.URL}, wantStatus: http.StatusOK},
 		{name: "GET with foreign Origin", method: http.MethodGet, origins: []string{"https://evil.example.com"}, wantStatus: http.StatusForbidden},
 		{name: "HEAD with foreign Origin", method: http.MethodHead, origins: []string{"https://evil.example.com"}, wantStatus: http.StatusForbidden},
 		{name: "OPTIONS with foreign Origin", method: http.MethodOptions, origins: []string{"https://evil.example.com"}, wantStatus: http.StatusForbidden},
@@ -330,6 +334,9 @@ func TestMCPServerCrossOriginProtection(t *testing.T) {
 			request.Header.Set("Accept", "application/json, text/event-stream")
 			for _, origin := range test.origins {
 				request.Header.Add("Origin", origin)
+			}
+			if test.fetchSite != "" {
+				request.Header.Set("Sec-Fetch-Site", test.fetchSite)
 			}
 
 			response, err := http.DefaultClient.Do(request)
@@ -803,7 +810,37 @@ func TestInfoToolUsesRunningVersionAndPropagatesErrors(t *testing.T) {
 	rec.mu.Lock()
 	rec.failCmd = "ltx"
 	rec.mu.Unlock()
-	callMCPToolError(t, session, "litestream_info", map[string]any{"config": "/custom.yml"}, "failure from ltx")
+	partialRes := callMCPTool(t, session, "litestream_info", map[string]any{"config": "/custom.yml"})
+	partialText := textContent(t, partialRes)
+	for _, want := range []string{version, "Database: /data/db", "failure from ltx"} {
+		if !strings.Contains(partialText, want) {
+			t.Errorf("partial info output missing %q: %q", want, partialText)
+		}
+	}
+}
+
+func TestMCPRemotePolicyEnforcement(t *testing.T) {
+	allowedDir := t.TempDir()
+	outsideDir := t.TempDir()
+	rec := &recordedMCPExec{}
+	session := newMCPTestSession(t, MCPOptions{
+		ConfigPath:        "/pinned.yml",
+		AuthToken:         "secret-token",
+		AllowedRestoreDir: allowedDir,
+		execCommand:       rec.command,
+	})
+
+	callMCPToolError(t, session, "litestream_databases", map[string]any{"config": "/other.yml"}, "pinned")
+	callMCPToolError(t, session, "litestream_restore", map[string]any{"path": "/tmp/db", "output": outsideDir + "/bad.db"}, "outside allowed restore directory")
+	callMCPToolError(t, session, "litestream_restore", map[string]any{"path": "/tmp/db", "o": outsideDir + "/bad.db"}, "outside allowed restore directory")
+	if calls := rec.calls(); len(calls) != 0 {
+		t.Fatalf("denied calls should not invoke commands, got %v", calls)
+	}
+
+	callMCPTool(t, session, "litestream_restore", map[string]any{"path": "/tmp/db", "output": allowedDir + "/ok.db"})
+	if len(rec.calls()) != 1 {
+		t.Fatalf("expected approved restore to run once, got %v", rec.calls())
+	}
 }
 
 func TestMCPRecoveryMiddleware(t *testing.T) {
@@ -834,8 +871,8 @@ func TestMCPRecoveryMiddleware(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = session.Close() })
 
-	if _, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "flaky", Arguments: map[string]any{}}); err == nil || !strings.Contains(err.Error(), "panic recovered") {
-		t.Fatalf("expected recovered panic error, got %v", err)
+	if _, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "flaky", Arguments: map[string]any{}}); err == nil || !strings.Contains(err.Error(), "internal server error") {
+		t.Fatalf("expected generic internal server error, got %v", err)
 	}
 
 	// Verify server continues serving subsequent requests after panic recovery.

@@ -5,13 +5,16 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -34,6 +37,11 @@ type MCPOptions struct {
 	AuthToken                  string
 	AllowUnauthenticatedRemote bool
 	AllowedOrigins             []string
+	// PinConfig prevents tool callers from overriding ConfigPath per request.
+	// Automatically enabled when AuthToken or AllowUnauthenticatedRemote is set.
+	PinConfig bool
+	// AllowedRestoreDir restricts restore output paths to this directory tree when set.
+	AllowedRestoreDir string
 
 	// execCommand overrides exec.CommandContext for tests.
 	execCommand func(ctx context.Context, name string, args ...string) *exec.Cmd
@@ -62,6 +70,9 @@ func NewMCPWithOptions(ctx context.Context, opts MCPOptions) (*MCPServer, error)
 		if err := validateMCPAuthToken(opts.AuthToken); err != nil {
 			return nil, fmt.Errorf("invalid MCP auth token: %w", err)
 		}
+	}
+	if opts.AuthToken != "" || opts.AllowUnauthenticatedRemote {
+		opts.PinConfig = true
 	}
 	if opts.execCommand == nil {
 		opts.execCommand = exec.CommandContext
@@ -135,56 +146,63 @@ func newMCPHandler(mcpServer *mcp.Server, opts MCPOptions) (http.Handler, error)
 }
 
 func newOriginProtectionMiddleware(allowedOrigins []string) (func(http.Handler) http.Handler, error) {
-	protection := http.NewCrossOriginProtection()
-	for _, origin := range allowedOrigins {
-		if err := protection.AddTrustedOrigin(origin); err != nil {
-			return nil, fmt.Errorf("invalid allowed origin %q: %w", origin, err)
+	allowed := make(map[string]struct{}, len(allowedOrigins))
+	for _, raw := range allowedOrigins {
+		norm, ok := normalizeOrigin(raw)
+		if !ok {
+			return nil, fmt.Errorf("invalid allowed origin %q", raw)
 		}
+		allowed[norm] = struct{}{}
 	}
 	return func(next http.Handler) http.Handler {
-		protected := protection.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			origins := r.Header.Values("Origin")
 			if len(origins) > 1 {
 				http.Error(w, "multiple Origin headers are not allowed", http.StatusForbidden)
 				return
 			}
 			if len(origins) == 1 {
-				origin := origins[0]
-				if !isValidOrigin(origin) {
+				norm, ok := normalizeOrigin(origins[0])
+				if !ok {
 					http.Error(w, "invalid Origin header", http.StatusForbidden)
 					return
 				}
-				// http.CrossOriginProtection permits safe methods (GET, HEAD, OPTIONS)
-				// by default. Clone with POST so cross-origin safe-method probes with
-				// an Origin header are also rejected.
-				checkRequest := r.Clone(r.Context())
-				checkRequest.Method = http.MethodPost
-				if err := protection.Check(checkRequest); err != nil {
-					http.Error(w, err.Error(), http.StatusForbidden)
+				// Validate the exact scheme+host origin independently of Sec-Fetch-Site
+				// metadata so conflicting fetch headers or scheme mismatches cannot bypass.
+				if _, trusted := allowed[norm]; !trusted && norm != requestOrigin(r) {
+					http.Error(w, "cross-origin request rejected", http.StatusForbidden)
 					return
 				}
 			}
 			next.ServeHTTP(w, r)
-		}))
-		return protected
+		})
 	}, nil
 }
 
-func isValidOrigin(raw string) bool {
+func normalizeOrigin(raw string) (string, bool) {
 	if raw == "" || strings.EqualFold(raw, "null") {
-		return false
+		return "", false
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return false
+		return "", false
 	}
-	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return false
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "http" && scheme != "https") || u.Host == "" {
+		return "", false
 	}
 	if u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
-		return false
+		return "", false
 	}
-	return true
+	return scheme + "://" + strings.ToLower(u.Host), true
+}
+
+func requestOrigin(r *http.Request) string {
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	return scheme + "://" + strings.ToLower(r.Host)
 }
 
 func newBearerAuthMiddleware(expectedToken string) func(http.Handler) http.Handler {
@@ -373,11 +391,59 @@ func (s *MCPServer) shutdownHTTP() error {
 	return s.httpServer.Shutdown(ctx)
 }
 
-func resolveMCPConfig(defaultPath string, override *string) string {
+func resolveMCPConfig(opts MCPOptions, override *string) (string, error) {
 	if override != nil && *override != "" {
-		return *override
+		if opts.PinConfig && *override != opts.ConfigPath {
+			return "", errors.New("config override is not permitted when MCP config is pinned")
+		}
+		return *override, nil
 	}
-	return defaultPath
+	return opts.ConfigPath, nil
+}
+
+func validateRestoreDestination(opts MCPOptions, outputPath string) error {
+	if opts.AllowedRestoreDir == "" || outputPath == "" {
+		return nil
+	}
+	allowedRoot, err := evalCanonicalPath(opts.AllowedRestoreDir)
+	if err != nil {
+		return fmt.Errorf("resolve allowed restore directory: %w", err)
+	}
+	target, err := evalCanonicalPath(outputPath)
+	if err != nil {
+		return fmt.Errorf("resolve restore output path: %w", err)
+	}
+	rel, err := filepath.Rel(allowedRoot, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return fmt.Errorf("restore output path %q is outside allowed restore directory %q", outputPath, opts.AllowedRestoreDir)
+	}
+	return nil
+}
+
+func evalCanonicalPath(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	abs = filepath.Clean(abs)
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved, nil
+	}
+	// Walk up to the nearest existing ancestor to resolve symlinked parent dirs.
+	var tail []string
+	cur := abs
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs, nil
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := append([]string{resolved}, tail...)
+			return filepath.Join(parts...), nil
+		}
+	}
 }
 
 func validateRequiredPath(path string) error {
@@ -409,7 +475,11 @@ func newDatabasesTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[databasesI
 
 	return tool, func(ctx context.Context, _ *mcp.CallToolRequest, input databasesInput) (*mcp.CallToolResult, databasesOutput, error) {
 		args := []string{"databases"}
-		if config := resolveMCPConfig(opts.ConfigPath, input.Config); config != "" {
+		config, err := resolveMCPConfig(opts, input.Config)
+		if err != nil {
+			return nil, databasesOutput{}, err
+		}
+		if config != "" {
 			args = append(args, "-config", config)
 		}
 		cmd := opts.execCommand(ctx, "litestream", args...)
@@ -451,7 +521,10 @@ func newInfoTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[infoInput, info
 		summary.WriteString("\n\n")
 
 		args := []string{"databases"}
-		config := resolveMCPConfig(opts.ConfigPath, input.Config)
+		config, err := resolveMCPConfig(opts, input.Config)
+		if err != nil {
+			return nil, infoOutput{}, err
+		}
 		summary.WriteString("Current Config Path:\n")
 		summary.WriteString(config + "\n\n")
 
@@ -468,21 +541,38 @@ func newInfoTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[infoInput, info
 		summary.WriteString(string(dbOutput))
 		summary.WriteString("\n")
 
-		scanner := bufio.NewScanner(strings.NewReader(string(dbOutput)))
-		scanner.Scan()
 		var dbPaths []string
-		for scanner.Scan() {
-			fields := strings.Fields(scanner.Text())
-			if len(fields) > 0 {
-				dbPaths = append(dbPaths, fields[0])
+		var jsonDBs []DatabaseInfo
+		if json.Unmarshal(dbOutput, &jsonDBs) == nil {
+			for _, d := range jsonDBs {
+				if d.Path != "" {
+					dbPaths = append(dbPaths, d.Path)
+				}
 			}
-		}
-		if err := scanner.Err(); err != nil {
-			return nil, infoOutput{}, fmt.Errorf("scan databases info: %w", err)
+		} else {
+			scanner := bufio.NewScanner(strings.NewReader(string(dbOutput)))
+			scanner.Scan()
+			for scanner.Scan() {
+				line := strings.TrimSpace(scanner.Text())
+				if line == "" {
+					continue
+				}
+				if tabIdx := strings.IndexByte(line, '\t'); tabIdx > 0 {
+					dbPaths = append(dbPaths, strings.TrimSpace(line[:tabIdx]))
+				} else if fields := strings.Fields(line); len(fields) > 0 {
+					dbPaths = append(dbPaths, fields[0])
+				}
+			}
+			if err := scanner.Err(); err != nil {
+				return nil, infoOutput{}, fmt.Errorf("scan databases info: %w", err)
+			}
 		}
 
 		summary.WriteString("LTX Files:\n")
 		for _, dbPath := range dbPaths {
+			if ctx.Err() != nil {
+				return nil, infoOutput{}, ctx.Err()
+			}
 			ltxArgs := []string{"ltx"}
 			if config != "" {
 				ltxArgs = append(ltxArgs, "-config", config)
@@ -490,10 +580,11 @@ func newInfoTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[infoInput, info
 			ltxArgs = append(ltxArgs, "--", dbPath)
 			ltxCmd := opts.execCommand(ctx, "litestream", ltxArgs...)
 			ltxOutput, err := ltxCmd.CombinedOutput()
-			if err != nil {
-				return nil, infoOutput{}, fmt.Errorf("get LTX files for %s: %w", dbPath, commandError(ltxOutput, err))
-			}
 			summary.WriteString("Database: " + dbPath + "\n")
+			if err != nil {
+				fmt.Fprintf(&summary, "Error: %v\n\n", commandError(ltxOutput, err))
+				continue
+			}
 			summary.WriteString(string(ltxOutput))
 			summary.WriteString("\n")
 		}
@@ -539,12 +630,20 @@ func newRestoreTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[restoreInput
 		}
 
 		args := []string{"restore"}
-		if outputPath := resolveRestoreOutputPath(input); outputPath != "" {
+		outputPath := resolveRestoreOutputPath(input)
+		if err := validateRestoreDestination(opts, outputPath); err != nil {
+			return nil, restoreOutput{}, err
+		}
+		if outputPath != "" {
 			args = append(args, "-o", outputPath)
 		}
 
 		if !litestream.IsURL(input.Path) {
-			if config := resolveMCPConfig(opts.ConfigPath, input.Config); config != "" {
+			config, err := resolveMCPConfig(opts, input.Config)
+			if err != nil {
+				return nil, restoreOutput{}, err
+			}
+			if config != "" {
 				args = append(args, "-config", config)
 			}
 		}
@@ -635,7 +734,11 @@ func newLTXTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[ltxInput, ltxOut
 
 		args := []string{"ltx"}
 		if !litestream.IsURL(input.Path) {
-			if config := resolveMCPConfig(opts.ConfigPath, input.Config); config != "" {
+			config, err := resolveMCPConfig(opts, input.Config)
+			if err != nil {
+				return nil, ltxOutput{}, err
+			}
+			if config != "" {
 				args = append(args, "-config", config)
 			}
 		}
@@ -674,7 +777,11 @@ func newStatusTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[statusInput, 
 
 	return tool, func(ctx context.Context, _ *mcp.CallToolRequest, input statusInput) (*mcp.CallToolResult, statusOutput, error) {
 		args := []string{"status"}
-		if config := resolveMCPConfig(opts.ConfigPath, input.Config); config != "" {
+		config, err := resolveMCPConfig(opts, input.Config)
+		if err != nil {
+			return nil, statusOutput{}, err
+		}
+		if config != "" {
 			args = append(args, "-config", config)
 		}
 		if input.Path != nil && *input.Path != "" {
@@ -719,7 +826,11 @@ func newResetTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[resetInput, re
 		}
 
 		args := []string{"reset"}
-		if config := resolveMCPConfig(opts.ConfigPath, input.Config); config != "" {
+		config, err := resolveMCPConfig(opts, input.Config)
+		if err != nil {
+			return nil, resetOutput{}, err
+		}
+		if config != "" {
 			args = append(args, "-config", config)
 		}
 		args = append(args, "--", input.Path)
@@ -770,8 +881,9 @@ func recoveryMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, request mcp.Request) (result mcp.Result, err error) {
 		defer func() {
 			if recovered := recover(); recovered != nil {
+				slog.Error("panic recovered in MCP handler", "method", method, "panic", recovered)
 				result = nil
-				err = fmt.Errorf("panic recovered in %s handler: %v", method, recovered)
+				err = errors.New("internal server error")
 			}
 		}()
 		return next(ctx, method, request)

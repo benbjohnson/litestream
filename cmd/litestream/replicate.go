@@ -308,6 +308,8 @@ func (c *ReplicateCommand) Run(ctx context.Context) (err error) {
 			ConfigPath:                 c.Config.ConfigPath,
 			AuthToken:                  c.Config.MCPAuthToken,
 			AllowUnauthenticatedRemote: c.Config.MCPAllowUnauthenticatedRemote,
+			AllowedRestoreDir:          c.Config.MCPAllowedRestoreDir,
+			PinConfig:                  c.Config.MCPAuthToken != "" || c.Config.MCPAllowUnauthenticatedRemote || !isLoopbackAddr(c.Config.MCPAddr),
 		})
 		if err != nil {
 			return err
