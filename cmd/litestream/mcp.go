@@ -46,6 +46,12 @@ type MCPOptions struct {
 	PinConfig bool
 	// AllowedRestoreDir restricts restore output paths to this directory tree when set.
 	AllowedRestoreDir string
+	// ExpandEnv controls whether environment variables are expanded when MCP
+	// loads configuration files. Nil defaults to true.
+	ExpandEnv *bool
+	// DisableOfflineReset rejects litestream_reset when the MCP server cannot
+	// verify exclusive database ownership (e.g. standalone mode).
+	DisableOfflineReset bool
 
 	// ManagedDBPaths returns database paths currently managed by an active
 	// Litestream daemon in this process. When set, MCP refuses to restore over
@@ -580,8 +586,15 @@ func validateRequiredPath(path string) error {
 	return nil
 }
 
-func loadConfiguredDBs(configPath string) (Config, []*litestream.DB, error) {
-	cfg, err := ReadConfigNoLog(configPath, true)
+func (o MCPOptions) expandEnv() bool {
+	if o.ExpandEnv == nil {
+		return true
+	}
+	return *o.ExpandEnv
+}
+
+func loadConfiguredDBs(configPath string, expandEnv bool) (Config, []*litestream.DB, error) {
+	cfg, err := ReadConfigNoLog(configPath, expandEnv)
 	if err != nil {
 		return cfg, nil, err
 	}
@@ -652,7 +665,7 @@ func newDatabasesTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[databasesI
 		if err != nil {
 			return nil, databasesOutput{}, err
 		}
-		_, dbs, err := loadConfiguredDBs(configPath)
+		_, dbs, err := loadConfiguredDBs(configPath, opts.expandEnv())
 		if err != nil {
 			return nil, databasesOutput{}, err
 		}
@@ -720,7 +733,7 @@ func newInfoTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[infoInput, info
 			return nil, infoOutput{}, err
 		}
 		resolvedConfigPath, _ := resolveConfigPath(configPath)
-		_, dbs, err := loadConfiguredDBs(configPath)
+		_, dbs, err := loadConfiguredDBs(configPath, opts.expandEnv())
 		if err != nil {
 			return nil, infoOutput{}, fmt.Errorf("load databases info: %w", err)
 		}
@@ -978,7 +991,7 @@ func resolveRestoreReplica(ctx context.Context, opts MCPOptions, sourcePath stri
 	if err != nil {
 		return nil, false, err
 	}
-	cfg, err := ReadConfigNoLog(configPath, true)
+	cfg, err := ReadConfigNoLog(configPath, opts.expandEnv())
 	if err != nil {
 		return nil, false, err
 	}
@@ -1085,7 +1098,7 @@ func newLTXTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[ltxInput, ltxOut
 			if err != nil {
 				return nil, ltxOutput{}, err
 			}
-			cfg, err := ReadConfigNoLog(configPath, true)
+			cfg, err := ReadConfigNoLog(configPath, opts.expandEnv())
 			if err != nil {
 				return nil, ltxOutput{}, err
 			}
@@ -1156,7 +1169,7 @@ func newStatusTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[statusInput, 
 		if err != nil {
 			return nil, statusOutput{}, err
 		}
-		_, dbs, err := loadConfiguredDBs(configPath)
+		_, dbs, err := loadConfiguredDBs(configPath, opts.expandEnv())
 		if err != nil {
 			return nil, statusOutput{}, err
 		}
@@ -1229,6 +1242,10 @@ func newResetTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[resetInput, re
 			}
 		}
 
+		if opts.DisableOfflineReset {
+			return nil, resetOutput{}, errors.New("litestream_reset is disabled in standalone mode unless -allow-offline-reset is enabled")
+		}
+
 		if isManagedDBPath(opts, dbPath) {
 			return nil, resetOutput{}, fmt.Errorf("refusing to reset local state for actively managed database %q while replication is running", dbPath)
 		}
@@ -1240,7 +1257,7 @@ func newResetTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[resetInput, re
 		resolvedConfigPath, explicitConfig := resolveConfigPath(configPath)
 
 		var dbConfig *DBConfig
-		cfg, configErr := ReadConfigNoLog(resolvedConfigPath, true)
+		cfg, configErr := ReadConfigNoLog(resolvedConfigPath, opts.expandEnv())
 		if configErr != nil && (explicitConfig || !errors.Is(configErr, ErrConfigFileNotFound)) {
 			return nil, resetOutput{}, fmt.Errorf("cannot read config: %w", configErr)
 		}
