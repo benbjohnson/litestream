@@ -1496,7 +1496,7 @@ func NewReplicaFromConfig(c *ReplicaConfig, db *litestream.DB) (_ *litestream.Re
 		return nil, fmt.Errorf("unknown replica type in config: %q", c.ReplicaType())
 	}
 
-	r.DestinationID = replicaConfigDestinationID(c, r.Client)
+	r.SetDestinationID(replicaConfigDestinationID(c, r.Client))
 	r.Client.SetLogger(r.Logger())
 
 	return r, nil

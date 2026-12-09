@@ -72,6 +72,13 @@ func (c *faultScheduleClient) DeleteLTXFiles(ctx context.Context, a []*ltx.FileI
 	return c.ReplicaClient.DeleteLTXFiles(ctx, a)
 }
 
+func (c *faultScheduleClient) setHoldTXID(txid ltx.TXID) {
+	c.mu.Lock()
+	c.holdTXID = txid
+	c.held = nil
+	c.mu.Unlock()
+}
+
 func (c *faultScheduleClient) resetCounters() {
 	c.writes.Store(0)
 	c.deletes.Store(0)
@@ -344,11 +351,11 @@ func TestRecovery_Issue1682_LatePutAfterMetaLoss(t *testing.T) {
 	}
 
 	// Replicate base row.
-	baseClient := file.NewReplicaClient(oldReplicaDir)
+	lateClient := newFaultScheduleClient(oldReplicaDir, 0)
 	db1 := testingutil.NewDB(t, dbPath)
 	db1.MonitorInterval = 0
 	db1.ShutdownSyncTimeout = 0
-	db1.Replica = litestream.NewReplicaWithClient(db1, baseClient)
+	db1.Replica = litestream.NewReplicaWithClient(db1, lateClient)
 	db1.Replica.MonitorEnabled = false
 	if err := db1.Open(); err != nil {
 		t.Fatal(err)
@@ -364,8 +371,7 @@ func TestRecovery_Issue1682_LatePutAfterMetaLoss(t *testing.T) {
 	}
 
 	// Row A: upload times out while in flight.
-	lateClient := newFaultScheduleClient(oldReplicaDir, pos.TXID+1)
-	db1.Replica.Client = lateClient
+	lateClient.setHoldTXID(pos.TXID + 1)
 	if _, err := sqldb.ExecContext(ctx, `INSERT INTO t VALUES (2, 'A')`); err != nil {
 		t.Fatal(err)
 	}
@@ -810,11 +816,11 @@ func TestRecovery_RollbackWithPendingPut(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	baseClient := file.NewReplicaClient(replicaDir)
+	lateClient := newFaultScheduleClient(replicaDir, 0)
 	db1 := testingutil.NewDB(t, dbPath)
 	db1.MonitorInterval = 0
 	db1.ShutdownSyncTimeout = 0
-	db1.Replica = litestream.NewReplicaWithClient(db1, baseClient)
+	db1.Replica = litestream.NewReplicaWithClient(db1, lateClient)
 	db1.Replica.MonitorEnabled = false
 	if err := db1.Open(); err != nil {
 		t.Fatal(err)
@@ -832,8 +838,7 @@ func TestRecovery_RollbackWithPendingPut(t *testing.T) {
 	copyDir(t, db1.MetaPath(), savedMeta)
 
 	// Row A: TXID 2 upload times out while in flight (remote is still at TXID 1).
-	lateClient := newFaultScheduleClient(replicaDir, pos.TXID+1)
-	db1.Replica.Client = lateClient
+	lateClient.setHoldTXID(pos.TXID + 1)
 	if _, err := sqldb.ExecContext(ctx, `INSERT INTO t VALUES (2, 'A')`); err != nil {
 		t.Fatal(err)
 	}
@@ -934,9 +939,10 @@ func TestRecovery_InFlightRetentionDrainedByCutover(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Swap in pausing client (same physical path) and start EnforceRetentionByTXID.
-	db.Replica.Client = pausingClient
-	db.Close(ctx)
+	// Close and reopen with pausing client configured before Open().
+	if err := db.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
 	db = testingutil.NewDB(t, dbPath)
 	db.MonitorInterval = 0
 	db.ShutdownSyncTimeout = 0
@@ -1167,11 +1173,11 @@ func TestRecovery_V3UpgradeToV5AdmittedWhenNoLTX(t *testing.T) {
 	}
 }
 
-// TestRecovery_ClientSwappedUnderneathActiveBinding verifies that mutating
-// db.Replica.Client to a different destination underneath an already-verified
-// active binding immediately fences closed on the next operation with zero
-// mutations to either target.
-func TestRecovery_ClientSwappedUnderneathActiveBinding(t *testing.T) {
+// TestRecovery_ExternalClientMutationIgnoredAndRaceFree verifies that mutating
+// the exported db.Replica.Client field concurrently after DB.Open() causes zero
+// data races and cannot redirect an active DB away from its immutable
+// activeTarget.
+func TestRecovery_ExternalClientMutationIgnoredAndRaceFree(t *testing.T) {
 	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "db.sqlite")
 	oldDir := t.TempDir()
@@ -1201,18 +1207,41 @@ func TestRecovery_ClientSwappedUnderneathActiveBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Mutate db.Replica.Client to a different destination underneath the active binding.
+	// Concurrently mutate db.Replica.Client from another goroutine while
+	// SyncStatus and SyncAndWait run: must be 100% race-free and must NEVER
+	// write to swappedClient.
 	swappedClient := newFaultScheduleClient(swappedDir, 0)
-	db.Replica.Client = swappedClient
-	oldClient.resetCounters()
+	start := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		<-start
+		for range 500 {
+			db.Replica.Client = swappedClient
+			db.Replica.Client = oldClient
+		}
+		db.Replica.Client = swappedClient
+		close(done)
+	}()
+	close(start)
+
+	for range 10 {
+		if _, err := db.SyncStatus(ctx); err != nil {
+			t.Fatalf("SyncStatus() during concurrent Client mutation = %v", err)
+		}
+	}
+	<-done
 
 	if _, err := sqldb.ExecContext(ctx, `INSERT INTO t VALUES (2, 'v2')`); err != nil {
 		t.Fatal(err)
 	}
-
-	assertAllMutatorsFenced(t, ctx, db, nil, swappedClient)
-	if w, d := oldClient.writes.Load(), oldClient.deletes.Load(); w != 0 || d != 0 {
-		t.Fatalf("mutations reached old destination after swap: writes=%d deletes=%d", w, d)
+	if err := db.SyncAndWait(ctx); err != nil {
+		t.Fatalf("SyncAndWait() after external Client mutation = %v", err)
+	}
+	if w, d := swappedClient.writes.Load(), swappedClient.deletes.Load(); w != 0 || d != 0 {
+		t.Fatalf("external Client mutation redirected writes: writes=%d deletes=%d", w, d)
+	}
+	if got, want := restoreAndQueryRows(t, file.NewReplicaClient(oldDir)), []string{"1:v1", "2:v2"}; !slices.Equal(got, want) {
+		t.Fatalf("old bound destination rows = %v, want %v", got, want)
 	}
 }
 

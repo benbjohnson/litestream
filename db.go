@@ -93,6 +93,7 @@ type DB struct {
 	recoveryErr     *RecoveryRequiredError
 	cutoverMu       sync.Mutex
 	opGate          remoteOpGate
+	activeTarget    atomic.Pointer[replicaTarget]
 
 	// last file info for each level
 	maxLTXFileInfos struct {
@@ -478,8 +479,10 @@ func (db *DB) SetLogger(logger *slog.Logger) {
 	if db.compactor != nil {
 		db.compactor.setLogger(logger.With(LogKeySubsystem, LogSubsystemCompactor))
 	}
-	if db.Replica != nil && db.Replica.Client != nil {
-		db.Replica.Client.SetLogger(db.Replica.Logger())
+	if db.Replica != nil {
+		if client := db.Replica.client(); client != nil {
+			client.SetLogger(db.Replica.Logger())
+		}
 	}
 }
 
@@ -971,10 +974,11 @@ func (db *DB) Open() (err error) {
 		return fmt.Errorf("cannot remove tmp files: %w", err)
 	}
 
-	// Set the compactor client once before starting any goroutines.
+	// Snapshot the configured Replica client and destination into an immutable
+	// activeTarget before starting any goroutines.
 	db.compactor.VerifyCompaction = db.VerifyCompaction
 	db.compactor.RetentionEnabled = db.RetentionEnabled
-	db.compactor.setClient(db.Replica.Client)
+	db.initActiveTarget()
 
 	db.mu.Lock()
 	err = db.initLocal(db.ctx)
@@ -1068,6 +1072,7 @@ func (db *DB) Close(ctx context.Context) (err error) {
 	db.binding = nil
 	db.recoveryErr = nil
 	db.bindingMu.Unlock()
+	db.activeTarget.Store(nil)
 
 	if sqlDB != nil {
 		if e := sqlDB.Close(); e != nil && err == nil {

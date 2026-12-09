@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -289,26 +290,33 @@ func TestStore_OpenDefersReplicaRecovery(t *testing.T) {
 	s := litestream.NewStore([]*litestream.DB{db}, litestream.CompactionLevels{{Level: 0}})
 	s.CompactionMonitorEnabled = false
 	s.L0RetentionCheckInterval = 0
-	defer func() {
-		db.Replica.Client = client
-		require.NoError(t, s.Close(context.Background()))
-	}()
-
 	listCalls := 0
+	var failList atomic.Bool
+	failList.Store(true)
 	syncCtx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	db.Replica.Client = &mock.ReplicaClient{
-		LTXFilesFunc: func(ctx context.Context, _ int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
-			listCalls++
-			cancel()
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			default:
-				return nil, errors.New("recovery did not receive the sync context")
+		LTXFilesFunc: func(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+			if failList.Load() {
+				listCalls++
+				cancel()
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				default:
+					return nil, errors.New("recovery did not receive the sync context")
+				}
 			}
+			return client.LTXFiles(ctx, level, seek, useMetadata)
 		},
+		OpenLTXFileFunc:    client.OpenLTXFile,
+		WriteLTXFileFunc:   client.WriteLTXFile,
+		DeleteLTXFilesFunc: client.DeleteLTXFiles,
 	}
+	defer func() {
+		failList.Store(false)
+		require.NoError(t, s.Close(context.Background()))
+	}()
 	require.NoError(t, s.Open(t.Context()))
 	require.Zero(t, listCalls, "Open must not list remote LTX files")
 	require.Positive(t, db.PageSize(), "Open must attach to the local WAL")
@@ -318,7 +326,7 @@ func TestStore_OpenDefersReplicaRecovery(t *testing.T) {
 	_, err = s.CompactDB(t.Context(), db, s.SnapshotLevel())
 	require.ErrorIs(t, err, litestream.ErrDBNotReady)
 
-	db.Replica.Client = client
+	failList.Store(false)
 	require.NoError(t, db.Sync(t.Context()))
 	_, err = s.CompactDB(t.Context(), db, s.SnapshotLevel())
 	require.NoError(t, err)
@@ -478,11 +486,9 @@ func TestStore_CompactDB(t *testing.T) {
 	})
 
 	t.Run("SnapshotNoProgress", func(t *testing.T) {
-		db0, sqldb0 := testingutil.MustOpenDBs(t)
+		client := &snapshotCountingClient{ReplicaClient: testingutil.NewFileReplicaClient(t)}
+		db0, sqldb0 := testingutil.MustOpenDBsWithClient(t, client)
 		defer testingutil.MustCloseDBs(t, db0, sqldb0)
-
-		client := &snapshotCountingClient{ReplicaClient: db0.Replica.Client}
-		db0.Replica.Client = client
 
 		s := litestream.NewStore([]*litestream.DB{db0}, litestream.CompactionLevels{{Level: 0}})
 		s.SnapshotInterval = time.Nanosecond
@@ -1126,14 +1132,21 @@ func (c *slowSnapshotClient) WriteLTXFile(ctx context.Context, level int, minTXI
 }
 
 func TestStore_Close_StopsMonitorsBeforeClosingDBs(t *testing.T) {
-	db, sqldb := testingutil.MustOpenDBs(t)
-	defer testingutil.MustCloseDBs(t, db, sqldb)
+	db := testingutil.NewDB(t, filepath.Join(t.TempDir(), "db"))
+	db.MonitorInterval = 0
+	db.ShutdownSyncTimeout = 0
 	client := &slowSnapshotClient{
-		ReplicaClient: db.Replica.Client,
+		ReplicaClient: testingutil.NewFileReplicaClient(t),
 		started:       make(chan struct{}),
 		drained:       make(chan error, 1),
 	}
-	db.Replica.Client = client
+	db.Replica = litestream.NewReplicaWithClient(db, client)
+	db.Replica.MonitorEnabled = false
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	sqldb := testingutil.MustOpenSQLDB(t, db.Path())
+	defer testingutil.MustCloseDBs(t, db, sqldb)
 
 	if _, err := sqldb.ExecContext(t.Context(), `CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB);`); err != nil {
 		t.Fatal(err)

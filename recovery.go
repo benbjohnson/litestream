@@ -87,6 +87,17 @@ const (
 		"baseline to a newly allocated, exclusive destination."
 )
 
+// replicaTarget is an immutable snapshot of an opened DB's replica publication
+// target. Once created at DB.Open() or RecoverToNewDestination(), its fields
+// are never mutated; runtime reads use atomic.Pointer[replicaTarget] so
+// external writes to config-time exported fields cannot race with or redirect
+// an active writer.
+type replicaTarget struct {
+	client        ReplicaClient
+	destinationID string
+	bindingID     string
+}
+
 type replicaBinding struct {
 	Version              int      `json:"version"`
 	BindingID            string   `json:"binding_id"`
@@ -385,15 +396,42 @@ func (db *DB) isLegacyV3UpgradeDir() bool {
 	return true
 }
 
-func (db *DB) currentDestinationID() string {
-	if db.Replica == nil {
-		return ""
+func (db *DB) initActiveTarget() {
+	if db.Replica == nil || db.Replica.Client == nil {
+		return
 	}
-	db.Replica.mu.RLock()
-	explicit := db.Replica.DestinationID
 	client := db.Replica.Client
-	db.Replica.mu.RUnlock()
-	return replicaDestinationID(explicit, client)
+	dest := replicaDestinationID(db.Replica.DestinationID(), client)
+	db.activeTarget.Store(&replicaTarget{
+		client:        client,
+		destinationID: dest,
+	})
+	db.Replica.setActiveClient(client)
+	db.compactor.setClient(client)
+}
+
+func (db *DB) currentTarget() *replicaTarget {
+	if t := db.activeTarget.Load(); t != nil {
+		return t
+	}
+	if db.Replica == nil {
+		return nil
+	}
+	client := db.Replica.client()
+	if client == nil {
+		return nil
+	}
+	return &replicaTarget{
+		client:        client,
+		destinationID: replicaDestinationID(db.Replica.DestinationID(), client),
+	}
+}
+
+func (db *DB) currentDestinationID() string {
+	if t := db.currentTarget(); t != nil {
+		return t.destinationID
+	}
+	return ""
 }
 
 var errCorruptReplicaBinding = errors.New("corrupt replica binding")
@@ -792,10 +830,10 @@ func (db *DB) ensurePublicationAllowed(ctx context.Context) error {
 	return err
 }
 
-// admitPublicationClient atomically snapshots the bound Replica's client,
+// admitPublicationClient atomically loads the immutable active replica target,
 // verifies it against the active destination binding, and returns that exact
 // ReplicaClient instance so callers perform I/O on the exact client that passed
-// admission (preventing TOCTOU client swaps between check and I/O).
+// admission (preventing TOCTOU client swaps and external field-mutation races).
 func (db *DB) admitPublicationClient(ctx context.Context) (ReplicaClient, error) {
 	db.bindingMu.Lock()
 	defer db.bindingMu.Unlock()
@@ -803,42 +841,33 @@ func (db *DB) admitPublicationClient(ctx context.Context) (ReplicaClient, error)
 	if db.recoveryErr != nil {
 		return nil, db.recoveryErr
 	}
-	if db.Replica == nil {
-		return nil, nil
-	}
-	db.Replica.mu.RLock()
-	explicit := db.Replica.DestinationID
-	client := db.Replica.Client
-	db.Replica.mu.RUnlock()
-	if client == nil {
+	target := db.currentTarget()
+	if target == nil || target.client == nil {
 		return nil, nil
 	}
 
 	if db.bindingVerified {
-		// Guard against a caller mutating db.Replica.Client or DestinationID
-		// to a different destination underneath an already-verified binding.
-		if db.binding != nil && db.binding.Destination != "" {
-			if currentDest := replicaDestinationID(explicit, client); currentDest != "" && currentDest != db.binding.Destination {
-				_ = db.fenceRecoveryLocked(db.newRecoveryRequiredError(
-					fmt.Sprintf("replica destination %q changed underneath active binding %q", currentDest, db.binding.Destination),
-					currentDest,
-					0,
-					0,
-				))
-				return nil, db.recoveryErr
-			}
+		if db.binding != nil && db.binding.Destination != "" && target.destinationID != "" && target.destinationID != db.binding.Destination {
+			_ = db.fenceRecoveryLocked(db.newRecoveryRequiredError(
+				fmt.Sprintf("replica destination %q changed underneath active binding %q", target.destinationID, db.binding.Destination),
+				target.destinationID,
+				0,
+				0,
+			))
+			return nil, db.recoveryErr
 		}
-		return client, nil
+		return target.client, nil
 	}
 
-	if err := db.verifyReplicaBindingLocked(ctx, explicit, client); err != nil {
+	if err := db.verifyReplicaBindingLocked(ctx, target); err != nil {
 		return nil, err
 	}
-	return client, nil
+	return target.client, nil
 }
 
-func (db *DB) verifyReplicaBindingLocked(ctx context.Context, explicitDest string, client ReplicaClient) error {
-	currentDest := replicaDestinationID(explicitDest, client)
+func (db *DB) verifyReplicaBindingLocked(ctx context.Context, target *replicaTarget) error {
+	currentDest := target.destinationID
+	client := target.client
 
 	// Never grant publication/deletion authority before local SQLite
 	// initialization has attached to the database (so watermark checks in
@@ -1257,21 +1286,29 @@ func (db *DB) RecoverToNewDestination(ctx context.Context, opt RecoveryCutoverOp
 	db.replicaInitialized = false
 	db.mu.Unlock()
 
-	// Rebind replica and compactor to the new exclusive destination (safe now
-	// because opGate has drained all active remote operations and monitor is stopped).
+	// Publish a brand-new immutable replicaTarget via copy-on-write atomic
+	// pointer swap (safe now because opGate has drained all active remote
+	// operations and monitor is stopped). Never mutate the exported
+	// Replica.Client field in place while readers may exist.
+	newTarget := &replicaTarget{
+		client:        opt.Client,
+		destinationID: newDest,
+		bindingID:     newID,
+	}
 	if db.Replica == nil {
 		db.Replica = NewReplicaWithClient(db, opt.Client)
 		db.Replica.MonitorEnabled = false
 	} else {
 		db.Replica.mu.Lock()
-		db.Replica.Client = opt.Client
-		db.Replica.DestinationID = newDest
+		db.Replica.destinationID = newDest
 		db.Replica.pos = ltx.Pos{}
 		db.Replica.remoteL0Files = nil
 		db.Replica.posInvalid.Store(true)
 		db.Replica.mu.Unlock()
 	}
+	db.Replica.setActiveClient(opt.Client)
 	db.compactor.setClient(opt.Client)
+	db.activeTarget.Store(newTarget)
 
 	// Clear cached remote file infos AFTER swapping clients while opGate is
 	// drained so no stale L1 info from the old destination can remain cached.

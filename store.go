@@ -199,9 +199,11 @@ func (s *Store) Open(ctx context.Context) error {
 			default:
 			}
 
-			if db.Replica != nil && db.Replica.Client != nil {
-				if err := db.Replica.Client.Init(initCtx); err != nil {
-					return fmt.Errorf("initialize replica client for %q: %w", db.Path(), err)
+			if db.Replica != nil {
+				if client := db.Replica.client(); client != nil {
+					if err := client.Init(initCtx); err != nil {
+						return fmt.Errorf("initialize replica client for %q: %w", db.Path(), err)
+					}
 				}
 			}
 			return nil

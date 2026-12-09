@@ -201,6 +201,9 @@ func TestReplica_UploadLTXFile_OpenErrorReturnsLTXError(t *testing.T) {
 	t.Run("MissingFile", func(t *testing.T) {
 		db := NewDB(filepath.Join(t.TempDir(), "test.db"))
 		r := NewReplicaWithClient(db, &followTestReplicaClient{})
+		db.Replica = r
+		db.initActiveTarget()
+		db.bindingVerified = true
 
 		err := r.uploadLTXFile(context.Background(), 0, 1, 1)
 		if err == nil {
@@ -220,6 +223,9 @@ func TestReplica_UploadLTXFile_OpenErrorReturnsLTXError(t *testing.T) {
 		dir := t.TempDir()
 		db := NewDB(filepath.Join(dir, "test.db"))
 		r := NewReplicaWithClient(db, &followTestReplicaClient{})
+		db.Replica = r
+		db.initActiveTarget()
+		db.bindingVerified = true
 
 		ltxDir := db.LTXLevelDir(0)
 		if err := os.MkdirAll(ltxDir, 0o755); err != nil {

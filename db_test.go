@@ -753,11 +753,9 @@ func TestDB_SnapshotExcludesUnsyncedWALFrames(t *testing.T) {
 }
 
 func TestDB_SnapshotAlwaysWrites(t *testing.T) {
-	db, sqldb := testingutil.MustOpenDBs(t)
+	client := &snapshotCountingClient{ReplicaClient: testingutil.NewFileReplicaClient(t)}
+	db, sqldb := testingutil.MustOpenDBsWithClient(t, client)
 	defer testingutil.MustCloseDBs(t, db, sqldb)
-
-	client := &snapshotCountingClient{ReplicaClient: db.Replica.Client}
-	db.Replica.Client = client
 
 	if _, err := sqldb.ExecContext(t.Context(), `CREATE TABLE t (id INT);`); err != nil {
 		t.Fatal(err)

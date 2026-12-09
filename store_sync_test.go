@@ -16,25 +16,22 @@ import (
 )
 
 func TestStore_SyncDB_ConcurrentCapture(t *testing.T) {
-	db, sqlDB := testingutil.MustOpenDBs(t)
-	defer testingutil.MustCloseDBs(t, db, sqlDB)
 	ctx := t.Context()
-	_, err := sqlDB.ExecContext(ctx, "CREATE TABLE sync_target (value INTEGER)")
-	require.NoError(t, err)
-	require.NoError(t, db.SyncAndWait(ctx))
-	_, err = sqlDB.ExecContext(ctx, "INSERT INTO sync_target VALUES (1)")
-	require.NoError(t, err)
+	dbPath := t.TempDir() + "/db"
+	sqlDB := testingutil.MustOpenSQLDB(t, dbPath)
+	defer testingutil.MustCloseSQLDB(t, sqlDB)
+
+	baseClient := testingutil.NewFileReplicaClient(t)
+	var intercept bool
 	var uploadedThrough ltx.TXID
-	client := db.Replica.Client
-	if p, ok := client.(interface{ Path() string }); ok {
-		db.Replica.DestinationID = "file:" + p.Path()
-	}
-	db.Replica.Client = &mock.ReplicaClient{
-		LTXFilesFunc:    client.LTXFiles,
-		OpenLTXFileFunc: client.OpenLTXFile,
+	db := testingutil.NewDB(t, dbPath)
+	db.MonitorInterval = 0
+	db.Replica = litestream.NewReplicaWithClient(db, &mock.ReplicaClient{
+		LTXFilesFunc:    baseClient.LTXFiles,
+		OpenLTXFileFunc: baseClient.OpenLTXFile,
 		WriteLTXFileFunc: func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, reader io.Reader) (*ltx.FileInfo, error) {
-			info, err := client.WriteLTXFile(ctx, level, minTXID, maxTXID, reader)
-			if err != nil || uploadedThrough != 0 {
+			info, err := baseClient.WriteLTXFile(ctx, level, minTXID, maxTXID, reader)
+			if err != nil || !intercept || uploadedThrough != 0 {
 				return info, err
 			}
 			uploadedThrough = maxTXID
@@ -46,7 +43,17 @@ func TestStore_SyncDB_ConcurrentCapture(t *testing.T) {
 			}
 			return info, nil
 		},
-	}
+	})
+	db.Replica.MonitorEnabled = false
+	require.NoError(t, db.Open())
+	defer testingutil.MustCloseDB(t, db)
+
+	_, err := sqlDB.ExecContext(ctx, "CREATE TABLE sync_target (value INTEGER)")
+	require.NoError(t, err)
+	require.NoError(t, db.SyncAndWait(ctx))
+	_, err = sqlDB.ExecContext(ctx, "INSERT INTO sync_target VALUES (1)")
+	require.NoError(t, err)
+	intercept = true
 	store := litestream.NewStore([]*litestream.DB{db}, litestream.CompactionLevels{{Level: 0}})
 	result, err := store.SyncDB(ctx, db.Path(), true)
 	require.NoError(t, err)

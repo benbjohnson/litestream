@@ -4754,27 +4754,27 @@ func TestReplicaConfigDestinationID_S3CanonicalAndEndpoints(t *testing.T) {
 	// Distinct endpoints via URL query must produce distinct destination IDs.
 	rOne := newReplica(t, "      url: s3://round4/db?endpoint=https://one.example\n")
 	rTwo := newReplica(t, "      url: s3://round4/db?endpoint=https://two.example\n")
-	if rOne.DestinationID == rTwo.DestinationID {
-		t.Fatalf("distinct endpoints aliased to same DestinationID %q", rOne.DestinationID)
+	if rOne.DestinationID() == rTwo.DestinationID() {
+		t.Fatalf("distinct endpoints aliased to same DestinationID %q", rOne.DestinationID())
 	}
-	if rOne.DestinationID != "s3://one.example/round4/db" || rTwo.DestinationID != "s3://two.example/round4/db" {
-		t.Fatalf("unexpected endpoint IDs: %q, %q", rOne.DestinationID, rTwo.DestinationID)
+	if rOne.DestinationID() != "s3://one.example/round4/db" || rTwo.DestinationID() != "s3://two.example/round4/db" {
+		t.Fatalf("unexpected endpoint IDs: %q, %q", rOne.DestinationID(), rTwo.DestinationID())
 	}
 
 	// Provider hostname alias and short s3:// URL must share canonical authority so parent/child overlap is detected.
 	rParent := newReplica(t, "      url: s3://round4.s3.amazonaws.com/p\n")
 	rChild := newReplica(t, "      url: s3://round4/p/child\n")
-	if rParent.DestinationID != "s3://round4/p" || rChild.DestinationID != "s3://round4/p/child" {
-		t.Fatalf("unexpected canonical S3 IDs: parent=%q child=%q", rParent.DestinationID, rChild.DestinationID)
+	if rParent.DestinationID() != "s3://round4/p" || rChild.DestinationID() != "s3://round4/p/child" {
+		t.Fatalf("unexpected canonical S3 IDs: parent=%q child=%q", rParent.DestinationID(), rChild.DestinationID())
 	}
 
 	// Same endpoint host with different routing base paths must produce distinct destination IDs.
 	rTenantA := newReplica(t, "      type: s3\n      bucket: round5\n      path: db\n      endpoint: http://127.0.0.1:9000/tenant-a\n")
 	rTenantB := newReplica(t, "      type: s3\n      bucket: round5\n      path: db\n      endpoint: http://127.0.0.1:9000/tenant-b\n")
-	if rTenantA.DestinationID == rTenantB.DestinationID {
-		t.Fatalf("distinct endpoint base paths aliased to same DestinationID %q", rTenantA.DestinationID)
+	if rTenantA.DestinationID() == rTenantB.DestinationID() {
+		t.Fatalf("distinct endpoint base paths aliased to same DestinationID %q", rTenantA.DestinationID())
 	}
-	if rTenantA.DestinationID != "s3://127.0.0.1:9000/tenant-a/round5/db" || rTenantB.DestinationID != "s3://127.0.0.1:9000/tenant-b/round5/db" {
-		t.Fatalf("unexpected endpoint base-path IDs: %q, %q", rTenantA.DestinationID, rTenantB.DestinationID)
+	if rTenantA.DestinationID() != "s3://127.0.0.1:9000/tenant-a/round5/db" || rTenantB.DestinationID() != "s3://127.0.0.1:9000/tenant-b/round5/db" {
+		t.Fatalf("unexpected endpoint base-path IDs: %q, %q", rTenantA.DestinationID(), rTenantB.DestinationID())
 	}
 }

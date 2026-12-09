@@ -56,16 +56,20 @@ type Replica struct {
 	wg     sync.WaitGroup
 	cancel func()
 
-	// Client used to connect to the remote replica.
-	// Must be configured before DB.Open() and must not be mutated concurrently
-	// while the DB is open; use DB.RecoverToNewDestination for cutover.
+	// Client used to configure the remote replica before DB.Open().
+	// After DB.Open(), DB and Replica operate on an immutable snapshot of this
+	// client; mutating Client after Open() does not affect an open DB. Use
+	// DB.RecoverToNewDestination to switch destinations safely.
 	Client ReplicaClient
 
-	// DestinationID optionally records a stable, normalized locator for the
+	// activeClient holds the lock-free immutable client reference published at
+	// NewReplicaWithClient, DB.Open(), or DB.RecoverToNewDestination().
+	activeClient atomic.Pointer[ReplicaClient]
+
+	// destinationID optionally records a stable, normalized locator for the
 	// remote destination (e.g. s3://bucket/path or file:/path) used in the
-	// local replica binding. If empty, it is derived from Client.
-	// Must not be mutated concurrently while the DB is open.
-	DestinationID string
+	// local replica binding. Configured via SetDestinationID before DB.Open().
+	destinationID string
 
 	// Time between syncs with the shadow WAL.
 	SyncInterval time.Duration
@@ -102,7 +106,39 @@ func NewReplica(db *DB) *Replica {
 func NewReplicaWithClient(db *DB, client ReplicaClient) *Replica {
 	r := NewReplica(db)
 	r.Client = client
+	r.setActiveClient(client)
 	return r
+}
+
+// SetDestinationID configures an explicit normalized destination identifier
+// before DB.Open().
+func (r *Replica) SetDestinationID(id string) {
+	r.mu.Lock()
+	r.destinationID = id
+	r.mu.Unlock()
+}
+
+// DestinationID returns the configured destination identifier, if set.
+func (r *Replica) DestinationID() string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.destinationID
+}
+
+func (r *Replica) setActiveClient(client ReplicaClient) {
+	if client == nil {
+		r.activeClient.Store(nil)
+		return
+	}
+	c := client
+	r.activeClient.Store(&c)
+}
+
+func (r *Replica) client() ReplicaClient {
+	if p := r.activeClient.Load(); p != nil {
+		return *p
+	}
+	return r.Client
 }
 
 // Logger returns the DB sub-logger for this replica.
@@ -119,12 +155,6 @@ func (r *Replica) Logger() *slog.Logger {
 
 // DB returns a reference to the database the replica is attached to, if any.
 func (r *Replica) DB() *DB { return r.db }
-
-func (r *Replica) client() ReplicaClient {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.Client
-}
 
 // Starts replicating in a background goroutine.
 func (r *Replica) Start(ctx context.Context) error {
@@ -336,7 +366,7 @@ func (r *Replica) admitPublicationClient(ctx context.Context) (ReplicaClient, er
 	if r.db.Replica != r {
 		return nil, &RecoveryRequiredError{
 			Reason:      "replica is not the bound replica for this database",
-			Destination: replicaDestinationID(r.DestinationID, r.client()),
+			Destination: replicaDestinationID(r.DestinationID(), r.client()),
 			Hint:        defaultRecoveryHint,
 		}
 	}

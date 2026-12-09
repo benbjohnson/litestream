@@ -18,19 +18,6 @@ import (
 
 func TestDB_Close_SyncRetry(t *testing.T) {
 	t.Run("SucceedsAfterTransientFailure", func(t *testing.T) {
-		db, sqldb := testingutil.MustOpenDBs(t)
-
-		// Write some data to create LTX files
-		if _, err := sqldb.Exec(`CREATE TABLE t (x)`); err != nil {
-			t.Fatal(err)
-		}
-		if err := db.Sync(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		if err := sqldb.Close(); err != nil {
-			t.Fatal(err)
-		}
-
 		// Create mock client that fails first 2 times, succeeds on 3rd
 		var attempts atomic.Int32
 		client := &mock.ReplicaClient{
@@ -48,7 +35,19 @@ func TestDB_Close_SyncRetry(t *testing.T) {
 			},
 		}
 
-		db.Replica = litestream.NewReplicaWithClient(db, client)
+		db, sqldb := testingutil.MustOpenDBsWithClient(t, client)
+
+		// Write some data to create LTX files
+		if _, err := sqldb.Exec(`CREATE TABLE t (x)`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if err := sqldb.Close(); err != nil {
+			t.Fatal(err)
+		}
+
 		db.ShutdownSyncTimeout = 5 * time.Second
 		db.ShutdownSyncInterval = 50 * time.Millisecond
 
@@ -62,19 +61,6 @@ func TestDB_Close_SyncRetry(t *testing.T) {
 	})
 
 	t.Run("FailsAfterTimeout", func(t *testing.T) {
-		db, sqldb := testingutil.MustOpenDBs(t)
-
-		// Write some data
-		if _, err := sqldb.Exec(`CREATE TABLE t (x)`); err != nil {
-			t.Fatal(err)
-		}
-		if err := db.Sync(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		if err := sqldb.Close(); err != nil {
-			t.Fatal(err)
-		}
-
 		// Create mock client that always fails
 		var attempts atomic.Int32
 		client := &mock.ReplicaClient{
@@ -87,7 +73,19 @@ func TestDB_Close_SyncRetry(t *testing.T) {
 			},
 		}
 
-		db.Replica = litestream.NewReplicaWithClient(db, client)
+		db, sqldb := testingutil.MustOpenDBsWithClient(t, client)
+
+		// Write some data
+		if _, err := sqldb.Exec(`CREATE TABLE t (x)`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if err := sqldb.Close(); err != nil {
+			t.Fatal(err)
+		}
+
 		db.ShutdownSyncTimeout = 300 * time.Millisecond
 		db.ShutdownSyncInterval = 50 * time.Millisecond
 
@@ -106,7 +104,17 @@ func TestDB_Close_SyncRetry(t *testing.T) {
 	})
 
 	t.Run("RespectsContextCancellation", func(t *testing.T) {
-		db, sqldb := testingutil.MustOpenDBs(t)
+		// Create mock client that always fails
+		client := &mock.ReplicaClient{
+			LTXFilesFunc: func(_ context.Context, _ int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
+				return ltx.NewFileInfoSliceIterator(nil), nil
+			},
+			WriteLTXFileFunc: func(_ context.Context, _ int, _, _ ltx.TXID, _ io.Reader) (*ltx.FileInfo, error) {
+				return nil, errors.New("error")
+			},
+		}
+
+		db, sqldb := testingutil.MustOpenDBsWithClient(t, client)
 
 		// Write some data
 		if _, err := sqldb.Exec(`CREATE TABLE t (x)`); err != nil {
@@ -119,17 +127,6 @@ func TestDB_Close_SyncRetry(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Create mock client that always fails
-		client := &mock.ReplicaClient{
-			LTXFilesFunc: func(_ context.Context, _ int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
-				return ltx.NewFileInfoSliceIterator(nil), nil
-			},
-			WriteLTXFileFunc: func(_ context.Context, _ int, _, _ ltx.TXID, _ io.Reader) (*ltx.FileInfo, error) {
-				return nil, errors.New("error")
-			},
-		}
-
-		db.Replica = litestream.NewReplicaWithClient(db, client)
 		db.ShutdownSyncTimeout = 10 * time.Second
 		db.ShutdownSyncInterval = 50 * time.Millisecond
 
@@ -148,19 +145,6 @@ func TestDB_Close_SyncRetry(t *testing.T) {
 	})
 
 	t.Run("ZeroTimeoutNoRetry", func(t *testing.T) {
-		db, sqldb := testingutil.MustOpenDBs(t)
-
-		// Write some data
-		if _, err := sqldb.Exec(`CREATE TABLE t (x)`); err != nil {
-			t.Fatal(err)
-		}
-		if err := db.Sync(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		if err := sqldb.Close(); err != nil {
-			t.Fatal(err)
-		}
-
 		// Create mock client that always fails
 		var attempts atomic.Int32
 		client := &mock.ReplicaClient{
@@ -173,7 +157,19 @@ func TestDB_Close_SyncRetry(t *testing.T) {
 			},
 		}
 
-		db.Replica = litestream.NewReplicaWithClient(db, client)
+		db, sqldb := testingutil.MustOpenDBsWithClient(t, client)
+
+		// Write some data
+		if _, err := sqldb.Exec(`CREATE TABLE t (x)`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if err := sqldb.Close(); err != nil {
+			t.Fatal(err)
+		}
+
 		db.ShutdownSyncTimeout = 0 // Disable retries
 		db.ShutdownSyncInterval = 50 * time.Millisecond
 
@@ -196,19 +192,6 @@ func TestDB_Close_SyncRetry(t *testing.T) {
 	})
 
 	t.Run("SuccessFirstAttempt", func(t *testing.T) {
-		db, sqldb := testingutil.MustOpenDBs(t)
-
-		// Write some data
-		if _, err := sqldb.Exec(`CREATE TABLE t (x)`); err != nil {
-			t.Fatal(err)
-		}
-		if err := db.Sync(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		if err := sqldb.Close(); err != nil {
-			t.Fatal(err)
-		}
-
 		// Create mock client that succeeds immediately
 		var attempts atomic.Int32
 		client := &mock.ReplicaClient{
@@ -223,7 +206,19 @@ func TestDB_Close_SyncRetry(t *testing.T) {
 			},
 		}
 
-		db.Replica = litestream.NewReplicaWithClient(db, client)
+		db, sqldb := testingutil.MustOpenDBsWithClient(t, client)
+
+		// Write some data
+		if _, err := sqldb.Exec(`CREATE TABLE t (x)`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if err := sqldb.Close(); err != nil {
+			t.Fatal(err)
+		}
+
 		db.ShutdownSyncTimeout = 5 * time.Second
 		db.ShutdownSyncInterval = 50 * time.Millisecond
 
@@ -238,19 +233,6 @@ func TestDB_Close_SyncRetry(t *testing.T) {
 	})
 
 	t.Run("DoneChannelInterruptsRetryLoop", func(t *testing.T) {
-		db, sqldb := testingutil.MustOpenDBs(t)
-
-		// Write some data
-		if _, err := sqldb.Exec(`CREATE TABLE t (x)`); err != nil {
-			t.Fatal(err)
-		}
-		if err := db.Sync(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		if err := sqldb.Close(); err != nil {
-			t.Fatal(err)
-		}
-
 		// Create mock client that always fails
 		var attempts atomic.Int32
 		client := &mock.ReplicaClient{
@@ -263,7 +245,19 @@ func TestDB_Close_SyncRetry(t *testing.T) {
 			},
 		}
 
-		db.Replica = litestream.NewReplicaWithClient(db, client)
+		db, sqldb := testingutil.MustOpenDBsWithClient(t, client)
+
+		// Write some data
+		if _, err := sqldb.Exec(`CREATE TABLE t (x)`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if err := sqldb.Close(); err != nil {
+			t.Fatal(err)
+		}
+
 		db.ShutdownSyncTimeout = 10 * time.Second
 		db.ShutdownSyncInterval = 50 * time.Millisecond
 
@@ -299,19 +293,6 @@ func TestDB_Close_SyncRetry(t *testing.T) {
 	})
 
 	t.Run("AlreadyClosedDoneSkipsSync", func(t *testing.T) {
-		db, sqldb := testingutil.MustOpenDBs(t)
-
-		// Write some data
-		if _, err := sqldb.Exec(`CREATE TABLE t (x)`); err != nil {
-			t.Fatal(err)
-		}
-		if err := db.Sync(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		if err := sqldb.Close(); err != nil {
-			t.Fatal(err)
-		}
-
 		// Create mock client that always fails
 		var attempts atomic.Int32
 		client := &mock.ReplicaClient{
@@ -324,7 +305,19 @@ func TestDB_Close_SyncRetry(t *testing.T) {
 			},
 		}
 
-		db.Replica = litestream.NewReplicaWithClient(db, client)
+		db, sqldb := testingutil.MustOpenDBsWithClient(t, client)
+
+		// Write some data
+		if _, err := sqldb.Exec(`CREATE TABLE t (x)`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if err := sqldb.Close(); err != nil {
+			t.Fatal(err)
+		}
+
 		db.ShutdownSyncTimeout = 10 * time.Second
 		db.ShutdownSyncInterval = 50 * time.Millisecond
 
@@ -357,19 +350,6 @@ func TestDB_Close_SyncRetry(t *testing.T) {
 	})
 
 	t.Run("NilDoneBehavesLikeClose", func(t *testing.T) {
-		db, sqldb := testingutil.MustOpenDBs(t)
-
-		// Write some data
-		if _, err := sqldb.Exec(`CREATE TABLE t (x)`); err != nil {
-			t.Fatal(err)
-		}
-		if err := db.Sync(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		if err := sqldb.Close(); err != nil {
-			t.Fatal(err)
-		}
-
 		// Create mock client that succeeds immediately
 		var attempts atomic.Int32
 		client := &mock.ReplicaClient{
@@ -383,7 +363,19 @@ func TestDB_Close_SyncRetry(t *testing.T) {
 			},
 		}
 
-		db.Replica = litestream.NewReplicaWithClient(db, client)
+		db, sqldb := testingutil.MustOpenDBsWithClient(t, client)
+
+		// Write some data
+		if _, err := sqldb.Exec(`CREATE TABLE t (x)`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if err := sqldb.Close(); err != nil {
+			t.Fatal(err)
+		}
+
 		db.ShutdownSyncTimeout = 5 * time.Second
 		db.ShutdownSyncInterval = 50 * time.Millisecond
 
