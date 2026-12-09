@@ -19,6 +19,7 @@ import (
 func TestStore_MonitorCompactionRetriesBusyDB(t *testing.T) {
 	db := NewDB(filepath.Join(t.TempDir(), "db"))
 	db.opened = true
+	db.startupVerified = true
 	db.pageSize = 4096
 	db.maxLTXFileInfos.m[0] = &ltx.FileInfo{}
 	db.maxLTXFileInfos.m[1] = &ltx.FileInfo{}
@@ -89,6 +90,7 @@ func TestStore_MonitorCompactionLevelBusyRetries(t *testing.T) {
 		s.Logger = slog.New(slog.NewTextHandler(io.Discard, opts))
 		for _, db := range []*DB{busy, ready} {
 			db.opened = true
+			db.startupVerified = true
 			db.pageSize = 4096
 			db.maxLTXFileInfos.m[0] = &ltx.FileInfo{}
 			db.maxLTXFileInfos.m[1] = &ltx.FileInfo{}
