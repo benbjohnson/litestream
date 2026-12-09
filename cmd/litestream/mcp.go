@@ -53,6 +53,14 @@ type MCPOptions struct {
 	// verify exclusive database ownership (e.g. standalone mode).
 	DisableOfflineReset bool
 
+	// SocketPath pins the Unix control socket used by daemon control tools.
+	// When empty, daemon control tools are not registered.
+	SocketPath string
+
+	// AllowDaemonMutations enables mutating daemon control tools (sync, start,
+	// stop, register, unregister). Defaults to false (read-only list/info only).
+	AllowDaemonMutations bool
+
 	// ManagedDBPaths returns database paths currently managed by an active
 	// Litestream daemon in this process. When set, MCP refuses to restore over
 	// or reset an actively managed database.
@@ -132,6 +140,7 @@ func NewMCPWithOptions(ctx context.Context, opts MCPOptions) (*MCPServer, error)
 	mcp.AddTool(mcpServer, statusTool, statusHandler)
 	resetTool, resetHandler := newResetTool(opts)
 	mcp.AddTool(mcpServer, resetTool, resetHandler)
+	registerDaemonTools(mcpServer, opts)
 
 	handler, err := newMCPHandler(mcpServer, opts)
 	if err != nil {

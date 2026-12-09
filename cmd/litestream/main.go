@@ -290,6 +290,7 @@ type Config struct {
 	MCPAuthToken                  string `yaml:"mcp-auth-token"`
 	MCPAllowUnauthenticatedRemote bool   `yaml:"mcp-allow-unauthenticated-remote"`
 	MCPAllowedRestoreDir          string `yaml:"mcp-allowed-restore-dir"`
+	MCPAllowDaemonMutations       bool   `yaml:"mcp-allow-daemon-mutations"`
 
 	// Shutdown sync retry settings
 	ShutdownTimeout      time.Duration  `yaml:"-"`
