@@ -388,7 +388,7 @@ func (r *Replica) calcPos(ctx context.Context) (pos ltx.Pos, l0Files []ltx.FileI
 		seekTXID = l1Info.MaxTXID + 1
 	}
 
-	itr, err := r.Client.LTXFiles(ctx, 0, seekTXID, false)
+	itr, err := r.client().LTXFiles(ctx, 0, seekTXID, false)
 	if err != nil {
 		return pos, nil, fmt.Errorf("l0 ltx files: %w", err)
 	}
@@ -454,7 +454,7 @@ func (r *Replica) InvalidatePos() {
 // Returns nil if no files exist for the level.
 func (r *Replica) MaxLTXFileInfo(ctx context.Context, level int) (info ltx.FileInfo, err error) {
 	// Normal operation - use fast timestamps
-	itr, err := r.Client.LTXFiles(ctx, level, 0, false)
+	itr, err := r.client().LTXFiles(ctx, level, 0, false)
 	if err != nil {
 		return info, err
 	}
@@ -699,7 +699,7 @@ func (r *Replica) CreatedAt(ctx context.Context) (time.Time, error) {
 	var min time.Time
 
 	// Normal operation - use fast timestamps
-	itr, err := r.Client.LTXFiles(ctx, 0, 0, false)
+	itr, err := r.client().LTXFiles(ctx, 0, 0, false)
 	if err != nil {
 		return min, err
 	}
@@ -749,7 +749,7 @@ func (r *Replica) CalcRestoreTarget(ctx context.Context, opt RestoreOptions) (up
 	}
 
 	// Also check v0.3.x time bounds if client supports it.
-	if client, ok := r.Client.(ReplicaClientV3); ok {
+	if client, ok := r.client().(ReplicaClientV3); ok {
 		v3CreatedAt, v3UpdatedAt, err := r.TimeBoundsV3(ctx, client)
 		if err != nil {
 			return time.Time{}, fmt.Errorf("v0.3.x time bounds: %w", err)
@@ -2474,7 +2474,7 @@ type ValidationError struct {
 // ValidateLevel checks LTX files at the given level are sorted and contiguous.
 // Returns a slice of validation errors (empty if valid).
 func (r *Replica) ValidateLevel(ctx context.Context, level int) ([]ValidationError, error) {
-	itr, err := r.Client.LTXFiles(ctx, level, 0, false)
+	itr, err := r.client().LTXFiles(ctx, level, 0, false)
 	if err != nil {
 		return nil, fmt.Errorf("fetch ltx files: %w", err)
 	}

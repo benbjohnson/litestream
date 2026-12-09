@@ -758,9 +758,22 @@ func (db *DB) ensurePublicationAllowed(ctx context.Context) error {
 		return db.recoveryErr
 	}
 	if db.bindingVerified {
+		// Guard against a caller mutating db.Replica.Client or DestinationID
+		// to a different destination underneath an already-verified binding.
+		if db.binding != nil && db.binding.Destination != "" {
+			if currentDest := db.currentDestinationID(); currentDest != "" && currentDest != db.binding.Destination {
+				_ = db.fenceRecoveryLocked(db.newRecoveryRequiredError(
+					fmt.Sprintf("replica destination %q changed underneath active binding %q", currentDest, db.binding.Destination),
+					currentDest,
+					0,
+					0,
+				))
+				return db.recoveryErr
+			}
+		}
 		return nil
 	}
-	if db.Replica == nil || db.Replica.Client == nil {
+	if db.Replica == nil || db.Replica.client() == nil {
 		return nil
 	}
 

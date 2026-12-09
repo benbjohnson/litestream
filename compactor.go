@@ -284,11 +284,11 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, e
 			}
 		}
 
-		f, err := c.client.OpenLTXFile(ctx, info.Level, info.MinTXID, info.MaxTXID, 0, 0)
+		f, err := client.OpenLTXFile(ctx, info.Level, info.MinTXID, info.MaxTXID, 0, 0)
 		if err != nil {
 			return nil, fmt.Errorf("open ltx file: %w", err)
 		}
-		rdrs = append(rdrs, internal.NewResumableReader(ctx, c.client, info.Level, info.MinTXID, info.MaxTXID, info.Size, f, c.logger))
+		rdrs = append(rdrs, internal.NewResumableReader(ctx, client, info.Level, info.MinTXID, info.MaxTXID, info.Size, f, c.logger))
 	}
 	if err := itr.Close(); err != nil {
 		return nil, fmt.Errorf("close source iterator: %w", err)
@@ -413,7 +413,7 @@ func copyLTXWithoutChecksums(w io.Writer, r io.Reader) (err error) {
 // contiguous TXID ranges (prevMaxTXID + 1 == currMinTXID for consecutive files).
 // Returns an error describing any gaps or overlaps found.
 func (c *Compactor) VerifyLevelConsistency(ctx context.Context, level int) error {
-	itr, err := c.client.LTXFiles(ctx, level, 0, false)
+	itr, err := c.getClient().LTXFiles(ctx, level, 0, false)
 	if err != nil {
 		return fmt.Errorf("fetch ltx files: %w", err)
 	}

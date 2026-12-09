@@ -3305,7 +3305,7 @@ func (db *DB) Snapshot(ctx context.Context) (*ltx.FileInfo, error) {
 	if err := db.ensurePublicationAllowed(ctx); err != nil {
 		return nil, err
 	}
-	client := db.Replica.Client
+	client := db.Replica.client()
 	pos, r, err := db.SnapshotReader(ctx)
 	if err != nil {
 		return nil, err
@@ -3339,7 +3339,7 @@ func (db *DB) EnforceSnapshotRetention(ctx context.Context, timestamp time.Time)
 	if err := db.ensurePublicationAllowed(ctx); err != nil {
 		return 0, err
 	}
-	client := db.Replica.Client
+	client := db.Replica.client()
 	db.Logger.Debug("enforcing snapshot retention", "timestamp", timestamp)
 
 	// Normal operation - use fast timestamps
@@ -3466,7 +3466,7 @@ func (db *DB) enforceL0Retention(ctx context.Context, force bool) (err error) {
 	}
 
 	threshold := now.Add(-db.L0Retention)
-	client := db.Replica.Client
+	client := db.Replica.client()
 	itr, err := client.LTXFiles(ctx, 0, 0, false)
 	if err != nil {
 		return fmt.Errorf("fetch l0 files: %w", err)

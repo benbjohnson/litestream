@@ -1167,6 +1167,55 @@ func TestRecovery_V3UpgradeToV5AdmittedWhenNoLTX(t *testing.T) {
 	}
 }
 
+// TestRecovery_ClientSwappedUnderneathActiveBinding verifies that mutating
+// db.Replica.Client to a different destination underneath an already-verified
+// active binding immediately fences closed on the next operation with zero
+// mutations to either target.
+func TestRecovery_ClientSwappedUnderneathActiveBinding(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "db.sqlite")
+	oldDir := t.TempDir()
+	swappedDir := t.TempDir()
+
+	sqldb := testingutil.MustOpenSQLDB(t, dbPath)
+	defer testingutil.MustCloseSQLDB(t, sqldb)
+	if _, err := sqldb.ExecContext(ctx, `CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqldb.ExecContext(ctx, `INSERT INTO t VALUES (1, 'v1')`); err != nil {
+		t.Fatal(err)
+	}
+
+	oldClient := newFaultScheduleClient(oldDir, 0)
+	db := testingutil.NewDB(t, dbPath)
+	db.MonitorInterval = 0
+	db.ShutdownSyncTimeout = 0
+	db.Replica = litestream.NewReplicaWithClient(db, oldClient)
+	db.Replica.MonitorEnabled = false
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close(ctx) }()
+
+	if err := db.SyncAndWait(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mutate db.Replica.Client to a different destination underneath the active binding.
+	swappedClient := newFaultScheduleClient(swappedDir, 0)
+	db.Replica.Client = swappedClient
+	oldClient.resetCounters()
+
+	if _, err := sqldb.ExecContext(ctx, `INSERT INTO t VALUES (2, 'v2')`); err != nil {
+		t.Fatal(err)
+	}
+
+	assertAllMutatorsFenced(t, ctx, db, nil, swappedClient)
+	if w, d := oldClient.writes.Load(), oldClient.deletes.Load(); w != 0 || d != 0 {
+		t.Fatalf("mutations reached old destination after swap: writes=%d deletes=%d", w, d)
+	}
+}
+
 type substitutingClient struct {
 	*file.ReplicaClient
 	substitute []byte
