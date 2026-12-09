@@ -28,10 +28,10 @@ jobs:
       CC:     ${{ matrix.cc }}
 
     steps:
-      - uses: actions/checkout@v2
-      - uses: actions/setup-go@v2
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
         with:
-          go-version: '1.21'
+          go-version: '1.25'
 
       - id: release
         uses: bruceadams/get-release@v1.2.2

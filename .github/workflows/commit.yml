@@ -5,11 +5,11 @@ jobs:
     name: Build & Unit Test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v2
-      - uses: actions/setup-go@v2
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
         with:
-          go-version: '1.21'
-      - uses: actions/cache@v2
+          go-version: '1.25'
+      - uses: actions/cache@v4
         with:
           path: ~/go/pkg/mod
           key: ${{ inputs.os }}-go-${{ hashFiles('**/go.sum') }}

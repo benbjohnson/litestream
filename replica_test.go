@@ -5,8 +5,11 @@ import (
 	"context"
 	"io"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
+	"filippo.io/age"
 	"github.com/benbjohnson/litestream"
 	"github.com/benbjohnson/litestream/file"
 	"github.com/benbjohnson/litestream/mock"
@@ -141,4 +144,166 @@ func TestReplica_Snapshot(t *testing.T) {
 	} else if got, want := infos[1].Pos(), pos1.Truncate(); got != want {
 		t.Fatalf("info[1]=%s, want %s", got, want)
 	}
+}
+
+func TestReplica_AgePostQuantum(t *testing.T) {
+	ctx := context.Background()
+
+	identity, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	identities, err := age.ParseIdentities(strings.NewReader(identity.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	recipients, err := age.ParseRecipients(strings.NewReader(identity.Recipient().String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	db, sqldb := MustOpenDBs(t)
+	defer MustCloseDBs(t, db, sqldb)
+
+	c := file.NewReplicaClient(t.TempDir())
+	r := litestream.NewReplica(db, "")
+	c.Replica, r.Client = r, c
+	r.AgeIdentities = identities
+	r.AgeRecipients = recipients
+
+	// Write initial rows and sync (creates initial encrypted snapshot and WAL).
+	if _, err := sqldb.Exec(`CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);`); err != nil {
+		t.Fatal(err)
+	} else if _, err := sqldb.Exec(`INSERT INTO items (id, name) VALUES (1, 'alpha'), (2, 'beta');`); err != nil {
+		t.Fatal(err)
+	} else if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	} else if err := r.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write additional rows and sync WAL segments.
+	if _, err := sqldb.Exec(`INSERT INTO items (id, name) VALUES (3, 'gamma'), (4, 'delta');`); err != nil {
+		t.Fatal(err)
+	} else if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	} else if err := r.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	dpos, err := db.Pos()
+	if err != nil {
+		t.Fatal(err)
+	}
+	generation := dpos.Generation
+
+	// Verify stored snapshot and WAL files on disk are age-encrypted with the mlkem768x25519 stanza.
+	t.Run("EncryptedOnDisk", func(t *testing.T) {
+		assertPQEncryptedDir := func(t *testing.T, dir string) {
+			t.Helper()
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) == 0 {
+				t.Fatalf("expected at least one file in %s", dir)
+			}
+			for _, entry := range entries {
+				data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.HasPrefix(data, []byte("age-encryption.org/v1\n")) {
+					t.Fatalf("file %s missing age header", entry.Name())
+				}
+				if !bytes.Contains(data, []byte("-> mlkem768x25519 ")) {
+					t.Fatalf("file %s missing mlkem768x25519 stanza", entry.Name())
+				}
+			}
+		}
+
+		snapshotsDir, err := c.SnapshotsDir(generation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertPQEncryptedDir(t, snapshotsDir)
+
+		walDir, err := c.WALDir(generation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertPQEncryptedDir(t, walDir)
+	})
+
+	// Restore database and verify all rows (from snapshot and WAL) are intact.
+	t.Run("Restore", func(t *testing.T) {
+		restorePath := filepath.Join(t.TempDir(), "restored.db")
+		opt := litestream.NewRestoreOptions()
+		opt.OutputPath = restorePath
+		opt.Generation = generation
+
+		if err := r.Restore(ctx, opt); err != nil {
+			t.Fatal(err)
+		}
+
+		restoredDB := MustOpenSQLDB(t, restorePath)
+		defer MustCloseSQLDB(t, restoredDB)
+
+		rows, err := restoredDB.Query(`SELECT id, name FROM items ORDER BY id;`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+
+		type item struct {
+			id   int
+			name string
+		}
+		var got []item
+		for rows.Next() {
+			var it item
+			if err := rows.Scan(&it.id, &it.name); err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, it)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+
+		want := []item{
+			{id: 1, name: "alpha"},
+			{id: 2, name: "beta"},
+			{id: 3, name: "gamma"},
+			{id: 4, name: "delta"},
+		}
+		if len(got) != len(want) {
+			t.Fatalf("len(rows)=%d, want %d (got=%v)", len(got), len(want), got)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("row[%d]=%v, want %v", i, got[i], want[i])
+			}
+		}
+	})
+
+	// Verify restoring with a different hybrid PQ identity fails.
+	t.Run("WrongIdentity", func(t *testing.T) {
+		wrongIdentity, err := age.GenerateHybridIdentity()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		wrongReplica := litestream.NewReplica(nil, "")
+		wrongReplica.Client = c
+		wrongReplica.AgeIdentities = []age.Identity{wrongIdentity}
+
+		opt := litestream.NewRestoreOptions()
+		opt.OutputPath = filepath.Join(t.TempDir(), "wrong.db")
+		opt.Generation = generation
+
+		if err := wrongReplica.Restore(ctx, opt); err == nil {
+			t.Fatal("expected error restoring with wrong hybrid identity, got nil")
+		}
+	})
 }
