@@ -3,64 +3,339 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"errors"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"os/exec"
-	"strconv"
+	"slices"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
 
 	"github.com/MadAppGang/httplog"
-	"github.com/mark3labs/mcp-go/mcp"
-	"github.com/mark3labs/mcp-go/server"
+	"github.com/google/jsonschema-go/jsonschema"
+	"github.com/modelcontextprotocol/go-sdk/auth"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/benbjohnson/litestream"
 )
+
+const mcpCatalogCacheTTL = 5 * time.Minute
+
+// MCPOptions configures an MCPServer instance.
+type MCPOptions struct {
+	ConfigPath                 string
+	AuthToken                  string
+	AllowUnauthenticatedRemote bool
+	AllowedOrigins             []string
+
+	// execCommand overrides exec.CommandContext for tests.
+	execCommand func(ctx context.Context, name string, args ...string) *exec.Cmd
+}
 
 type MCPServer struct {
 	ctx        context.Context
+	opts       MCPOptions
 	mux        *http.ServeMux
+	mcpServer  *mcp.Server
 	httpServer *http.Server
-	configPath string
+	httpCancel context.CancelFunc
+	errCh      chan error
+	httpDone   chan struct{}
+	httpErr    error
+	closeOnce  sync.Once
+	closeErr   error
 }
 
 func NewMCP(ctx context.Context, configPath string) (*MCPServer, error) {
-	s := &MCPServer{
-		ctx:        ctx,
-		configPath: configPath,
+	return NewMCPWithOptions(ctx, MCPOptions{ConfigPath: configPath})
+}
+
+func NewMCPWithOptions(ctx context.Context, opts MCPOptions) (*MCPServer, error) {
+	if opts.AuthToken != "" {
+		if err := validateMCPAuthToken(opts.AuthToken); err != nil {
+			return nil, fmt.Errorf("invalid MCP auth token: %w", err)
+		}
+	}
+	if opts.execCommand == nil {
+		opts.execCommand = exec.CommandContext
 	}
 
-	mcpServer := server.NewMCPServer(
-		"Litestream MCP Server",
-		"1.0.0",
-		server.WithToolCapabilities(false),
-		server.WithRecovery(),
-		server.WithLogging(),
-	)
-	// Add the tools to the server
-	mcpServer.AddTool(InfoTool(configPath))
-	mcpServer.AddTool(DatabasesTool(configPath))
-	mcpServer.AddTool(RestoreTool(configPath))
-	mcpServer.AddTool(LTXTool(configPath))
-	mcpServer.AddTool(VersionTool())
-	mcpServer.AddTool(StatusTool(configPath))
-	mcpServer.AddTool(ResetTool(configPath))
+	s := &MCPServer{
+		ctx:  ctx,
+		opts: opts,
+	}
 
+	cacheScope := "public"
+	if opts.AuthToken != "" {
+		cacheScope = "private"
+	}
+
+	mcpServer := mcp.NewServer(
+		&mcp.Implementation{Name: "Litestream MCP Server", Version: Version},
+		&mcp.ServerOptions{
+			Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
+			SetCacheable: func(_ context.Context, _ mcp.Request, c *mcp.Cacheable) {
+				c.TTLMs = int(mcpCatalogCacheTTL / time.Millisecond)
+				c.CacheScope = cacheScope
+			},
+		},
+	)
+	s.mcpServer = mcpServer
+	mcpServer.AddReceivingMiddleware(recoveryMiddleware)
+
+	infoTool, infoHandler := newInfoTool(opts)
+	mcp.AddTool(mcpServer, infoTool, infoHandler)
+	databasesTool, databasesHandler := newDatabasesTool(opts)
+	mcp.AddTool(mcpServer, databasesTool, databasesHandler)
+	restoreTool, restoreHandler := newRestoreTool(opts)
+	mcp.AddTool(mcpServer, restoreTool, restoreHandler)
+	ltxTool, ltxHandler := newLTXTool(opts)
+	mcp.AddTool(mcpServer, ltxTool, ltxHandler)
+	versionTool, versionHandler := VersionTool()
+	mcp.AddTool(mcpServer, versionTool, versionHandler)
+	statusTool, statusHandler := newStatusTool(opts)
+	mcp.AddTool(mcpServer, statusTool, statusHandler)
+	resetTool, resetHandler := newResetTool(opts)
+	mcp.AddTool(mcpServer, resetTool, resetHandler)
+
+	handler, err := newMCPHandler(mcpServer, opts)
+	if err != nil {
+		return nil, err
+	}
 	s.mux = http.NewServeMux()
-	s.mux.Handle("/", httplog.Logger(server.NewStreamableHTTPServer(mcpServer)))
+	s.mux.Handle("/", handler)
 	return s, nil
 }
 
-func (s *MCPServer) Start(addr string) {
-	s.httpServer = &http.Server{
-		Addr:              addr,
-		Handler:           s.mux,
+func newMCPHandler(mcpServer *mcp.Server, opts MCPOptions) (http.Handler, error) {
+	var handler http.Handler = mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
+		return mcpServer
+	}, &mcp.StreamableHTTPOptions{
+		Stateless:                    true,
+		PropagateRequestCancellation: true,
+	})
+
+	if opts.AuthToken != "" {
+		handler = newBearerAuthMiddleware(opts.AuthToken)(handler)
+	}
+
+	originMiddleware, err := newOriginProtectionMiddleware(opts.AllowedOrigins)
+	if err != nil {
+		return nil, err
+	}
+	handler = originMiddleware(handler)
+	return httplog.Logger(handler), nil
+}
+
+func newOriginProtectionMiddleware(allowedOrigins []string) (func(http.Handler) http.Handler, error) {
+	protection := http.NewCrossOriginProtection()
+	for _, origin := range allowedOrigins {
+		if err := protection.AddTrustedOrigin(origin); err != nil {
+			return nil, fmt.Errorf("invalid allowed origin %q: %w", origin, err)
+		}
+	}
+	return func(next http.Handler) http.Handler {
+		protected := protection.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			origins := r.Header.Values("Origin")
+			if len(origins) > 1 {
+				http.Error(w, "multiple Origin headers are not allowed", http.StatusForbidden)
+				return
+			}
+			if len(origins) == 1 {
+				origin := origins[0]
+				if !isValidOrigin(origin) {
+					http.Error(w, "invalid Origin header", http.StatusForbidden)
+					return
+				}
+				// http.CrossOriginProtection permits safe methods (GET, HEAD, OPTIONS)
+				// by default. Clone with POST so cross-origin safe-method probes with
+				// an Origin header are also rejected.
+				checkRequest := r.Clone(r.Context())
+				checkRequest.Method = http.MethodPost
+				if err := protection.Check(checkRequest); err != nil {
+					http.Error(w, err.Error(), http.StatusForbidden)
+					return
+				}
+			}
+			next.ServeHTTP(w, r)
+		}))
+		return protected
+	}, nil
+}
+
+func isValidOrigin(raw string) bool {
+	if raw == "" || strings.EqualFold(raw, "null") {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return false
+	}
+	if u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+		return false
+	}
+	return true
+}
+
+func newBearerAuthMiddleware(expectedToken string) func(http.Handler) http.Handler {
+	expectedDigest := sha256.Sum256([]byte(expectedToken))
+	verifier := func(_ context.Context, token string, _ *http.Request) (*auth.TokenInfo, error) {
+		actualDigest := sha256.Sum256([]byte(token))
+		if subtle.ConstantTimeCompare(actualDigest[:], expectedDigest[:]) != 1 {
+			return nil, auth.ErrInvalidToken
+		}
+		return &auth.TokenInfo{}, nil
+	}
+	requireBearer := auth.RequireBearerToken(verifier, &auth.RequireBearerTokenOptions{
+		AllowMissingExpiration: true,
+	})
+
+	return func(next http.Handler) http.Handler {
+		authed := requireBearer(next)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if len(r.Header.Values("Authorization")) > 1 {
+				w.Header().Set("WWW-Authenticate", "Bearer")
+				http.Error(w, "multiple Authorization headers are not allowed", http.StatusUnauthorized)
+				return
+			}
+			bw := &bearerChallengeWriter{ResponseWriter: w}
+			authed.ServeHTTP(bw, r)
+		})
+	}
+}
+
+type bearerChallengeWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (w *bearerChallengeWriter) WriteHeader(statusCode int) {
+	if !w.wroteHeader {
+		w.wroteHeader = true
+		if statusCode == http.StatusUnauthorized && w.Header().Get("WWW-Authenticate") == "" {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+		}
+	}
+	w.ResponseWriter.WriteHeader(statusCode)
+}
+
+func (w *bearerChallengeWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *bearerChallengeWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *bearerChallengeWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func validateMCPAuthToken(token string) error {
+	if token == "" {
+		return errors.New("token must not be empty")
+	}
+	for _, r := range token {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return errors.New("token must not contain whitespace or control characters")
+		}
+	}
+	return nil
+}
+
+func isLoopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func (s *MCPServer) Start(addr string) error {
+	if !isLoopbackAddr(addr) && s.opts.AuthToken == "" && !s.opts.AllowUnauthenticatedRemote {
+		return fmt.Errorf("refusing to bind MCP HTTP server to non-loopback address %q without mcp-auth-token (set mcp-auth-token or mcp-allow-unauthenticated-remote for trusted-proxy deployments)", addr)
+	}
+
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("listen for MCP HTTP server: %w", err)
+	}
+	s.httpServer = s.newHTTPServer(s.ctx, listener.Addr().String())
+	s.errCh = make(chan error, 1)
+	s.httpDone = make(chan struct{})
+	go func() {
+		s.httpErr = s.runHTTP(s.ctx, listener)
+		s.errCh <- s.httpErr
+		close(s.httpDone)
+	}()
+	return nil
+}
+
+func (s *MCPServer) runHTTP(ctx context.Context, listener net.Listener) error {
+	defer s.httpCancel()
+	errCh := make(chan error, 1)
+	go func() {
+		slog.Info("Starting MCP Streamable HTTP server", "addr", listener.Addr().String())
+		errCh <- s.httpServer.Serve(listener)
+	}()
+
+	select {
+	case <-ctx.Done():
+		if err := s.shutdownHTTP(); err != nil {
+			shutdownErr := fmt.Errorf("close MCP HTTP server: %w", err)
+			if err := s.httpServer.Close(); err != nil {
+				shutdownErr = errors.Join(shutdownErr, fmt.Errorf("force close MCP HTTP server: %w", err))
+			}
+			if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
+				shutdownErr = errors.Join(shutdownErr, fmt.Errorf("serve MCP HTTP server: %w", err))
+			}
+			return shutdownErr
+		}
+		if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return fmt.Errorf("serve MCP HTTP server: %w", err)
+		}
+		return nil
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return fmt.Errorf("serve MCP HTTP server: %w", err)
+		}
+		return nil
+	}
+}
+
+func (s *MCPServer) newHTTPServer(ctx context.Context, addr string) *http.Server {
+	httpCtx, cancel := context.WithCancel(ctx)
+	s.httpCancel = cancel
+	return &http.Server{
+		Addr:    addr,
+		Handler: s.mux,
+		BaseContext: func(net.Listener) context.Context {
+			return httpCtx
+		},
 		ReadHeaderTimeout: 30 * time.Second,
 	}
-	go func() {
-		slog.Info("Starting MCP Streamable HTTP server", "addr", addr)
-		if err := s.httpServer.ListenAndServe(); err != nil {
-			slog.Error("MCP server error", "error", err)
-		}
-	}()
 }
 
 func (s *MCPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -69,84 +344,131 @@ func (s *MCPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // Close attempts to gracefully shutdown the server.
 func (s *MCPServer) Close() error {
-	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+	if s.httpServer == nil {
+		return nil
+	}
+	s.closeOnce.Do(func() {
+		err := s.shutdownHTTP()
+		if s.httpDone != nil {
+			if err != nil {
+				err = errors.Join(err, s.httpServer.Close())
+			}
+			<-s.httpDone
+			err = errors.Join(err, s.httpErr)
+		}
+		s.closeErr = err
+	})
+	return s.closeErr
+}
+
+func (s *MCPServer) shutdownHTTP() error {
+	if s.httpServer == nil {
+		return nil
+	}
+	if s.httpCancel != nil {
+		s.httpCancel()
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), 10*time.Second)
 	defer cancel()
 	return s.httpServer.Shutdown(ctx)
 }
 
-// isReplicaURL returns true if the path looks like a replica URL (s3://, gs://, etc.)
-// rather than a local database path. The CLI rejects -config when using replica URLs.
-func isReplicaURL(path string) bool {
-	return strings.Contains(path, "://")
+func resolveMCPConfig(defaultPath string, override *string) string {
+	if override != nil && *override != "" {
+		return *override
+	}
+	return defaultPath
 }
 
-func DatabasesTool(configPath string) (mcp.Tool, server.ToolHandlerFunc) {
-	tool := mcp.NewTool("litestream_databases",
-		mcp.WithDescription("List databases and their replicas as defined in the Litestream config file. The default path is /etc/litestream.yml but is not required."),
-		mcp.WithString("config", mcp.Description("Path to the Litestream config file. Optional.")),
-	)
+func validateRequiredPath(path string) error {
+	if strings.TrimSpace(path) == "" {
+		return errors.New("path must not be empty")
+	}
+	return nil
+}
 
-	return tool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+type databasesInput struct {
+	Config *string `json:"config,omitempty" jsonschema:"Path to the Litestream config file. Optional."`
+}
+
+type databasesOutput struct {
+	Text string `json:"text" jsonschema:"Databases and replicas from the Litestream config file."`
+}
+
+func DatabasesTool(configPath string) (*mcp.Tool, mcp.ToolHandlerFor[databasesInput, databasesOutput]) {
+	return newDatabasesTool(MCPOptions{ConfigPath: configPath, execCommand: exec.CommandContext})
+}
+
+func newDatabasesTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[databasesInput, databasesOutput]) {
+	tool := &mcp.Tool{
+		Name:        "litestream_databases",
+		Description: "List databases and their replicas as defined in the Litestream config file. The default path is /etc/litestream.yml but is not required.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		InputSchema: nonNullableInputSchema[databasesInput](),
+	}
+
+	return tool, func(ctx context.Context, _ *mcp.CallToolRequest, input databasesInput) (*mcp.CallToolResult, databasesOutput, error) {
 		args := []string{"databases"}
-		config := configPath
-		if configVal, err := req.RequireString("config"); err == nil {
-			config = configVal
+		if config := resolveMCPConfig(opts.ConfigPath, input.Config); config != "" {
+			args = append(args, "-config", config)
 		}
-		args = append(args, "-config", config)
-		cmd := exec.CommandContext(ctx, "litestream", args...)
+		cmd := opts.execCommand(ctx, "litestream", args...)
 		output, err := cmd.CombinedOutput()
 		if err != nil {
-			return mcp.NewToolResultError(strings.TrimSpace(string(output)) + ": " + err.Error()), nil
+			return nil, databasesOutput{}, commandError(output, err)
 		}
-		return mcp.NewToolResultText(string(output)), nil
+		text := string(output)
+		return textResult(text), databasesOutput{Text: text}, nil
 	}
 }
 
-func InfoTool(configPath string) (mcp.Tool, server.ToolHandlerFunc) {
-	tool := mcp.NewTool("litestream_info",
-		mcp.WithDescription("Get a comprehensive summary of Litestream's current status including databases, LTX files, and version information."),
-		mcp.WithString("config", mcp.Description("Path to the Litestream config file. Optional.")),
-	)
+type infoInput struct {
+	Config *string `json:"config,omitempty" jsonschema:"Path to the Litestream config file. Optional."`
+}
 
-	return tool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+type infoOutput struct {
+	Text string `json:"text" jsonschema:"Comprehensive Litestream status report."`
+}
+
+func InfoTool(configPath string) (*mcp.Tool, mcp.ToolHandlerFor[infoInput, infoOutput]) {
+	return newInfoTool(MCPOptions{ConfigPath: configPath, execCommand: exec.CommandContext})
+}
+
+func newInfoTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[infoInput, infoOutput]) {
+	tool := &mcp.Tool{
+		Name:        "litestream_info",
+		Description: "Get a comprehensive summary of Litestream's current status including databases, LTX files, and version information.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		InputSchema: nonNullableInputSchema[infoInput](),
+	}
+
+	return tool, func(ctx context.Context, _ *mcp.CallToolRequest, input infoInput) (*mcp.CallToolResult, infoOutput, error) {
 		var summary strings.Builder
 		summary.WriteString("=== Litestream Status Report ===\n\n")
 
-		// Get version info
-		versionCmd := exec.CommandContext(ctx, "litestream", "version")
-		versionOutput, err := versionCmd.CombinedOutput()
-		if err != nil {
-			slog.Error("Failed to get version info", "error", err)
-			return mcp.NewToolResultError("Failed to get version info: " + err.Error()), nil
-		}
 		summary.WriteString("Version Information:\n")
-		summary.WriteString(string(versionOutput))
-		summary.WriteString("\n")
+		summary.WriteString(Version)
+		summary.WriteString("\n\n")
 
-		// Get databases info
 		args := []string{"databases"}
-		config := configPath
-		if configVal, err := req.RequireString("config"); err == nil {
-			config = configVal
-		}
+		config := resolveMCPConfig(opts.ConfigPath, input.Config)
 		summary.WriteString("Current Config Path:\n")
 		summary.WriteString(config + "\n\n")
 
-		args = append(args, "-config", config)
-		dbCmd := exec.CommandContext(ctx, "litestream", args...)
+		if config != "" {
+			args = append(args, "-config", config)
+		}
+		dbCmd := opts.execCommand(ctx, "litestream", args...)
 		dbOutput, err := dbCmd.CombinedOutput()
 		if err != nil {
-			slog.Error("Failed to get databases info", "error", err)
-			return mcp.NewToolResultError("Failed to get databases info: " + err.Error()), nil
+			return nil, infoOutput{}, fmt.Errorf("get databases info: %w", commandError(dbOutput, err))
 		}
 
 		summary.WriteString("Databases:\n")
 		summary.WriteString(string(dbOutput))
 		summary.WriteString("\n")
 
-		// Parse database paths from output
 		scanner := bufio.NewScanner(strings.NewReader(string(dbOutput)))
-		// Skip header line
 		scanner.Scan()
 		var dbPaths []string
 		for scanner.Scan() {
@@ -155,192 +477,303 @@ func InfoTool(configPath string) (mcp.Tool, server.ToolHandlerFunc) {
 				dbPaths = append(dbPaths, fields[0])
 			}
 		}
+		if err := scanner.Err(); err != nil {
+			return nil, infoOutput{}, fmt.Errorf("scan databases info: %w", err)
+		}
 
-		// Get LTX files info for each database
 		summary.WriteString("LTX Files:\n")
 		for _, dbPath := range dbPaths {
 			ltxArgs := []string{"ltx"}
 			if config != "" {
 				ltxArgs = append(ltxArgs, "-config", config)
 			}
-			ltxArgs = append(ltxArgs, dbPath)
-			ltxCmd := exec.CommandContext(ctx, "litestream", ltxArgs...)
+			ltxArgs = append(ltxArgs, "--", dbPath)
+			ltxCmd := opts.execCommand(ctx, "litestream", ltxArgs...)
 			ltxOutput, err := ltxCmd.CombinedOutput()
 			if err != nil {
-				summary.WriteString("Failed to get LTX files for " + dbPath + ": " + err.Error() + "\n")
-				summary.WriteString(string(ltxOutput))
-				continue
+				return nil, infoOutput{}, fmt.Errorf("get LTX files for %s: %w", dbPath, commandError(ltxOutput, err))
 			}
 			summary.WriteString("Database: " + dbPath + "\n")
 			summary.WriteString(string(ltxOutput))
 			summary.WriteString("\n")
 		}
 
-		return mcp.NewToolResultText(summary.String()), nil
+		text := summary.String()
+		return textResult(text), infoOutput{Text: text}, nil
 	}
 }
 
-func RestoreTool(configPath string) (mcp.Tool, server.ToolHandlerFunc) {
-	tool := mcp.NewTool("litestream_restore",
-		mcp.WithDescription("Restore a database from a Litestream replica."),
-		mcp.WithString("path", mcp.Required(), mcp.Description("Database path or replica URL.")),
-		mcp.WithString("o", mcp.Description("Output path for the restored database. Optional.")),
-		mcp.WithString("config", mcp.Description("Path to the Litestream config file. Optional.")),
-		mcp.WithString("txid", mcp.Description("Restore up to a specific transaction ID. Optional.")),
-		mcp.WithString("timestamp", mcp.Description("Restore to a specific point-in-time (RFC3339). Optional.")),
-		mcp.WithString("parallelism", mcp.Description("Deprecated. Accepted for compatibility but has no effect in 0.5.x. Logs a warning when set. Optional.")),
-		mcp.WithBoolean("if_db_not_exists", mcp.Description("Return 0 if the database already exists. Optional.")),
-		mcp.WithBoolean("if_replica_exists", mcp.Description("Return 0 if no backups found. Optional.")),
-	)
+type restoreInput struct {
+	Path            string  `json:"path" jsonschema:"Database path or replica URL."`
+	Output          *string `json:"output,omitempty" jsonschema:"Output path for the restored database. Required for replica URLs; optional for configured databases, where it defaults to the database path."`
+	LegacyOutput    *string `json:"o,omitempty" jsonschema:"Deprecated alias for output. Use output instead. Optional."`
+	Config          *string `json:"config,omitempty" jsonschema:"Path to the Litestream config file. Optional."`
+	TXID            *string `json:"txid,omitempty" jsonschema:"Restore up to a specific transaction ID. Optional."`
+	Timestamp       *string `json:"timestamp,omitempty" jsonschema:"Restore to a specific point-in-time (RFC3339). Optional."`
+	Parallelism     *string `json:"parallelism,omitempty" jsonschema:"Deprecated. Accepted for compatibility but has no effect in 0.5.x. Logs a warning when set. Optional."`
+	IfDBNotExists   *bool   `json:"if_db_not_exists,omitempty" jsonschema:"Skip restore if the database already exists. Optional."`
+	IfReplicaExists *bool   `json:"if_replica_exists,omitempty" jsonschema:"Skip restore if no backups are found. Optional."`
+}
 
-	return tool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+type restoreOutput struct {
+	Text string `json:"text" jsonschema:"Restore command output."`
+}
+
+func RestoreTool(configPath string) (*mcp.Tool, mcp.ToolHandlerFor[restoreInput, restoreOutput]) {
+	return newRestoreTool(MCPOptions{ConfigPath: configPath, execCommand: exec.CommandContext})
+}
+
+func newRestoreTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[restoreInput, restoreOutput]) {
+	inputSchema := nonNullableInputSchema[restoreInput]()
+	requireNonEmptySchemaString(inputSchema, "path")
+	tool := &mcp.Tool{
+		Name:        "litestream_restore",
+		Description: "Restore a database from a Litestream replica.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: new(true)},
+		InputSchema: inputSchema,
+	}
+
+	return tool, func(ctx context.Context, _ *mcp.CallToolRequest, input restoreInput) (*mcp.CallToolResult, restoreOutput, error) {
+		if err := validateRequiredPath(input.Path); err != nil {
+			return nil, restoreOutput{}, err
+		}
+
 		args := []string{"restore"}
-		if o, err := req.RequireString("o"); err == nil {
-			args = append(args, "-o", o)
+		if outputPath := resolveRestoreOutputPath(input); outputPath != "" {
+			args = append(args, "-o", outputPath)
 		}
 
-		// Get path first to determine if it's a replica URL
-		path, _ := req.RequireString("path")
-
-		// Only add -config for database paths, not replica URLs
-		// The CLI rejects -config when restoring from a replica URL
-		if !isReplicaURL(path) {
-			config := configPath
-			if configVal, err := req.RequireString("config"); err == nil {
-				config = configVal
-			}
-			if config != "" {
+		if !litestream.IsURL(input.Path) {
+			if config := resolveMCPConfig(opts.ConfigPath, input.Config); config != "" {
 				args = append(args, "-config", config)
 			}
 		}
 
-		if txid, err := req.RequireString("txid"); err == nil {
-			args = append(args, "-txid", txid)
+		if input.TXID != nil && *input.TXID != "" {
+			args = append(args, "-txid", *input.TXID)
 		}
-		if timestamp, err := req.RequireString("timestamp"); err == nil {
-			args = append(args, "-timestamp", timestamp)
+		if input.Timestamp != nil && *input.Timestamp != "" {
+			args = append(args, "-timestamp", *input.Timestamp)
 		}
-		if parallelism, err := req.RequireString("parallelism"); err == nil {
-			args = append(args, "-parallelism", parallelism)
+		if input.Parallelism != nil && *input.Parallelism != "" {
+			args = append(args, "-parallelism", *input.Parallelism)
 		}
-		if ifDBNotExists, err := req.RequireBool("if_db_not_exists"); err == nil {
-			args = append(args, "-if-db-not-exists", strconv.FormatBool(ifDBNotExists))
+		if input.IfDBNotExists != nil && *input.IfDBNotExists {
+			args = append(args, "-if-db-not-exists")
 		}
-		if ifReplicaExists, err := req.RequireBool("if_replica_exists"); err == nil {
-			args = append(args, "-if-replica-exists", strconv.FormatBool(ifReplicaExists))
+		if input.IfReplicaExists != nil && *input.IfReplicaExists {
+			args = append(args, "-if-replica-exists")
 		}
-		if path != "" {
-			args = append(args, path)
-		}
-		cmd := exec.CommandContext(ctx, "litestream", args...)
+		args = append(args, "--", input.Path)
+
+		cmd := opts.execCommand(ctx, "litestream", args...)
 		output, err := cmd.CombinedOutput()
 		if err != nil {
-			return mcp.NewToolResultError(strings.TrimSpace(string(output)) + ": " + err.Error()), nil
+			return nil, restoreOutput{}, commandError(output, err)
 		}
-		return mcp.NewToolResultText(string(output)), nil
+		text := string(output)
+		return textResult(text), restoreOutput{Text: text}, nil
 	}
 }
 
-func VersionTool() (mcp.Tool, server.ToolHandlerFunc) {
-	tool := mcp.NewTool("litestream_version",
-		mcp.WithDescription("Print the Litestream binary version."),
-	)
+func resolveRestoreOutputPath(input restoreInput) string {
+	if input.Output != nil && *input.Output != "" {
+		return *input.Output
+	}
+	if input.LegacyOutput != nil && *input.LegacyOutput != "" {
+		return *input.LegacyOutput
+	}
+	return ""
+}
 
-	return tool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		cmd := exec.CommandContext(ctx, "litestream", "version")
-		output, err := cmd.CombinedOutput()
-		if err != nil {
-			return mcp.NewToolResultError(strings.TrimSpace(string(output)) + ": " + err.Error()), nil
-		}
-		return mcp.NewToolResultText(string(output)), nil
+type versionInput struct{}
+
+type versionOutput struct {
+	Text string `json:"text" jsonschema:"Running Litestream instance version."`
+}
+
+func VersionTool() (*mcp.Tool, mcp.ToolHandlerFor[versionInput, versionOutput]) {
+	tool := &mcp.Tool{
+		Name:        "litestream_version",
+		Description: "Print the running Litestream instance's version.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: new(false)},
+	}
+
+	return tool, func(context.Context, *mcp.CallToolRequest, versionInput) (*mcp.CallToolResult, versionOutput, error) {
+		text := Version + "\n"
+		return textResult(text), versionOutput{Text: text}, nil
 	}
 }
 
-func LTXTool(configPath string) (mcp.Tool, server.ToolHandlerFunc) {
-	tool := mcp.NewTool("litestream_ltx",
-		mcp.WithDescription("List all LTX files for a database or replica URL."),
-		mcp.WithString("path", mcp.Required(), mcp.Description("Database path or replica URL.")),
-		mcp.WithString("config", mcp.Description("Path to the Litestream config file. Optional, ignored for replica URLs.")),
-	)
+type ltxInput struct {
+	Path   string  `json:"path" jsonschema:"Database path or replica URL."`
+	Config *string `json:"config,omitempty" jsonschema:"Path to the Litestream config file. Optional, ignored for replica URLs."`
+}
 
-	return tool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+type ltxOutput struct {
+	Text string `json:"text" jsonschema:"LTX files for the database or replica URL."`
+}
+
+func LTXTool(configPath string) (*mcp.Tool, mcp.ToolHandlerFor[ltxInput, ltxOutput]) {
+	return newLTXTool(MCPOptions{ConfigPath: configPath, execCommand: exec.CommandContext})
+}
+
+func newLTXTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[ltxInput, ltxOutput]) {
+	inputSchema := nonNullableInputSchema[ltxInput]()
+	requireNonEmptySchemaString(inputSchema, "path")
+	tool := &mcp.Tool{
+		Name:        "litestream_ltx",
+		Description: "List all LTX files for a database or replica URL.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		InputSchema: inputSchema,
+	}
+
+	return tool, func(ctx context.Context, _ *mcp.CallToolRequest, input ltxInput) (*mcp.CallToolResult, ltxOutput, error) {
+		if err := validateRequiredPath(input.Path); err != nil {
+			return nil, ltxOutput{}, err
+		}
+
 		args := []string{"ltx"}
-
-		// Get path first to determine if it's a replica URL
-		path, _ := req.RequireString("path")
-
-		// Only add -config for database paths, not replica URLs
-		// The CLI rejects -config when using a replica URL
-		if !isReplicaURL(path) {
-			config := configPath
-			if configVal, err := req.RequireString("config"); err == nil {
-				config = configVal
-			}
-			if config != "" {
+		if !litestream.IsURL(input.Path) {
+			if config := resolveMCPConfig(opts.ConfigPath, input.Config); config != "" {
 				args = append(args, "-config", config)
 			}
 		}
+		args = append(args, "--", input.Path)
 
-		if path != "" {
-			args = append(args, path)
-		}
-		cmd := exec.CommandContext(ctx, "litestream", args...)
+		cmd := opts.execCommand(ctx, "litestream", args...)
 		output, err := cmd.CombinedOutput()
 		if err != nil {
-			return mcp.NewToolResultError(strings.TrimSpace(string(output)) + ": " + err.Error()), nil
+			return nil, ltxOutput{}, commandError(output, err)
 		}
-		return mcp.NewToolResultText(string(output)), nil
+		text := string(output)
+		return textResult(text), ltxOutput{Text: text}, nil
 	}
 }
 
-func StatusTool(configPath string) (mcp.Tool, server.ToolHandlerFunc) {
-	tool := mcp.NewTool("litestream_status",
-		mcp.WithDescription("Display replication status including database path, status, local transaction ID, and WAL size."),
-		mcp.WithString("config", mcp.Description("Path to the Litestream config file. Optional.")),
-		mcp.WithString("path", mcp.Description("Filter to a specific database path. Optional.")),
-	)
+type statusInput struct {
+	Config *string `json:"config,omitempty" jsonschema:"Path to the Litestream config file. Optional."`
+	Path   *string `json:"path,omitempty" jsonschema:"Filter to a specific database path. Optional."`
+}
 
-	return tool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+type statusOutput struct {
+	Text string `json:"text" jsonschema:"Litestream replication status."`
+}
+
+func StatusTool(configPath string) (*mcp.Tool, mcp.ToolHandlerFor[statusInput, statusOutput]) {
+	return newStatusTool(MCPOptions{ConfigPath: configPath, execCommand: exec.CommandContext})
+}
+
+func newStatusTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[statusInput, statusOutput]) {
+	tool := &mcp.Tool{
+		Name:        "litestream_status",
+		Description: "Display replication status including database path, status, local transaction ID, and WAL size.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		InputSchema: nonNullableInputSchema[statusInput](),
+	}
+
+	return tool, func(ctx context.Context, _ *mcp.CallToolRequest, input statusInput) (*mcp.CallToolResult, statusOutput, error) {
 		args := []string{"status"}
-		config := configPath
-		if configVal, err := req.RequireString("config"); err == nil {
-			config = configVal
+		if config := resolveMCPConfig(opts.ConfigPath, input.Config); config != "" {
+			args = append(args, "-config", config)
 		}
-		args = append(args, "-config", config)
-		if path, err := req.RequireString("path"); err == nil {
-			args = append(args, path)
+		if input.Path != nil && *input.Path != "" {
+			args = append(args, "--", *input.Path)
 		}
-		cmd := exec.CommandContext(ctx, "litestream", args...)
+		cmd := opts.execCommand(ctx, "litestream", args...)
 		output, err := cmd.CombinedOutput()
 		if err != nil {
-			return mcp.NewToolResultError(strings.TrimSpace(string(output)) + ": " + err.Error()), nil
+			return nil, statusOutput{}, commandError(output, err)
 		}
-		return mcp.NewToolResultText(string(output)), nil
+		text := string(output)
+		return textResult(text), statusOutput{Text: text}, nil
 	}
 }
 
-func ResetTool(configPath string) (mcp.Tool, server.ToolHandlerFunc) {
-	tool := mcp.NewTool("litestream_reset",
-		mcp.WithDescription("Clear local Litestream state for a database. Removes local LTX files, forcing fresh snapshot on next sync. Database file is not modified."),
-		mcp.WithString("path", mcp.Required(), mcp.Description("Database path to reset.")),
-		mcp.WithString("config", mcp.Description("Path to the Litestream config file. Optional.")),
-	)
+type resetInput struct {
+	Path   string  `json:"path" jsonschema:"Database path to reset."`
+	Config *string `json:"config,omitempty" jsonschema:"Path to the Litestream config file. Optional."`
+}
 
-	return tool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+type resetOutput struct {
+	Text string `json:"text" jsonschema:"Reset command output."`
+}
+
+func ResetTool(configPath string) (*mcp.Tool, mcp.ToolHandlerFor[resetInput, resetOutput]) {
+	return newResetTool(MCPOptions{ConfigPath: configPath, execCommand: exec.CommandContext})
+}
+
+func newResetTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[resetInput, resetOutput]) {
+	inputSchema := nonNullableInputSchema[resetInput]()
+	requireNonEmptySchemaString(inputSchema, "path")
+	tool := &mcp.Tool{
+		Name:        "litestream_reset",
+		Description: "Clear local Litestream state for a database. Removes local LTX files, forcing fresh snapshot on next sync. Database file is not modified.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: new(true)},
+		InputSchema: inputSchema,
+	}
+
+	return tool, func(ctx context.Context, _ *mcp.CallToolRequest, input resetInput) (*mcp.CallToolResult, resetOutput, error) {
+		if err := validateRequiredPath(input.Path); err != nil {
+			return nil, resetOutput{}, err
+		}
+
 		args := []string{"reset"}
-		config := configPath
-		if configVal, err := req.RequireString("config"); err == nil {
-			config = configVal
+		if config := resolveMCPConfig(opts.ConfigPath, input.Config); config != "" {
+			args = append(args, "-config", config)
 		}
-		args = append(args, "-config", config)
-		if path, err := req.RequireString("path"); err == nil {
-			args = append(args, path)
-		}
-		cmd := exec.CommandContext(ctx, "litestream", args...)
+		args = append(args, "--", input.Path)
+
+		cmd := opts.execCommand(ctx, "litestream", args...)
 		output, err := cmd.CombinedOutput()
 		if err != nil {
-			return mcp.NewToolResultError(strings.TrimSpace(string(output)) + ": " + err.Error()), nil
+			return nil, resetOutput{}, commandError(output, err)
 		}
-		return mcp.NewToolResultText(string(output)), nil
+		text := string(output)
+		return textResult(text), resetOutput{Text: text}, nil
+	}
+}
+
+func textResult(text string) *mcp.CallToolResult {
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}
+}
+
+func commandError(output []byte, err error) error {
+	if message := strings.TrimSpace(string(output)); message != "" {
+		return fmt.Errorf("%s: %w", message, err)
+	}
+	return err
+}
+
+func nonNullableInputSchema[Input any]() *jsonschema.Schema {
+	schema, err := jsonschema.For[Input](nil)
+	if err != nil {
+		panic(fmt.Sprintf("infer input schema: %v", err))
+	}
+	for _, property := range schema.Properties {
+		property.Types = slices.DeleteFunc(property.Types, func(value string) bool { return value == "null" })
+		if len(property.Types) == 1 {
+			property.Type = property.Types[0]
+			property.Types = nil
+		}
+	}
+	return schema
+}
+
+func requireNonEmptySchemaString(schema *jsonschema.Schema, name string) {
+	if prop, ok := schema.Properties[name]; ok {
+		prop.MinLength = new(1)
+	}
+}
+
+func recoveryMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, request mcp.Request) (result mcp.Result, err error) {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				result = nil
+				err = fmt.Errorf("panic recovered in %s handler: %v", method, recovered)
+			}
+		}()
+		return next(ctx, method, request)
 	}
 }

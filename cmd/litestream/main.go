@@ -283,7 +283,9 @@ type Config struct {
 	Logging internal.LoggingConfig `yaml:"logging"`
 
 	// MCP server options
-	MCPAddr string `yaml:"mcp-addr"`
+	MCPAddr                       string `yaml:"mcp-addr"`
+	MCPAuthToken                  string `yaml:"mcp-auth-token"`
+	MCPAllowUnauthenticatedRemote bool   `yaml:"mcp-allow-unauthenticated-remote"`
 
 	// Shutdown sync retry settings
 	ShutdownTimeout      time.Duration  `yaml:"-"`
@@ -685,6 +687,11 @@ func ParseConfig(r io.Reader, expandEnv bool) (_ Config, err error) {
 	if err := yaml.Unmarshal(buf, &raw); err != nil {
 		return config, err
 	}
+	var rawKeys map[string]any
+	if err := yaml.Unmarshal(buf, &rawKeys); err != nil {
+		return config, err
+	}
+	_, mcpAuthTokenSet := rawKeys["mcp-auth-token"]
 	globalSnapshotIntervalSet := raw.Snapshot != nil && raw.Snapshot.Interval != nil
 	globalSnapshotRetentionSet := raw.Snapshot != nil && raw.Snapshot.Retention != nil
 
@@ -729,6 +736,11 @@ func ParseConfig(r io.Reader, expandEnv bool) (_ Config, err error) {
 	config.propagateGlobalSettings()
 
 	// Validate configuration
+	if mcpAuthTokenSet {
+		if err := validateMCPAuthToken(config.MCPAuthToken); err != nil {
+			return config, fmt.Errorf("invalid mcp-auth-token: %w", err)
+		}
+	}
 	if err := config.Validate(); err != nil {
 		return config, err
 	}
