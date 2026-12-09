@@ -775,7 +775,8 @@ func TestReplica_RestoreAndReplicateAfterDataLoss(t *testing.T) {
 	}
 	t.Log("Step 2 complete: Database restored from backup")
 
-	// Step 3: Start replication and insert new data
+	// Step 3: Attempting to replicate back to the old destination without local
+	// metadata must fail closed (ErrRecoveryRequired) to prevent #1682 TXID reuse.
 	db2 := testingutil.NewDB(t, dbPath)
 	db2.MonitorInterval = 0
 	db2.Replica = litestream.NewReplicaWithClient(db2, replicaClient)
@@ -794,17 +795,25 @@ func TestReplica_RestoreAndReplicateAfterDataLoss(t *testing.T) {
 	}
 	t.Log("Step 3: Inserted new data (value=2) after restore")
 
-	// Sync new data
-	if err := db2.Sync(ctx); err != nil {
-		t.Fatal(err)
+	if err := db2.Sync(ctx); !errors.Is(err, litestream.ErrRecoveryRequired) {
+		t.Fatalf("expected ErrRecoveryRequired on old destination, got %v", err)
 	}
-	if err := db2.Replica.Sync(ctx); err != nil {
-		t.Fatal(err)
+	if err := db2.Replica.Sync(ctx); !errors.Is(err, litestream.ErrRecoveryRequired) {
+		t.Fatalf("expected ErrRecoveryRequired on old replica sync, got %v", err)
+	}
+
+	// Recover cleanly by cutting over to a newly allocated, exclusive destination.
+	newReplicaDir := t.TempDir()
+	newReplicaClient := file.NewReplicaClient(newReplicaDir)
+	if _, err := db2.RecoverToNewDestination(ctx, litestream.RecoveryCutoverOptions{
+		Client: newReplicaClient,
+	}); err != nil {
+		t.Fatalf("RecoverToNewDestination() error = %v", err)
 	}
 	if err := db2.Close(ctx); err != nil {
 		t.Fatal(err)
 	}
-	t.Log("Step 3 complete: New data synced")
+	t.Log("Step 3 complete: New data synced to fresh destination after cutover")
 
 	// Step 4: Simulate second hard recovery and restore again
 	if err := os.Remove(dbPath); err != nil {
@@ -4436,6 +4445,7 @@ func TestReplica_ColdStart_DeduplicatesL1Listing(t *testing.T) {
 	db.MonitorInterval = 0
 	db.L0Retention = time.Hour
 	db.Replica = litestream.NewReplicaWithClient(db, client)
+	db.Replica.DestinationID = "file:" + filepath.Clean(replicaDir)
 	db.Replica.MonitorEnabled = false
 
 	levels := litestream.CompactionLevels{
@@ -4483,18 +4493,18 @@ func TestReplica_ColdStart_DeduplicatesL1Listing(t *testing.T) {
 		t.Fatalf("L1 LTXFiles calls after EnforceL0RetentionByTime = %d, want 1", got)
 	}
 
-	// 4. ResetLocalState clears the cache; subsequent calcPos must re-list L1.
+	// 4. ResetLocalState clears local state and fences the old destination closed.
 	if err := db.ResetLocalState(ctx); err != nil {
 		t.Fatalf("ResetLocalState() error = %v", err)
 	}
-	if err := db.Sync(ctx); err != nil {
-		t.Fatal(err)
+	if err := db.Sync(ctx); !errors.Is(err, litestream.ErrRecoveryRequired) {
+		t.Fatalf("Sync() after ResetLocalState = %v, want ErrRecoveryRequired", err)
 	}
 	db.Replica.InvalidatePos()
-	if err := db.Replica.Sync(ctx); err != nil {
-		t.Fatal(err)
+	if err := db.Replica.Sync(ctx); !errors.Is(err, litestream.ErrRecoveryRequired) {
+		t.Fatalf("Replica.Sync() after ResetLocalState = %v, want ErrRecoveryRequired", err)
 	}
-	if got := client.l1Calls.Load(); got != 2 {
-		t.Fatalf("L1 LTXFiles calls after ResetLocalState + Sync = %d, want 2", got)
+	if got := client.l1Calls.Load(); got != 1 {
+		t.Fatalf("L1 LTXFiles calls after ResetLocalState = %d, want 1 (fenced)", got)
 	}
 }

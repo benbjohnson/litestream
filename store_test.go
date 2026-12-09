@@ -27,7 +27,10 @@ func TestStore_EnforceSnapshotRetention_PreservesCompactionInputs(t *testing.T) 
 		t.Run(fmt.Sprintf("L%d", level), func(t *testing.T) {
 			ctx := t.Context()
 			dir := t.TempDir()
-			db := testingutil.NewDB(t, filepath.Join(dir, "db"))
+			dbPath := filepath.Join(dir, "db")
+			sqldb := testingutil.MustOpenSQLDB(t, dbPath)
+			defer testingutil.MustCloseSQLDB(t, sqldb)
+			db := testingutil.NewDB(t, dbPath)
 			db.MonitorInterval = 0
 			db.ShutdownSyncTimeout = 0
 			client := file.NewReplicaClient(filepath.Join(dir, "replica"))
@@ -35,6 +38,7 @@ func TestStore_EnforceSnapshotRetention_PreservesCompactionInputs(t *testing.T) 
 			db.Replica.MonitorEnabled = false
 			require.NoError(t, db.Open())
 			defer testingutil.MustCloseDB(t, db)
+			require.NoError(t, db.Sync(ctx))
 
 			var levels litestream.CompactionLevels
 			for i := 0; i <= level; i++ {
@@ -66,7 +70,10 @@ func TestStore_EnforceSnapshotRetention_PreservesCompactionInputs(t *testing.T) 
 func TestStore_EnforceSnapshotRetention_ExistingGap(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
-	db := testingutil.NewDB(t, filepath.Join(dir, "db"))
+	dbPath := filepath.Join(dir, "db")
+	sqldb := testingutil.MustOpenSQLDB(t, dbPath)
+	defer testingutil.MustCloseSQLDB(t, sqldb)
+	db := testingutil.NewDB(t, dbPath)
 	db.MonitorInterval = 0
 	db.ShutdownSyncTimeout = 0
 	client := file.NewReplicaClient(filepath.Join(dir, "replica"))
@@ -74,6 +81,7 @@ func TestStore_EnforceSnapshotRetention_ExistingGap(t *testing.T) {
 	db.Replica.MonitorEnabled = false
 	require.NoError(t, db.Open())
 	defer testingutil.MustCloseDB(t, db)
+	require.NoError(t, db.Sync(ctx))
 	store := litestream.NewStore([]*litestream.DB{db}, litestream.DefaultCompactionLevels)
 	store.SnapshotRetention = time.Minute
 
@@ -118,7 +126,10 @@ func TestStore_EnforceSnapshotRetention_ConsumedBoundary(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := t.Context()
 			dir := t.TempDir()
-			db := testingutil.NewDB(t, filepath.Join(dir, "db"))
+			dbPath := filepath.Join(dir, "db")
+			sqldb := testingutil.MustOpenSQLDB(t, dbPath)
+			defer testingutil.MustCloseSQLDB(t, sqldb)
+			db := testingutil.NewDB(t, dbPath)
 			db.MonitorInterval = 0
 			db.ShutdownSyncTimeout = 0
 			client := file.NewReplicaClient(filepath.Join(dir, "replica"))
@@ -126,6 +137,7 @@ func TestStore_EnforceSnapshotRetention_ConsumedBoundary(t *testing.T) {
 			db.Replica.MonitorEnabled = false
 			require.NoError(t, db.Open())
 			defer testingutil.MustCloseDB(t, db)
+			require.NoError(t, db.Sync(ctx))
 			levels := litestream.CompactionLevels{{Level: 0}, {Level: 1, Interval: time.Minute}}
 			if !tt.topLevel {
 				levels = append(levels, &litestream.CompactionLevel{Level: 2, Interval: time.Hour})
@@ -169,7 +181,10 @@ func TestStore_EnforceSnapshotRetention_ConsumedBoundary(t *testing.T) {
 func TestStore_EnforceSnapshotRetention_ProgressError(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
-	db := testingutil.NewDB(t, filepath.Join(dir, "db"))
+	dbPath := filepath.Join(dir, "db")
+	sqldb := testingutil.MustOpenSQLDB(t, dbPath)
+	defer testingutil.MustCloseSQLDB(t, sqldb)
+	db := testingutil.NewDB(t, dbPath)
 	db.MonitorInterval = 0
 	db.ShutdownSyncTimeout = 0
 	client := file.NewReplicaClient(filepath.Join(dir, "replica"))
@@ -182,11 +197,13 @@ func TestStore_EnforceSnapshotRetention_ProgressError(t *testing.T) {
 			}
 			return client.LTXFiles(ctx, level, seek, metadata)
 		},
+		WriteLTXFileFunc:   client.WriteLTXFile,
 		DeleteLTXFilesFunc: client.DeleteLTXFiles,
 	})
 	db.Replica.MonitorEnabled = false
 	require.NoError(t, db.Open())
 	defer testingutil.MustCloseDB(t, db)
+	require.NoError(t, db.Sync(ctx))
 	store := litestream.NewStore([]*litestream.DB{db}, litestream.CompactionLevels{{Level: 0}, {Level: 1, Interval: time.Minute}, {Level: 2, Interval: time.Hour}})
 	createTestLTXFile(t, client, 1, 1, 10)
 	createTestLTXFile(t, client, 1, 11, 20)

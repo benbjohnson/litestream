@@ -437,7 +437,7 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, ErrDatabaseNotFound):
 			writeJSONError(w, http.StatusNotFound, err.Error(), nil)
-		case errors.Is(err, ErrDatabaseNotOpen):
+		case errors.Is(err, ErrDatabaseNotOpen), errors.Is(err, ErrRecoveryRequired):
 			writeJSONError(w, http.StatusConflict, err.Error(), nil)
 		default:
 			writeJSONError(w, http.StatusInternalServerError, err.Error(), nil)

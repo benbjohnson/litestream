@@ -120,7 +120,7 @@ func (c *ResetCommand) Run(ctx context.Context, args []string) (err error) {
 		return fmt.Errorf("reset failed: %w", err)
 	}
 
-	fmt.Println("Reset complete. Next replication sync will create a fresh snapshot.")
+	fmt.Println("Reset complete. The previous replica destination is now fenced read-only; cut over to a new exclusive destination to resume replication.")
 	return nil
 }
 

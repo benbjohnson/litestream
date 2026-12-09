@@ -21,6 +21,7 @@ import (
 // It operates solely through the ReplicaClient interface, making it
 // suitable for both DB (with local file caching) and VFS (remote-only).
 type Compactor struct {
+	clientMu            sync.RWMutex
 	client              ReplicaClient
 	logger              *slog.Logger
 	snapshotTransitions snapshotTransitionLog
@@ -60,6 +61,11 @@ type Compactor struct {
 	// level during compaction. Used to trigger recovery, such as re-uploading
 	// missing L0 files from disk.
 	SourceGapHandler func(srcLevel int, expectedMinTXID, actualMinTXID ltx.TXID)
+
+	// MutationGate, when non-nil, is invoked before any remote write or delete.
+	// Returning a non-nil error aborts compaction or retention before touching
+	// the remote replica destination.
+	MutationGate func(ctx context.Context) error
 }
 
 type snapshotTransitionLog struct {
@@ -102,6 +108,18 @@ func (c *Compactor) setLogger(logger *slog.Logger) {
 	c.logger = logger
 }
 
+func (c *Compactor) getClient() ReplicaClient {
+	c.clientMu.RLock()
+	defer c.clientMu.RUnlock()
+	return c.client
+}
+
+func (c *Compactor) setClient(client ReplicaClient) {
+	c.clientMu.Lock()
+	c.client = client
+	c.clientMu.Unlock()
+}
+
 // MaxLTXFileInfo returns metadata for the last LTX file in a level.
 // Uses cache if available, otherwise fetches from remote.
 func (c *Compactor) MaxLTXFileInfo(ctx context.Context, level int) (ltx.FileInfo, error) {
@@ -111,7 +129,8 @@ func (c *Compactor) MaxLTXFileInfo(ctx context.Context, level int) (ltx.FileInfo
 		}
 	}
 
-	itr, err := c.client.LTXFiles(ctx, level, 0, false)
+	client := c.getClient()
+	itr, err := client.LTXFiles(ctx, level, 0, false)
 	if err != nil {
 		return ltx.FileInfo{}, err
 	}
@@ -132,9 +151,20 @@ func (c *Compactor) MaxLTXFileInfo(ctx context.Context, level int) (ltx.FileInfo
 	return info, itr.Close()
 }
 
+func (c *Compactor) checkMutationAllowed(ctx context.Context) error {
+	if c.MutationGate == nil {
+		return nil
+	}
+	return c.MutationGate(ctx)
+}
+
 // Compact compacts source level files into the destination level.
 // Returns ErrNoCompaction if there are no files to compact.
 func (c *Compactor) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, error) {
+	if err := c.checkMutationAllowed(ctx); err != nil {
+		return nil, err
+	}
+	client := c.getClient()
 	srcLevel := dstLevel - 1
 
 	prevMaxInfo, err := c.MaxLTXFileInfo(ctx, dstLevel)
@@ -143,7 +173,7 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, e
 	}
 	seekTXID := prevMaxInfo.MaxTXID + 1
 
-	itr, err := c.client.LTXFiles(ctx, srcLevel, seekTXID, false)
+	itr, err := client.LTXFiles(ctx, srcLevel, seekTXID, false)
 	if err != nil {
 		return nil, fmt.Errorf("source ltx files after %s: %w", seekTXID, err)
 	}
@@ -272,7 +302,11 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, e
 		_ = pw.CloseWithError(compactLTX(ctx, pw, rdrs))
 	}()
 
-	info, err := c.client.WriteLTXFile(ctx, dstLevel, minTXID, maxTXID, pr)
+	if err := c.checkMutationAllowed(ctx); err != nil {
+		_ = pr.CloseWithError(err)
+		return nil, err
+	}
+	info, err := client.WriteLTXFile(ctx, dstLevel, minTXID, maxTXID, pr)
 	_ = pr.CloseWithError(err)
 	if err != nil {
 		return nil, fmt.Errorf("write ltx file: %w", err)
@@ -433,10 +467,14 @@ func (c *Compactor) VerifyLevelConsistency(ctx context.Context, level int) error
 // Files older than the retention duration are deleted (except the newest is always kept).
 // Returns the minimum snapshot TXID still retained (useful for cascading retention to lower levels).
 func (c *Compactor) EnforceSnapshotRetention(ctx context.Context, retention time.Duration) (ltx.TXID, error) {
+	if err := c.checkMutationAllowed(ctx); err != nil {
+		return 0, err
+	}
+	client := c.getClient()
 	timestamp := time.Now().Add(-retention)
 	c.logger.Debug("enforcing snapshot retention", "timestamp", timestamp)
 
-	itr, err := c.client.LTXFiles(ctx, SnapshotLevel, 0, false)
+	itr, err := client.LTXFiles(ctx, SnapshotLevel, 0, false)
 	if err != nil {
 		return 0, fmt.Errorf("fetch ltx files: %w", err)
 	}
@@ -464,9 +502,12 @@ func (c *Compactor) EnforceSnapshotRetention(ctx context.Context, retention time
 		deleted = deleted[:len(deleted)-1]
 	}
 
+	if err := c.checkMutationAllowed(ctx); err != nil {
+		return 0, err
+	}
 	if !c.RetentionEnabled {
 		c.logger.Debug("skipping remote deletion (retention disabled)", "ltx_level", SnapshotLevel, "count", len(deleted))
-	} else if err := c.client.DeleteLTXFiles(ctx, deleted); err != nil {
+	} else if err := client.DeleteLTXFiles(ctx, deleted); err != nil {
 		return 0, fmt.Errorf("remove ltx files: %w", err)
 	}
 
@@ -488,9 +529,13 @@ func (c *Compactor) EnforceSnapshotRetention(ctx context.Context, retention time
 // EnforceRetentionByTXID deletes files at the given level with maxTXID below the target.
 // Always keeps at least one file.
 func (c *Compactor) EnforceRetentionByTXID(ctx context.Context, level int, txID ltx.TXID) error {
+	if err := c.checkMutationAllowed(ctx); err != nil {
+		return err
+	}
+	client := c.getClient()
 	c.logger.Debug("enforcing retention", "ltx_level", level, "txid", txID)
 
-	itr, err := c.client.LTXFiles(ctx, level, 0, false)
+	itr, err := client.LTXFiles(ctx, level, 0, false)
 	if err != nil {
 		return fmt.Errorf("fetch ltx files: %w", err)
 	}
@@ -512,9 +557,12 @@ func (c *Compactor) EnforceRetentionByTXID(ctx context.Context, level int, txID 
 		deleted = deleted[:len(deleted)-1]
 	}
 
+	if err := c.checkMutationAllowed(ctx); err != nil {
+		return err
+	}
 	if !c.RetentionEnabled {
 		c.logger.Debug("skipping remote deletion (retention disabled)", "ltx_level", level, "count", len(deleted))
-	} else if err := c.client.DeleteLTXFiles(ctx, deleted); err != nil {
+	} else if err := client.DeleteLTXFiles(ctx, deleted); err != nil {
 		return fmt.Errorf("remove ltx files: %w", err)
 	}
 
@@ -537,13 +585,17 @@ func (c *Compactor) EnforceRetentionByTXID(ctx context.Context, level int, txID 
 // Files are only deleted if they have been compacted into L1 AND are older than retention.
 // This ensures contiguous L0 coverage for VFS reads.
 func (c *Compactor) EnforceL0Retention(ctx context.Context, retention time.Duration) error {
+	if err := c.checkMutationAllowed(ctx); err != nil {
+		return err
+	}
 	if retention <= 0 {
 		return nil
 	}
+	client := c.getClient()
 
 	c.logger.Debug("enforcing l0 retention", "retention", retention)
 
-	itr, err := c.client.LTXFiles(ctx, 1, 0, false)
+	itr, err := client.LTXFiles(ctx, 1, 0, false)
 	if err != nil {
 		return fmt.Errorf("fetch l1 files: %w", err)
 	}
@@ -562,7 +614,7 @@ func (c *Compactor) EnforceL0Retention(ctx context.Context, retention time.Durat
 	}
 
 	threshold := time.Now().Add(-retention)
-	itr, err = c.client.LTXFiles(ctx, 0, 0, false)
+	itr, err = client.LTXFiles(ctx, 0, 0, false)
 	if err != nil {
 		return fmt.Errorf("fetch l0 files: %w", err)
 	}
@@ -600,9 +652,12 @@ func (c *Compactor) EnforceL0Retention(ctx context.Context, retention time.Durat
 		return nil
 	}
 
+	if err := c.checkMutationAllowed(ctx); err != nil {
+		return err
+	}
 	if !c.RetentionEnabled {
 		c.logger.Debug("skipping remote deletion (retention disabled)", "ltx_level", 0, "count", len(deleted))
-	} else if err := c.client.DeleteLTXFiles(ctx, deleted); err != nil {
+	} else if err := client.DeleteLTXFiles(ctx, deleted); err != nil {
 		return fmt.Errorf("remove expired l0 files: %w", err)
 	}
 

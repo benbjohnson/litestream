@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -68,22 +69,30 @@ const (
 type DB struct {
 	mu        sync.RWMutex
 	execSem   *semaphore.Weighted
-	path      string        // part to database
-	metaPath  string        // Path to the database metadata.
-	db        *sql.DB       // target database
-	f         *os.File      // long-running db file descriptor
-	rtx       *sql.Tx       // long running read transaction
-	pageSize  int           // page size, in bytes
-	notify    chan struct{} // closes on WAL change
-	chkMu     sync.RWMutex  // checkpoint lock
-	opened    bool          // true if Open() was called and Close() not yet called
+	path      string                 // part to database
+	metaPath  string                 // Path to the database metadata.
+	db        *sql.DB                // target database
+	sqlDBPtr  atomic.Pointer[sql.DB] // lock-free mirror of db for recovery watermark helpers
+	f         *os.File               // long-running db file descriptor
+	rtx       *sql.Tx                // long running read transaction
+	pageSize  int                    // page size, in bytes
+	notify    chan struct{}          // closes on WAL change
+	chkMu     sync.RWMutex           // checkpoint lock
+	opened    bool                   // true if Open() was called and Close() not yet called
 	syncState syncState
 	syncDiag  diagState
 
 	lastLTXPage                *verifiedLTXPage
 	replicaInitialized         bool
-	startupVerified            bool
+	startupVerified            atomic.Bool
 	afterPassiveBarrierRelease func()
+
+	bindingMu       sync.Mutex
+	bindingVerified bool
+	binding         *replicaBinding
+	recoveryErr     *RecoveryRequiredError
+	cutoverMu       sync.Mutex
+	opGate          remoteOpGate
 
 	// last file info for each level
 	maxLTXFileInfos struct {
@@ -335,6 +344,8 @@ type SyncDiagnostic struct {
 	ExecutorWaiterCount int        `json:"executor_waiter_count,omitempty"`
 	ExecutorWaitStarted *time.Time `json:"executor_wait_started_at,omitempty"`
 	ExecutorWaitSeconds float64    `json:"executor_wait_seconds,omitempty"`
+	RecoveryRequired    bool       `json:"recovery_required,omitempty"`
+	RecoveryReason      string     `json:"recovery_reason,omitempty"`
 }
 
 // NewDB returns a new instance of DB for a given path.
@@ -389,6 +400,7 @@ func NewDB(path string) *DB {
 		}
 		db.Replica.InvalidatePos()
 	}
+	db.compactor.MutationGate = db.ensurePublicationAllowed
 
 	return db
 }
@@ -520,6 +532,10 @@ func (db *DB) SyncDiagnostic() SyncDiagnostic {
 		}
 		diag.ElapsedSeconds = end.Sub(db.syncDiag.startedAt).Seconds()
 	}
+	if recErr := db.RecoveryRequired(); recErr != nil {
+		diag.RecoveryRequired = true
+		diag.RecoveryReason = recErr.Reason
+	}
 	return diag
 }
 
@@ -618,6 +634,15 @@ func (db *DB) LTXDir() string {
 // This is useful for recovering from corrupted or missing LTX files.
 // The database file itself is not modified.
 func (db *DB) ResetLocalState(ctx context.Context) error {
+	// Drain any active remote operations (Replica.Sync, Compact, Snapshot,
+	// Retention) before fencing and removing local state so an in-flight write
+	// cannot straddle ResetLocalState.
+	endDrain, err := db.opGate.beginDrain(ctx)
+	if err != nil {
+		return err
+	}
+	defer endDrain()
+
 	if err := db.l0Retention.sem.Acquire(ctx, 1); err != nil {
 		return err
 	}
@@ -627,6 +652,30 @@ func (db *DB) ResetLocalState(ctx context.Context) error {
 	db.Logger.Info("resetting local litestream state",
 		"meta_path", db.metaPath,
 		"ltx_dir", db.LTXDir())
+
+	// Persist the recovery_required fence BEFORE deleting local LTX files so
+	// a failure to persist the fence never leaves local state removed without
+	// durable invalidation on disk. Load any existing binding from disk first
+	// (e.g. offline `litestream reset`) to preserve previous destination ancestry.
+	db.bindingMu.Lock()
+	if db.binding == nil {
+		b, readErr := readReplicaBinding(db.replicaBindingPath())
+		if readErr == nil {
+			db.binding = b
+		} else if !os.IsNotExist(readErr) {
+			db.bindingMu.Unlock()
+			return fmt.Errorf("read existing replica binding before reset: %w", readErr)
+		}
+	}
+	dest := db.currentDestinationID()
+	if dest == "" && db.binding != nil {
+		dest = db.binding.Destination
+	}
+	fenceErr := db.fenceRecoveryLocked(db.newRecoveryRequiredError("local state reset", dest, 0, 0))
+	db.bindingMu.Unlock()
+	if fenceErr != nil {
+		return fmt.Errorf("persist recovery fence: %w", fenceErr)
+	}
 
 	// Remove all LTX files
 	if err := os.RemoveAll(db.LTXDir()); err != nil && !os.IsNotExist(err) {
@@ -640,7 +689,7 @@ func (db *DB) ResetLocalState(ctx context.Context) error {
 
 	db.invalidatePosCache()
 
-	db.Logger.Info("local state reset complete, next sync will create fresh snapshot")
+	db.Logger.Info("local state reset complete; recovery cutover to a new destination is required before resuming replication")
 	return nil
 }
 
@@ -766,9 +815,7 @@ func (db *DB) PageSize() int {
 }
 
 func (db *DB) checkStartupReady() error {
-	db.mu.RLock()
-	defer db.mu.RUnlock()
-	if !db.startupVerified {
+	if !db.startupVerified.Load() {
 		return &DBNotReadyError{Reason: "startup WAL verification pending"}
 	}
 	return nil
@@ -803,6 +850,23 @@ type SyncStatus struct {
 func (db *DB) SyncStatus(ctx context.Context) (SyncStatus, error) {
 	if db.Replica == nil {
 		return SyncStatus{}, fmt.Errorf("no replica configured")
+	}
+	if err := ctx.Err(); err != nil {
+		return SyncStatus{}, fmt.Errorf("remote position: %w", err)
+	}
+
+	_, release, err := db.opGate.acquire(ctx)
+	if err != nil {
+		return SyncStatus{}, err
+	}
+	defer release()
+	ctx = withOpGateHeld(ctx)
+
+	if err := db.ensurePublicationAllowed(ctx); err != nil {
+		if errors.Is(err, ErrDBNotReady) {
+			return SyncStatus{}, nil
+		}
+		return SyncStatus{}, err
 	}
 
 	localPos, err := db.Pos()
@@ -910,7 +974,7 @@ func (db *DB) Open() (err error) {
 	// Set the compactor client once before starting any goroutines.
 	db.compactor.VerifyCompaction = db.VerifyCompaction
 	db.compactor.RetentionEnabled = db.RetentionEnabled
-	db.compactor.client = db.Replica.Client
+	db.compactor.setClient(db.Replica.Client)
 
 	db.mu.Lock()
 	err = db.initLocal(db.ctx)
@@ -959,8 +1023,9 @@ func (db *DB) Close(ctx context.Context) (err error) {
 	}
 	defer db.execSem.Release(1)
 
-	// Perform a final db sync, if initialized.
-	if db.db != nil {
+	// Perform a final db sync, if initialized and not fenced for recovery.
+	fenced := db.RecoveryRequired() != nil
+	if db.db != nil && !fenced {
 		if _, e := db.syncLocked(ctx, 0); e != nil {
 			err = e
 		}
@@ -968,7 +1033,7 @@ func (db *DB) Close(ctx context.Context) (err error) {
 
 	// Ensure replicas perform a final sync and stop replicating.
 	if db.Replica != nil {
-		if db.db != nil {
+		if db.db != nil && !fenced && db.RecoveryRequired() == nil {
 			if e := db.syncReplicaWithRetry(withExecHeld(ctx)); e != nil && err == nil {
 				err = e
 			}
@@ -989,13 +1054,20 @@ func (db *DB) Close(ctx context.Context) (err error) {
 	sqlDB := db.db
 	f := db.f
 	db.db = nil
+	db.sqlDBPtr.Store(nil)
 	db.f = nil
 	db.opened = false
 	db.replicaInitialized = false
-	db.startupVerified = false
 	db.syncState = syncState{}
 	db.rtx = nil
 	db.mu.Unlock()
+	db.startupVerified.Store(false)
+
+	db.bindingMu.Lock()
+	db.bindingVerified = false
+	db.binding = nil
+	db.recoveryErr = nil
+	db.bindingMu.Unlock()
 
 	if sqlDB != nil {
 		if e := sqlDB.Close(); e != nil && err == nil {
@@ -1085,6 +1157,8 @@ func (db *DB) syncReplicaWithRetry(ctx context.Context) error {
 					"duration", time.Since(startTime))
 			}
 			return nil
+		} else if errors.Is(err, ErrRecoveryRequired) {
+			return err
 		} else {
 			lastErr = err
 		}
@@ -1166,8 +1240,8 @@ func (db *DB) init(ctx context.Context) error {
 	}
 
 	if db.Replica != nil {
-		if err := db.checkDatabaseBehindReplica(ctx); err != nil {
-			return fmt.Errorf("check database behind replica: %w", err)
+		if err := db.ensurePublicationAllowed(ctx); err != nil {
+			return err
 		}
 	}
 
@@ -1208,6 +1282,7 @@ func (db *DB) initLocal(ctx context.Context) (err error) {
 	if db.db, err = sql.Open(persistWALDriverName, dsn); err != nil {
 		return err
 	}
+	db.sqlDBPtr.Store(db.db)
 
 	// Open long-running database file descriptor. Required for non-OFD locks.
 	if db.f, err = os.Open(db.path); err != nil {
@@ -1224,6 +1299,7 @@ func (db *DB) initLocal(ctx context.Context) (err error) {
 			db.db.Close()
 			db.f.Close()
 			db.db, db.f = nil, nil
+			db.sqlDBPtr.Store(nil)
 			db.pageSize = 0
 		}
 	}()
@@ -1235,6 +1311,23 @@ func (db *DB) initLocal(ctx context.Context) (err error) {
 		return err
 	} else if mode != "wal" {
 		return fmt.Errorf("enable wal failed, mode=%q", mode)
+	}
+
+	// Record whether Litestream has previously initialized this SQLite database
+	// before creating _litestream_seq. Ensure metaPath exists and evaluate the
+	// local replica binding BEFORE creating _litestream_seq so a crash between
+	// binding persistence and table creation cleanly resumes pending_init.
+	var seqTableCount int
+	if err := db.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = '_litestream_seq';`).Scan(&seqTableCount); err != nil {
+		return fmt.Errorf("check _litestream_seq table: %w", err)
+	}
+
+	if err := internal.MkdirAll(db.metaPath, db.dirInfo); err != nil {
+		return err
+	}
+
+	if err := db.evaluateLocalBinding(seqTableCount > 0); err != nil {
+		return fmt.Errorf("evaluate replica binding: %w", err)
 	}
 
 	// Create a table to force writes to the WAL when empty.
@@ -1260,11 +1353,6 @@ func (db *DB) initLocal(ctx context.Context) (err error) {
 		return fmt.Errorf("read page size: %w", err)
 	} else if db.pageSize <= 0 {
 		return fmt.Errorf("invalid db page size: %d", db.pageSize)
-	}
-
-	// Ensure meta directory structure exists.
-	if err := internal.MkdirAll(db.metaPath, db.dirInfo); err != nil {
-		return err
 	}
 
 	// Ensure WAL has at least one frame in it.
@@ -1424,6 +1512,10 @@ func (db *DB) syncLocked(ctx context.Context, maxSyncWALBytes int64) (result syn
 		addDurationToCounter(db.syncSecondsCounter, time.Since(t))
 	}()
 
+	if recErr := db.RecoveryRequired(); recErr != nil {
+		return result, recErr
+	}
+
 	exec, err := db.newSyncExecutor(ctx)
 	if err != nil {
 		return result, err
@@ -1431,12 +1523,40 @@ func (db *DB) syncLocked(ctx context.Context, maxSyncWALBytes int64) (result syn
 		db.Logger.Debug("sync: no database found")
 		return result, nil
 	}
+	if err := db.ensurePublicationAllowed(ctx); err != nil {
+		return result, err
+	}
+	return db.syncWithExecutorLocked(ctx, exec, maxSyncWALBytes, true)
+}
+
+// syncLockedForCutover captures a fresh local baseline during
+// RecoverToNewDestination while the recovery fence and opGate drain remain
+// active. Caller must hold db.execSem and db.cutoverMu.
+func (db *DB) syncLockedForCutover(ctx context.Context) (syncResult, error) {
+	db.mu.Lock()
+	if err := db.acquireReadLock(ctx); err != nil {
+		db.mu.Unlock()
+		return syncResult{}, fmt.Errorf("acquire read lock: %w", err)
+	}
+	pos, err := db.Pos()
+	if err != nil {
+		db.mu.Unlock()
+		return syncResult{}, fmt.Errorf("pos: %w", err)
+	}
+	exec := &syncExecutor{
+		state: db.syncState,
+		pos:   pos,
+	}
+	db.mu.Unlock()
+
+	return db.syncWithExecutorLocked(ctx, exec, 0, false)
+}
+
+func (db *DB) syncWithExecutorLocked(ctx context.Context, exec *syncExecutor, maxSyncWALBytes int64, markStartupVerified bool) (result syncResult, err error) {
 	defer func() {
 		db.applySyncExecutor(exec, true)
-		if err == nil {
-			db.mu.Lock()
-			db.startupVerified = true
-			db.mu.Unlock()
+		if err == nil && markStartupVerified {
+			db.startupVerified.Store(true)
 		}
 	}()
 
@@ -1753,91 +1873,6 @@ func (db *DB) ensureWALExists(ctx context.Context) (err error) {
 
 	// Otherwise create transaction that updates the internal litestream table.
 	return db.bumpLitestreamSeq(ctx)
-}
-
-// checkDatabaseBehindReplica detects when a database has been restored to an
-// earlier state and the replica has a higher TXID. This handles issue #781.
-//
-// If detected, it clears local L0 files and fetches the latest L0 LTX file
-// from the replica to establish a baseline. The next DB.sync() will detect
-// the mismatch and trigger a snapshot at the current database state.
-func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
-	// Get database position from local L0 files
-	dbPos, err := db.Pos()
-	if err != nil {
-		return fmt.Errorf("get database position: %w", err)
-	}
-
-	// Get replica position from remote
-	replicaInfo, err := db.Replica.MaxLTXFileInfo(ctx, 0)
-	if err != nil {
-		return fmt.Errorf("get replica position: %w", err)
-	} else if replicaInfo.MaxTXID == 0 {
-		return nil // No remote replica data yet
-	}
-
-	// Check if database is behind replica
-	if dbPos.TXID >= replicaInfo.MaxTXID {
-		return nil // Database is ahead or equal
-	}
-
-	db.Logger.Info("detected database behind replica",
-		"db_txid", dbPos.TXID,
-		"replica_txid", replicaInfo.MaxTXID)
-
-	// Clear local L0 files
-	l0Dir := db.LTXLevelDir(0)
-	if err := os.RemoveAll(l0Dir); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("remove L0 directory: %w", err)
-	}
-	db.invalidatePosCache()
-	if err := internal.MkdirAll(l0Dir, db.dirInfo); err != nil {
-		return fmt.Errorf("recreate L0 directory: %w", err)
-	}
-
-	// Fetch latest L0 LTX file from replica
-	minTXID, maxTXID := replicaInfo.MinTXID, replicaInfo.MaxTXID
-	reader, err := db.Replica.Client.OpenLTXFile(ctx, 0, minTXID, maxTXID, 0, 0)
-	if err != nil {
-		return fmt.Errorf("open remote L0 file: %w", err)
-	}
-	defer func() { _ = reader.Close() }()
-
-	// Write to temp file and atomically rename
-	localPath := db.LTXPath(0, minTXID, maxTXID)
-	tmpPath := localPath + ".tmp"
-
-	tmpFile, err := os.Create(tmpPath)
-	if err != nil {
-		return fmt.Errorf("create temp L0 file: %w", err)
-	}
-	defer func() { _ = os.Remove(tmpPath) }() // Clean up temp file on error
-
-	if _, err := io.Copy(tmpFile, reader); err != nil {
-		_ = tmpFile.Close()
-		return fmt.Errorf("copy L0 file: %w", err)
-	}
-
-	if err := tmpFile.Sync(); err != nil {
-		_ = tmpFile.Close()
-		return fmt.Errorf("sync L0 file: %w", err)
-	}
-
-	if err := tmpFile.Close(); err != nil {
-		return fmt.Errorf("close L0 file: %w", err)
-	}
-
-	// Atomically rename temp file to final path
-	if err := os.Rename(tmpPath, localPath); err != nil {
-		return fmt.Errorf("rename L0 file: %w", err)
-	}
-	db.invalidatePosCache()
-
-	db.Logger.Info("fetched latest L0 file from replica",
-		"min_txid", minTXID,
-		"max_txid", maxTXID)
-
-	return nil
 }
 
 // verify ensures the current LTX state matches where it left off from
@@ -2463,6 +2498,13 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 			return result, NewLTXError("stage-close", tmpFilename, 0, uint64(txID), uint64(txID), fmt.Errorf("%w: %w", ErrDiskFull, err))
 		}
 		return result, fmt.Errorf("close ltx file: %w", err)
+	}
+
+	// Persist the HasLocalLTX marker before publishing the first local L0 file
+	// so that deleting only the ltx/ directory later is detected even if remote
+	// storage still lists empty.
+	if err := db.markLocalLTXCreated(); err != nil {
+		return result, err
 	}
 
 	// Atomically rename file to final path.
@@ -3216,7 +3258,20 @@ func snapshotHeaderWALRange(maxOffset, frameSize int64) (offset, size int64) {
 // Returns metadata for the newly written compaction file. Returns ErrNoCompaction
 // if no new files are available to be compacted.
 func (db *DB) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, error) {
+	if recErr := db.RecoveryRequired(); recErr != nil {
+		return nil, recErr
+	}
 	if err := db.checkStartupReady(); err != nil {
+		return nil, err
+	}
+	_, release, err := db.opGate.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	ctx = withOpGateHeld(ctx)
+
+	if err := db.ensurePublicationAllowed(ctx); err != nil {
 		return nil, err
 	}
 
@@ -3240,13 +3295,27 @@ func (db *DB) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, error) 
 // position, so operators can force a re-upload (replicate -force-snapshot).
 // Callers that want to skip duplicates check first, as Store.CompactDB does.
 func (db *DB) Snapshot(ctx context.Context) (*ltx.FileInfo, error) {
+	_, release, err := db.opGate.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	ctx = withOpGateHeld(ctx)
+
+	if err := db.ensurePublicationAllowed(ctx); err != nil {
+		return nil, err
+	}
+	client := db.Replica.Client
 	pos, r, err := db.SnapshotReader(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = r.Close() }()
 
-	info, err := db.Replica.Client.WriteLTXFile(ctx, SnapshotLevel, 1, pos.TXID, r)
+	if err := db.ensurePublicationAllowed(ctx); err != nil {
+		return nil, err
+	}
+	info, err := client.WriteLTXFile(ctx, SnapshotLevel, 1, pos.TXID, r)
 	if err != nil {
 		return info, err
 	}
@@ -3260,10 +3329,21 @@ func (db *DB) Snapshot(ctx context.Context) (*ltx.FileInfo, error) {
 
 // EnforceSnapshotRetention enforces retention of the snapshot level in the database by timestamp.
 func (db *DB) EnforceSnapshotRetention(ctx context.Context, timestamp time.Time) (minSnapshotTXID ltx.TXID, err error) {
+	_, release, err := db.opGate.acquire(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	ctx = withOpGateHeld(ctx)
+
+	if err := db.ensurePublicationAllowed(ctx); err != nil {
+		return 0, err
+	}
+	client := db.Replica.Client
 	db.Logger.Debug("enforcing snapshot retention", "timestamp", timestamp)
 
 	// Normal operation - use fast timestamps
-	itr, err := db.Replica.Client.LTXFiles(ctx, SnapshotLevel, 0, false)
+	itr, err := client.LTXFiles(ctx, SnapshotLevel, 0, false)
 	if err != nil {
 		return 0, fmt.Errorf("fetch ltx files: %w", err)
 	}
@@ -3304,9 +3384,12 @@ func (db *DB) EnforceSnapshotRetention(ctx context.Context, timestamp time.Time)
 	}
 
 	// Remove files marked for deletion from remote storage (unless retention disabled).
+	if err := db.ensurePublicationAllowed(ctx); err != nil {
+		return 0, err
+	}
 	if !db.RetentionEnabled {
 		db.Logger.Debug("skipping remote deletion (retention disabled)", "ltx_level", SnapshotLevel, "count", len(deleted))
-	} else if err := db.Replica.Client.DeleteLTXFiles(ctx, deleted); err != nil {
+	} else if err := client.DeleteLTXFiles(ctx, deleted); err != nil {
 		return 0, fmt.Errorf("remove ltx files: %w", err)
 	}
 
@@ -3332,6 +3415,13 @@ func (db *DB) EnforceL0RetentionByTime(ctx context.Context) error {
 }
 
 func (db *DB) enforceL0Retention(ctx context.Context, force bool) (err error) {
+	_, release, err := db.opGate.acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	ctx = withOpGateHeld(ctx)
+
 	if err := db.l0Retention.sem.Acquire(ctx, 1); err != nil {
 		return err
 	}
@@ -3350,6 +3440,10 @@ func (db *DB) enforceL0Retention(ctx context.Context, force bool) (err error) {
 			db.l0Retention.nextCheckAt = nextCheckAt
 		}
 	}()
+
+	if err := db.ensurePublicationAllowed(ctx); err != nil {
+		return err
+	}
 	if db.L0Retention <= 0 {
 		return nil
 	}
@@ -3372,7 +3466,8 @@ func (db *DB) enforceL0Retention(ctx context.Context, force bool) (err error) {
 	}
 
 	threshold := now.Add(-db.L0Retention)
-	itr, err := db.Replica.Client.LTXFiles(ctx, 0, 0, false)
+	client := db.Replica.Client
+	itr, err := client.LTXFiles(ctx, 0, 0, false)
 	if err != nil {
 		return fmt.Errorf("fetch l0 files: %w", err)
 	}
@@ -3457,6 +3552,9 @@ func (db *DB) enforceL0Retention(ctx context.Context, force bool) (err error) {
 		return nil
 	}
 
+	if err := db.ensurePublicationAllowed(ctx); err != nil {
+		return err
+	}
 	for _, info := range deleted {
 		if err := db.deleteLocalLTXFile(0, info.MinTXID, info.MaxTXID); err != nil {
 			return fmt.Errorf("remove expired local l0 file %s: %w", ltx.FormatFilename(info.MinTXID, info.MaxTXID), err)
@@ -3465,7 +3563,7 @@ func (db *DB) enforceL0Retention(ctx context.Context, force bool) (err error) {
 
 	if !db.RetentionEnabled {
 		db.Logger.Debug("skipping remote deletion (retention disabled)", "ltx_level", 0, "count", len(deleted))
-	} else if err := db.Replica.Client.DeleteLTXFiles(ctx, deleted); err != nil {
+	} else if err := client.DeleteLTXFiles(ctx, deleted); err != nil {
 		return fmt.Errorf("remove expired l0 files: %w", err)
 	}
 
@@ -3477,6 +3575,16 @@ func (db *DB) enforceL0Retention(ctx context.Context, force bool) (err error) {
 // EnforceRetentionByTXID enforces retention so that any LTX files below
 // the target TXID are deleted. Always keep at least one file.
 func (db *DB) EnforceRetentionByTXID(ctx context.Context, level int, txID ltx.TXID) (err error) {
+	_, release, err := db.opGate.acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	ctx = withOpGateHeld(ctx)
+
+	if err := db.ensurePublicationAllowed(ctx); err != nil {
+		return err
+	}
 	return db.compactor.EnforceRetentionByTXID(ctx, level, txID)
 }
 

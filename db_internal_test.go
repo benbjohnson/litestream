@@ -4502,21 +4502,33 @@ func TestReplicaMonitor_RecoversFromPositionError(t *testing.T) {
 	}
 	first := db.LastSuccessfulSyncAt()
 
-	// The monitor must survive the position error and auto-recover by
-	// resetting local state, after which syncs succeed again.
-	for {
-		if err := db.Sync(ctx); err == nil {
-			break
-		}
+	// The monitor must survive the position error, reset corrupt local state,
+	// and fence the old destination closed (ErrRecoveryRequired) instead of
+	// silently reusing TXIDs on the old destination.
+	for db.RecoveryRequired() == nil {
 		if time.Now().After(deadline) {
-			t.Fatal("db.Sync never recovered; replica monitor likely exited on position error")
+			t.Fatal("replica monitor never fenced destination after corrupt L0 position error")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+	if err := db.Sync(ctx); !errors.Is(err, ErrRecoveryRequired) {
+		t.Fatalf("db.Sync() after auto-recovery reset = %v, want ErrRecoveryRequired", err)
+	}
 
+	// Recovery cutover to a fresh destination resumes replication cleanly.
+	newClient := &testReplicaClient{dir: t.TempDir()}
+	if _, err := db.RecoverToNewDestination(ctx, RecoveryCutoverOptions{
+		Client:        newClient,
+		DestinationID: "test:" + newClient.dir,
+	}); err != nil {
+		t.Fatalf("RecoverToNewDestination() error = %v", err)
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatalf("db.Sync() after cutover = %v", err)
+	}
 	for !db.LastSuccessfulSyncAt().After(first) {
 		if time.Now().After(deadline) {
-			t.Fatal("replication did not resume after auto-recovery")
+			t.Fatal("replication did not resume after recovery cutover")
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -5316,6 +5328,7 @@ func TestDB_ClosePreservesSharedRetentionMetrics(t *testing.T) {
 			}
 		})
 	}
+	b.bindingVerified = true
 	if err := b.EnforceL0RetentionByTime(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -5420,6 +5433,7 @@ func TestDB_LastPageMatch_RejectsChangedWAL(t *testing.T) {
 	for _, field := range []string{"data", "page", "salt", "txid", "offset"} {
 		t.Run(field, func(t *testing.T) {
 			db := NewDB(filepath.Join(t.TempDir(), "db"))
+			db.bindingVerified = true
 			header := ltx.Header{Version: ltx.Version, Flags: ltx.HeaderFlagNoChecksum, PageSize: pageSize, Commit: 3, MinTXID: 1, MaxTXID: 1, WALOffset: WALHeaderSize, WALSize: 2 * frameSize, WALSalt1: 1, WALSalt2: 2}
 			data := bytes.Repeat([]byte{3}, pageSize)
 			db.lastLTXPage = &verifiedLTXPage{header: header, pgno: 3, data: bytes.Clone(data)}
@@ -5758,6 +5772,7 @@ func TestDB_EnforceL0RetentionByTime_CachedL1(t *testing.T) {
 	for _, maxTXID := range []ltx.TXID{0, 1} {
 		t.Run(maxTXID.String(), func(t *testing.T) {
 			db := NewDB(filepath.Join(t.TempDir(), "db"))
+			db.bindingVerified = true
 			db.L0Retention = time.Hour
 			client := &retentionTestClient{testReplicaClient: &testReplicaClient{}, l1MaxTXID: maxTXID}
 			db.Replica = NewReplicaWithClient(db, client)
@@ -5800,6 +5815,7 @@ func TestDB_EnforceL0RetentionByTime_IteratorError(t *testing.T) {
 		level := tt.level
 		t.Run(tt.name, func(t *testing.T) {
 			db := NewDB(filepath.Join(t.TempDir(), "db"))
+			db.bindingVerified = true
 			db.L0Retention = time.Hour
 			failure := errors.New("listing failed")
 			client := &retentionTestClient{
@@ -5844,6 +5860,7 @@ func testL0RetentionMonitor(t *testing.T, run func(*testing.T, *DB, *retentionTe
 	synctest.Test(t, func(t *testing.T) {
 		db := NewDB(filepath.Join(t.TempDir(), "db"))
 		db.opened = true
+		db.bindingVerified = true
 		client := &retentionTestClient{testReplicaClient: &testReplicaClient{}, l1MaxTXID: 1}
 		db.Replica = NewReplicaWithClient(db, client)
 		store := NewStore([]*DB{db}, nil)
@@ -5958,9 +5975,11 @@ func TestStore_L0RetentionMonitor_Reset(t *testing.T) {
 		if err := db.ResetLocalState(t.Context()); err != nil {
 			t.Fatal(err)
 		}
+		// After ResetLocalState, the old destination is fenced closed so the L0
+		// retention monitor must not list or delete files on the old target.
 		advance(15 * time.Second)
-		if client.listCounts != [2]int{2, 2} {
-			t.Fatalf("LIST counts after reset=%v, want [2 2]", client.listCounts)
+		if client.listCounts != [2]int{1, 1} {
+			t.Fatalf("LIST counts after reset=%v, want [1 1] (fenced)", client.listCounts)
 		}
 	})
 }
@@ -5969,6 +5988,7 @@ func TestDB_EnforceL0RetentionByTime_Cancellation(t *testing.T) {
 	for _, operation := range []string{"sweep", "reset"} {
 		t.Run(operation, func(t *testing.T) {
 			db := NewDB(filepath.Join(t.TempDir(), "db"))
+			db.bindingVerified = true
 			resume := make(chan struct{})
 			client := &retentionTestClient{testReplicaClient: &testReplicaClient{}, l1MaxTXID: 1, listStarted: make(chan struct{}, 2), listResume: resume}
 			db.Replica = NewReplicaWithClient(db, client)

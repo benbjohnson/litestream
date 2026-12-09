@@ -1496,9 +1496,98 @@ func NewReplicaFromConfig(c *ReplicaConfig, db *litestream.DB) (_ *litestream.Re
 		return nil, fmt.Errorf("unknown replica type in config: %q", c.ReplicaType())
 	}
 
+	r.DestinationID = replicaConfigDestinationID(c, r.Client)
 	r.Client.SetLogger(r.Logger())
 
 	return r, nil
+}
+
+func replicaConfigDestinationID(c *ReplicaConfig, client litestream.ReplicaClient) string {
+	typ := c.ReplicaType()
+	if typ == "file" {
+		return "" // Derived from file.ReplicaClient.Path()
+	}
+
+	normalizeEndpoint := func(raw string) (host, basePath string) {
+		if raw == "" {
+			return "", ""
+		}
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" {
+			u, err = url.Parse("https://" + raw)
+		}
+		if err == nil && u.Host != "" {
+			bp := strings.Trim(path.Clean("/"+strings.TrimPrefix(u.Path, "/")), "/")
+			return strings.ToLower(u.Host), bp
+		}
+		return strings.ToLower(strings.TrimSpace(raw)), ""
+	}
+
+	// Prefer the resolved backend client fields when available so provider URL
+	// aliases (e.g. s3://bucket.s3.amazonaws.com/p vs s3://bucket/p) map to
+	// the exact same canonical namespace, bucket, and prefix.
+	endpoint := c.Endpoint
+	bucket := c.Bucket
+	host := c.Host
+	objPath := strings.TrimPrefix(c.Path, "/")
+	if s3Client, ok := client.(*s3.ReplicaClient); ok {
+		typ = "s3"
+		endpoint = s3Client.Endpoint
+		bucket = s3Client.Bucket
+		objPath = strings.TrimPrefix(s3Client.Path, "/")
+	} else if c.URL != "" {
+		if u, err := url.Parse(c.URL); err == nil && u.Scheme != "" {
+			typ = strings.ToLower(u.Scheme)
+			if qEp := u.Query().Get("endpoint"); qEp != "" && endpoint == "" {
+				endpoint = qEp
+			}
+			if bucket == "" {
+				bucket = u.Host
+			}
+			if objPath == "" {
+				objPath = strings.TrimPrefix(u.Path, "/")
+			}
+		} else {
+			return typ
+		}
+	}
+
+	epHost, epBasePath := normalizeEndpoint(endpoint)
+	authority := epHost
+	if authority == "" && c.AccountName != "" {
+		authority = strings.ToLower(c.AccountName)
+	}
+	if authority == "" {
+		if bucket != "" {
+			authority = strings.ToLower(bucket)
+			bucket = ""
+		} else if host != "" {
+			authority = strings.ToLower(host)
+		}
+	}
+
+	var pathParts []string
+	if epBasePath != "" {
+		pathParts = append(pathParts, epBasePath)
+	}
+	if bucket != "" {
+		pathParts = append(pathParts, bucket)
+	}
+	if objPath != "" {
+		pathParts = append(pathParts, objPath)
+	}
+	fullPath := strings.Join(pathParts, "/")
+
+	if authority != "" {
+		if fullPath != "" {
+			return fmt.Sprintf("%s://%s/%s", typ, authority, fullPath)
+		}
+		return fmt.Sprintf("%s://%s", typ, authority)
+	}
+	if fullPath != "" {
+		return fmt.Sprintf("%s:%s", typ, fullPath)
+	}
+	return typ
 }
 
 // newFileReplicaClientFromConfig returns a new instance of file.ReplicaClient built from config.

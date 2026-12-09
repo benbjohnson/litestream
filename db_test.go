@@ -258,8 +258,15 @@ func TestDB_Sync(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Reopen the managed database.
-		db = testingutil.MustOpenDBAt(t, db.Path())
+		// Reopen the managed database against the same replica destination.
+		origClient := db.Replica.Client
+		db = testingutil.NewDB(t, db.Path())
+		db.MonitorInterval = 0
+		db.Replica = litestream.NewReplicaWithClient(db, origClient)
+		db.Replica.MonitorEnabled = false
+		if err := db.Open(); err != nil {
+			t.Fatal(err)
+		}
 		defer testingutil.MustCloseDB(t, db)
 
 		// Re-sync and ensure new generation has been created.
@@ -314,8 +321,15 @@ func TestDB_Sync(t *testing.T) {
 			}
 		}
 
-		// Reopen the managed database.
-		db = testingutil.MustOpenDBAt(t, db.Path())
+		// Reopen the managed database against the same replica destination.
+		origClient := db.Replica.Client
+		db = testingutil.NewDB(t, db.Path())
+		db.MonitorInterval = 0
+		db.Replica = litestream.NewReplicaWithClient(db, origClient)
+		db.Replica.MonitorEnabled = false
+		if err := db.Open(); err != nil {
+			t.Fatal(err)
+		}
 		defer testingutil.MustCloseDB(t, db)
 
 		// Re-sync and ensure new generation has been created.
@@ -851,9 +865,22 @@ func TestDB_EnforceRetention(t *testing.T) {
 
 func TestDB_EnforceSnapshotRetention_ReturnsZeroWithoutPriorSnapshot(t *testing.T) {
 	dir := t.TempDir()
-	db := testingutil.NewDB(t, filepath.Join(dir, "db"))
+	dbPath := filepath.Join(dir, "db")
+	sqldb := testingutil.MustOpenSQLDB(t, dbPath)
+	defer testingutil.MustCloseSQLDB(t, sqldb)
+	db := testingutil.NewDB(t, dbPath)
+	db.MonitorInterval = 0
+	db.ShutdownSyncTimeout = 0
 	client := file.NewReplicaClient(filepath.Join(dir, "replica"))
 	db.Replica = litestream.NewReplicaWithClient(db, client)
+	db.Replica.MonitorEnabled = false
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	defer testingutil.MustCloseDB(t, db)
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 
 	createTestLTXFileWithTimestamp(t, client, litestream.SnapshotLevel, 1, 5, time.Now().Add(-time.Hour))
 
@@ -929,7 +956,10 @@ func TestDB_EnforceSnapshotRetention_RetentionDisabled(t *testing.T) {
 func TestStore_EnforceSnapshotRetention_RetainsInFlightRestorePlanFiles(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	db := testingutil.NewDB(t, filepath.Join(dir, "db"))
+	dbPath := filepath.Join(dir, "db")
+	sqldb := testingutil.MustOpenSQLDB(t, dbPath)
+	defer testingutil.MustCloseSQLDB(t, sqldb)
+	db := testingutil.NewDB(t, dbPath)
 	db.MonitorInterval = 0
 	db.ShutdownSyncTimeout = 0
 	client := file.NewReplicaClient(filepath.Join(dir, "replica"))
@@ -939,6 +969,9 @@ func TestStore_EnforceSnapshotRetention_RetainsInFlightRestorePlanFiles(t *testi
 		t.Fatal(err)
 	}
 	defer testingutil.MustCloseDB(t, db)
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
 
 	oldTime := time.Now().Add(-2 * time.Hour)
 	createTestLTXFileWithTimestamp(t, client, litestream.SnapshotLevel, 1, 5, oldTime)

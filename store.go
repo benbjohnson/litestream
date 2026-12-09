@@ -452,6 +452,13 @@ func (s *Store) SyncDB(ctx context.Context, path string, wait bool) (SyncDBResul
 		return SyncDBResult{}, fmt.Errorf("%w: %s", ErrDatabaseNotOpen, path)
 	}
 
+	_, release, err := db.opGate.acquire(ctx)
+	if err != nil {
+		return SyncDBResult{}, fmt.Errorf("sync database: %w", err)
+	}
+	defer release()
+	ctx = withOpGateHeld(ctx)
+
 	_, beforeTXID, err := db.MaxLTX()
 	if err != nil {
 		return SyncDBResult{}, fmt.Errorf("read position before sync: %w", err)
@@ -771,6 +778,9 @@ func (s *Store) allDatabasesHealthy(since time.Time) bool {
 			continue // skip disabled DBs
 		}
 		enabledCount++
+		if db.RecoveryRequired() != nil {
+			return false
+		}
 		lastSync := db.LastSuccessfulSyncAt()
 		if lastSync.IsZero() || lastSync.Before(since) {
 			return false
@@ -782,7 +792,13 @@ func (s *Store) allDatabasesHealthy(since time.Time) bool {
 // CompactDB performs a compaction or snapshot for a given database on a single destination level.
 // This function will only proceed if a compaction has not occurred before the last compaction time.
 func (s *Store) CompactDB(ctx context.Context, db *DB, lvl *CompactionLevel) (*ltx.FileInfo, error) {
+	if recErr := db.RecoveryRequired(); recErr != nil {
+		return nil, recErr
+	}
 	if err := db.checkStartupReady(); err != nil {
+		return nil, err
+	}
+	if err := db.ensurePublicationAllowed(ctx); err != nil {
 		return nil, err
 	}
 
@@ -855,6 +871,16 @@ func (s *Store) CompactDB(ctx context.Context, db *DB, lvl *CompactionLevel) (*l
 // EnforceSnapshotRetention removes old snapshots by timestamp and then
 // cleans up all lower levels based on minimum snapshot TXID.
 func (s *Store) EnforceSnapshotRetention(ctx context.Context, db *DB) error {
+	_, release, err := db.opGate.acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	ctx = withOpGateHeld(ctx)
+
+	if err := db.ensurePublicationAllowed(ctx); err != nil {
+		return err
+	}
 	// Enforce retention for the snapshot level.
 	minSnapshotTXID, err := db.EnforceSnapshotRetention(ctx, time.Now().Add(-s.SnapshotRetention))
 	if err != nil {

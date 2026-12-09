@@ -59,6 +59,11 @@ type Replica struct {
 	// Client used to connect to the remote replica.
 	Client ReplicaClient
 
+	// DestinationID optionally records a stable, normalized locator for the
+	// remote destination (e.g. s3://bucket/path or file:/path) used in the
+	// local replica binding. If empty, it is derived from Client.
+	DestinationID string
+
 	// Time between syncs with the shadow WAL.
 	SyncInterval time.Duration
 
@@ -103,11 +108,20 @@ func (r *Replica) Logger() *slog.Logger {
 	if r.db != nil {
 		logger = r.db.Logger
 	}
-	return logger.With("replica", r.Client.Type())
+	if client := r.client(); client != nil {
+		return logger.With("replica", client.Type())
+	}
+	return logger
 }
 
 // DB returns a reference to the database the replica is attached to, if any.
 func (r *Replica) DB() *DB { return r.db }
+
+func (r *Replica) client() ReplicaClient {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.Client
+}
 
 // Starts replicating in a background goroutine.
 func (r *Replica) Start(ctx context.Context) error {
@@ -175,7 +189,23 @@ func (r *Replica) syncOnce(ctx context.Context, maxSyncLTXFiles int) (result rep
 	}
 	defer r.syncSem.Release(1)
 
-	// Clear last position if if an error occurs during sync.
+	if err := ctx.Err(); err != nil {
+		return result, context.Cause(ctx)
+	}
+
+	// Acquire opGate BEFORE registering stateful error cleanup so a call
+	// rejected by a draining cutover returns without mutating r.pos or
+	// r.remoteL0Files, and cleanup runs before releasing the drain gate.
+	if r.db != nil {
+		_, release, err := r.db.opGate.acquire(ctx)
+		if err != nil {
+			return result, err
+		}
+		defer release()
+		ctx = withOpGateHeld(ctx)
+	}
+
+	// Clear last position if an error occurs during sync.
 	defer func() {
 		if err != nil {
 			r.mu.Lock()
@@ -185,8 +215,8 @@ func (r *Replica) syncOnce(ctx context.Context, maxSyncLTXFiles int) (result rep
 		}
 	}()
 
-	if err := ctx.Err(); err != nil {
-		return result, context.Cause(ctx)
+	if err := r.checkPublicationAllowed(ctx); err != nil {
+		return result, err
 	}
 
 	// Calculate current replica position if unknown or externally invalidated
@@ -291,7 +321,17 @@ func (r *Replica) lockSync(ctx context.Context) error {
 	return nil
 }
 
+func (r *Replica) checkPublicationAllowed(ctx context.Context) error {
+	if r.db == nil {
+		return nil
+	}
+	return r.db.ensurePublicationAllowed(ctx)
+}
+
 func (r *Replica) uploadLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID) (err error) {
+	if err := r.checkPublicationAllowed(ctx); err != nil {
+		return err
+	}
 	filename := r.db.LTXPath(level, minTXID, maxTXID)
 	f, err := os.Open(filename)
 	if err != nil {
@@ -299,8 +339,18 @@ func (r *Replica) uploadLTXFile(ctx context.Context, level int, minTXID, maxTXID
 	}
 	defer func() { _ = f.Close() }()
 
-	info, err := r.Client.WriteLTXFile(ctx, level, minTXID, maxTXID, f)
+	info, err := r.client().WriteLTXFile(ctx, level, minTXID, maxTXID, f)
 	if err != nil {
+		if r.db != nil && level == 0 && !errors.Is(err, ErrRecoveryRequired) {
+			if markErr := r.db.recordFailedUploadTXID(ctx, minTXID); markErr != nil {
+				_ = r.db.fenceRecoveryWithReason(
+					fmt.Sprintf("failed to persist ambiguous upload watermark for txid %s: %v", minTXID, markErr),
+					minTXID,
+					0,
+				)
+				return errors.Join(fmt.Errorf("write ltx file: %w", err), fmt.Errorf("record failed upload watermark: %w", markErr))
+			}
+		}
 		return fmt.Errorf("write ltx file: %w", err)
 	}
 	r.Logger().Debug("ltx file uploaded",
@@ -576,8 +626,19 @@ func (r *Replica) monitor(ctx context.Context) {
 					}
 				}
 
-				// Check for LTX errors and include recovery hints
-				if ltxErr, ok := errors.AsType[*LTXError](err); ok {
+				// Check for recovery-required fence before LTX auto-recovery.
+				if recErr, ok := errors.AsType[*RecoveryRequiredError](err); ok {
+					if time.Since(lastLogTime) >= SyncErrorLogInterval {
+						r.Logger().Error("monitor halted: replica recovery required",
+							"error", err,
+							"reason", recErr.Reason,
+							"destination", recErr.Destination,
+							"hint", recErr.Hint,
+							"consecutive_errors", consecutiveErrs,
+							"backoff", backoff)
+						lastLogTime = time.Now()
+					}
+				} else if ltxErr, ok := errors.AsType[*LTXError](err); ok {
 					// Log with rate limiting to avoid log spam during persistent errors.
 					if time.Since(lastLogTime) >= SyncErrorLogInterval {
 						if ltxErr.Hint != "" {
@@ -598,17 +659,15 @@ func (r *Replica) monitor(ctx context.Context) {
 					}
 
 					// Attempt auto-recovery only for missing/corrupt LTX files.
-					// Transient OS errors (EMFILE, EIO, EACCES) should retry
-					// with backoff rather than destructively resetting state.
+					// ResetLocalState clears corrupt local state and fences the
+					// old destination closed so a cutover to a fresh destination
+					// is required before resuming replication.
 					if r.AutoRecoverEnabled && ltxErr.IsAutoRecoverable() {
-						r.Logger().Warn("auto-recovery enabled, resetting local state")
+						r.Logger().Warn("auto-recovery enabled, resetting local state and fencing destination")
 						if resetErr := r.db.ResetLocalState(ctx); resetErr != nil {
 							r.Logger().Error("auto-recovery failed", "error", resetErr)
 						} else {
-							r.Logger().Info("auto-recovery complete, resuming replication")
-							// Reset backoff after successful recovery
-							backoff = 0
-							consecutiveErrs = 0
+							r.Logger().Warn("auto-recovery reset local state; recovery cutover to a new destination is required")
 						}
 					}
 				} else {
@@ -655,8 +714,12 @@ func (r *Replica) CreatedAt(ctx context.Context) (time.Time, error) {
 // TimeBounds returns the creation time & last updated time.
 // Returns zero time if no LTX files exist.
 func (r *Replica) TimeBounds(ctx context.Context) (createdAt, updatedAt time.Time, err error) {
+	return r.timeBoundsWithClient(ctx, r.client())
+}
+
+func (r *Replica) timeBoundsWithClient(ctx context.Context, client ReplicaClient) (createdAt, updatedAt time.Time, err error) {
 	for level := SnapshotLevel; level >= 0; level-- {
-		itr, err := r.Client.LTXFiles(ctx, level, 0, false)
+		itr, err := client.LTXFiles(ctx, level, 0, false)
 		if err != nil {
 			return createdAt, updatedAt, err
 		}
@@ -758,6 +821,10 @@ func (r *Replica) restore(ctx context.Context, opt RestoreOptions, restoredTXID 
 		return fmt.Errorf("unsupported integrity check mode: %d", opt.IntegrityCheck)
 	}
 
+	// Pin the client for the entire restore and follow lifecycle so a
+	// concurrent recovery cutover cannot mix histories across destinations.
+	client := r.client()
+
 	// In follow mode, if the database already exists, attempt crash recovery
 	// by reading the last applied TXID from the sidecar file.
 	if opt.Follow {
@@ -772,7 +839,7 @@ func (r *Replica) restore(ctx context.Context, opt RestoreOptions, restoredTXID 
 			// Validate saved TXID is still reachable. If the earliest snapshot
 			// starts after our saved TXID, retention has pruned the history
 			// and we can't catch up incrementally.
-			snapshotItr, itrErr := r.Client.LTXFiles(ctx, SnapshotLevel, 0, false)
+			snapshotItr, itrErr := client.LTXFiles(ctx, SnapshotLevel, 0, false)
 			if itrErr != nil {
 				return fmt.Errorf("cannot validate saved TXID for crash recovery: %w", itrErr)
 			}
@@ -793,15 +860,9 @@ func (r *Replica) restore(ctx context.Context, opt RestoreOptions, restoredTXID 
 				}
 
 				// A follow file legitimately runs ahead of the latest snapshot, so bound the check by the newest TXID across all levels.
-				var maxTXID ltx.TXID
-				for level := 0; level <= SnapshotLevel; level++ {
-					info, infoErr := r.MaxLTXFileInfo(ctx, level)
-					if infoErr != nil {
-						return fmt.Errorf("cannot validate saved TXID for crash recovery: %w", infoErr)
-					}
-					if info.MaxTXID > maxTXID {
-						maxTXID = info.MaxTXID
-					}
+				maxTXID, infoErr := remoteMaxTXIDAcrossLevels(ctx, client)
+				if infoErr != nil {
+					return fmt.Errorf("cannot validate saved TXID for crash recovery: %w", infoErr)
 				}
 				if txid > maxTXID {
 					return fmt.Errorf("cannot resume follow mode: saved TXID %s is ahead of the replica's latest TXID %s; delete %s and %s-txid to re-restore", txid, maxTXID, opt.OutputPath, opt.OutputPath)
@@ -809,7 +870,7 @@ func (r *Replica) restore(ctx context.Context, opt RestoreOptions, restoredTXID 
 			}
 
 			r.Logger().Info("resuming follow mode from crash recovery", "txid", txid, "output", opt.OutputPath)
-			return r.follow(ctx, opt.OutputPath, txid, opt.FollowInterval, opt.FollowLockTimeout)
+			return r.followWithClient(ctx, client, opt.OutputPath, txid, opt.FollowInterval, opt.FollowLockTimeout)
 		}
 	}
 
@@ -823,18 +884,18 @@ func (r *Replica) restore(ctx context.Context, opt RestoreOptions, restoredTXID 
 	// Compare v0.3.x and LTX formats to find the best backup (unless TXID is specified).
 	// Skip V3 format when follow mode is enabled (V3 doesn't support incremental following).
 	if opt.TXID == 0 && !opt.Follow {
-		if client, ok := r.Client.(ReplicaClientV3); ok {
-			useV3, err := r.shouldUseV3Restore(ctx, client, opt.Timestamp)
+		if v3Client, ok := client.(ReplicaClientV3); ok {
+			useV3, err := r.shouldUseV3Restore(ctx, client, v3Client, opt.Timestamp)
 			if err != nil {
 				return err
 			}
 			if useV3 {
-				return r.RestoreV3(ctx, opt)
+				return r.restoreV3WithClient(ctx, v3Client, opt)
 			}
 		}
 	}
 
-	infos, err := CalcRestorePlan(ctx, r.Client, opt.TXID, opt.Timestamp, r.Logger())
+	infos, err := CalcRestorePlan(ctx, client, opt.TXID, opt.Timestamp, r.Logger())
 	if err != nil {
 		return fmt.Errorf("cannot calc restore plan: %w", err)
 	}
@@ -861,7 +922,7 @@ func (r *Replica) restore(ctx context.Context, opt RestoreOptions, restoredTXID 
 
 	targetTXID := infos[len(infos)-1].MaxTXID
 	for attempt := 0; ; attempt++ {
-		err := r.restorePlan(ctx, f, infos)
+		err := r.restorePlan(ctx, client, f, infos)
 		if err == nil {
 			break
 		}
@@ -879,7 +940,7 @@ func (r *Replica) restore(ctx context.Context, opt RestoreOptions, restoredTXID 
 		if opt.TXID == 0 && opt.Timestamp.IsZero() {
 			replanTXID = 0
 		}
-		infos, err = CalcRestorePlan(ctx, r.Client, replanTXID, time.Time{}, r.Logger())
+		infos, err = CalcRestorePlan(ctx, client, replanTXID, time.Time{}, r.Logger())
 		if err != nil {
 			if replanTXID != 0 && errors.Is(err, ErrTxNotAvailable) {
 				return fmt.Errorf("restore target txid %s is no longer available: %w", targetTXID, err)
@@ -943,7 +1004,7 @@ func (r *Replica) restore(ctx context.Context, opt RestoreOptions, restoredTXID 
 		if err := WriteTXIDFile(opt.OutputPath, maxTXID); err != nil {
 			return fmt.Errorf("write initial txid file: %w", err)
 		}
-		return r.follow(ctx, opt.OutputPath, maxTXID, opt.FollowInterval, opt.FollowLockTimeout)
+		return r.followWithClient(ctx, client, opt.OutputPath, maxTXID, opt.FollowInterval, opt.FollowLockTimeout)
 	}
 
 	if restoredTXID != nil {
@@ -962,12 +1023,12 @@ const restoreOpenConcurrency = 32
 // openRestoreFiles opens every file of a restore plan concurrently. A file
 // that fails to open has a nil stream; its ResumableReader retries it on
 // first read.
-func (r *Replica) openRestoreFiles(ctx context.Context, infos []*ltx.FileInfo) ([]*internal.ResumableReader, error) {
+func (r *Replica) openRestoreFiles(ctx context.Context, client ReplicaClient, infos []*ltx.FileInfo) ([]*internal.ResumableReader, error) {
 	readers := make([]*internal.ResumableReader, 0, len(infos))
 	sem := semaphore.NewWeighted(restoreOpenConcurrency)
 	var wg sync.WaitGroup
 	for _, info := range infos {
-		rd := internal.NewResumableReader(ctx, r.Client, info.Level, info.MinTXID, info.MaxTXID, info.Size, nil, r.Logger())
+		rd := internal.NewResumableReader(ctx, client, info.Level, info.MinTXID, info.MaxTXID, info.Size, nil, r.Logger())
 		readers = append(readers, rd)
 		if err := sem.Acquire(ctx, 1); err != nil {
 			wg.Wait()
@@ -1015,7 +1076,7 @@ func newRestoreCompactor(w io.Writer, rdrs []io.Reader, spillDir string) (*ltx.C
 	return c, nil
 }
 
-func (r *Replica) restorePlan(ctx context.Context, f *os.File, infos []*ltx.FileInfo) error {
+func (r *Replica) restorePlan(ctx context.Context, client ReplicaClient, f *os.File, infos []*ltx.FileInfo) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	r.Logger().Debug("restore plan", "n", len(infos), "txid", infos[len(infos)-1].MaxTXID, "timestamp", infos[len(infos)-1].CreatedAt)
@@ -1037,7 +1098,7 @@ func (r *Replica) restorePlan(ctx context.Context, f *os.File, infos []*ltx.File
 		}
 	}
 
-	readers, err := r.openRestoreFiles(ctx, infos)
+	readers, err := r.openRestoreFiles(ctx, client, infos)
 	if err != nil {
 		return err
 	}
@@ -1103,6 +1164,10 @@ func sweepFollowSpools(outputPath string) error {
 // applying them to the restored database. It blocks until the context is
 // cancelled (e.g. Ctrl+C). Returns nil on clean shutdown.
 func (r *Replica) follow(ctx context.Context, outputPath string, lastTXID ltx.TXID, interval, lockTimeout time.Duration) error {
+	return r.followWithClient(ctx, r.client(), outputPath, lastTXID, interval, lockTimeout)
+}
+
+func (r *Replica) followWithClient(ctx context.Context, client ReplicaClient, outputPath string, lastTXID ltx.TXID, interval, lockTimeout time.Duration) error {
 	walPath := outputPath + "-wal"
 	if info, err := os.Stat(walPath); err == nil {
 		if info.Size() > 0 {
@@ -1159,7 +1224,7 @@ func (r *Replica) follow(ctx context.Context, outputPath string, lastTXID ltx.TX
 			r.Logger().Info("follow mode stopped")
 			return nil
 		case <-ticker.C:
-			newTXID, err := r.applyNewLTXFiles(ctx, f, lastTXID, pageSize, lockTimeout)
+			newTXID, err := r.applyNewLTXFilesWithClient(ctx, client, f, lastTXID, pageSize, lockTimeout)
 			if err != nil {
 				err = fmt.Errorf("follow: apply updates: %w", err)
 			}
@@ -1234,13 +1299,17 @@ func onlyContextError(err, ctxErr error) bool {
 // It starts from level 0 and falls back to higher levels if there are gaps
 // (e.g., level 0 files were compacted away).
 func (r *Replica) applyNewLTXFiles(ctx context.Context, f *os.File, afterTXID ltx.TXID, pageSize uint32, lockTimeout time.Duration) (ltx.TXID, error) {
+	return r.applyNewLTXFilesWithClient(ctx, r.client(), f, afterTXID, pageSize, lockTimeout)
+}
+
+func (r *Replica) applyNewLTXFilesWithClient(ctx context.Context, client ReplicaClient, f *os.File, afterTXID ltx.TXID, pageSize uint32, lockTimeout time.Duration) (ltx.TXID, error) {
 	currentTXID := afterTXID
 
 	// Poll level 0 for the most recent incremental files. Level 0 files hold
 	// a single TXID, so seeking from currentTXID also returns the last applied
 	// file while it still exists. Seeing it means level 0 has not been
 	// compacted past us, so an idle tick doesn't need to search higher levels.
-	itr, err := r.Client.LTXFiles(ctx, 0, currentTXID, false)
+	itr, err := client.LTXFiles(ctx, 0, currentTXID, false)
 	if err != nil {
 		return currentTXID, fmt.Errorf("list level 0 ltx files: %w", err)
 	}
@@ -1262,7 +1331,7 @@ func (r *Replica) applyNewLTXFiles(ctx context.Context, f *os.File, afterTXID lt
 
 		// If there's a gap, try to fill it from higher compaction levels.
 		if info.MinTXID > currentTXID+1 {
-			currentTXID, err = r.fillFollowGap(ctx, f, currentTXID, info.MinTXID, pageSize, lockTimeout)
+			currentTXID, err = r.fillFollowGap(ctx, client, f, currentTXID, info.MinTXID, pageSize, lockTimeout)
 			if err != nil {
 				return closeLevel0(err)
 			}
@@ -1281,7 +1350,7 @@ func (r *Replica) applyNewLTXFiles(ctx context.Context, f *os.File, afterTXID lt
 			continue
 		}
 
-		if err := r.applyLTXFile(ctx, f, info, pageSize, lockTimeout); err != nil {
+		if err := r.applyLTXFileWithClient(ctx, client, f, info, pageSize, lockTimeout); err != nil {
 			return closeLevel0(fmt.Errorf(
 				"apply ltx file (level=%d, min=%s, max=%s): %w",
 				info.Level, info.MinTXID, info.MaxTXID, err,
@@ -1298,7 +1367,7 @@ func (r *Replica) applyNewLTXFiles(ctx context.Context, f *os.File, afterTXID lt
 	}
 
 	if !sawLevel0 {
-		return r.fillFollowGap(ctx, f, currentTXID, currentTXID+1, pageSize, lockTimeout)
+		return r.fillFollowGap(ctx, client, f, currentTXID, currentTXID+1, pageSize, lockTimeout)
 	}
 
 	return currentTXID, nil
@@ -1312,8 +1381,12 @@ func (r *Replica) applyNewLTXFiles(ctx context.Context, f *os.File, afterTXID lt
 // (bytes 18-19) to indicate DELETE journal mode instead of WAL mode, and
 // increment the file change counter (bytes 24-27) to invalidate cached
 // pages in other connections.
-func (r *Replica) applyLTXFile(ctx context.Context, f *os.File, info *ltx.FileInfo, pageSize uint32, lockTimeout time.Duration) (retErr error) {
-	rc, err := r.Client.OpenLTXFile(ctx, info.Level, info.MinTXID, info.MaxTXID, 0, 0)
+func (r *Replica) applyLTXFile(ctx context.Context, f *os.File, info *ltx.FileInfo, pageSize uint32, lockTimeout time.Duration) error {
+	return r.applyLTXFileWithClient(ctx, r.client(), f, info, pageSize, lockTimeout)
+}
+
+func (r *Replica) applyLTXFileWithClient(ctx context.Context, client ReplicaClient, f *os.File, info *ltx.FileInfo, pageSize uint32, lockTimeout time.Duration) (retErr error) {
+	rc, err := client.OpenLTXFile(ctx, info.Level, info.MinTXID, info.MaxTXID, 0, 0)
 	if err != nil {
 		return fmt.Errorf("open ltx file: %w", err)
 	}
@@ -1446,11 +1519,11 @@ func (r *Replica) applyLTXFile(ctx context.Context, f *os.File, info *ltx.FileIn
 
 // fillFollowGap attempts to bridge a gap in level 0 files by searching
 // higher compaction levels for a file that covers the missing TXID range.
-func (r *Replica) fillFollowGap(ctx context.Context, f *os.File, afterTXID ltx.TXID, gapMinTXID ltx.TXID, pageSize uint32, lockTimeout time.Duration) (ltx.TXID, error) {
+func (r *Replica) fillFollowGap(ctx context.Context, client ReplicaClient, f *os.File, afterTXID ltx.TXID, gapMinTXID ltx.TXID, pageSize uint32, lockTimeout time.Duration) (ltx.TXID, error) {
 	currentTXID := afterTXID
 
 	for level := 1; level < SnapshotLevel; level++ {
-		itr, err := r.Client.LTXFiles(ctx, level, 0, false)
+		itr, err := client.LTXFiles(ctx, level, 0, false)
 		if err != nil {
 			return currentTXID, fmt.Errorf("list level %d ltx files: %w", level, err)
 		}
@@ -1478,7 +1551,7 @@ func (r *Replica) fillFollowGap(ctx context.Context, f *os.File, afterTXID ltx.T
 				continue
 			}
 
-			if err := r.applyLTXFile(ctx, f, info, pageSize, lockTimeout); err != nil {
+			if err := r.applyLTXFileWithClient(ctx, client, f, info, pageSize, lockTimeout); err != nil {
 				return closeLevel(fmt.Errorf(
 					"apply gap-fill ltx file (level=%d, min=%s, max=%s): %w",
 					info.Level, info.MinTXID, info.MaxTXID, err,
@@ -1506,12 +1579,21 @@ func (r *Replica) fillFollowGap(ctx context.Context, f *os.File, afterTXID ltx.T
 	}
 
 	if gapMinTXID > currentTXID+1 {
-		snapshot, err := r.MaxLTXFileInfo(ctx, SnapshotLevel)
+		itr, err := client.LTXFiles(ctx, SnapshotLevel, 0, false)
 		if err != nil {
 			return currentTXID, fmt.Errorf("max snapshot ltx file: %w", err)
 		}
+		var snapshot ltx.FileInfo
+		for itr.Next() {
+			if item := itr.Item(); item.MaxTXID > snapshot.MaxTXID {
+				snapshot = *item
+			}
+		}
+		if err := errors.Join(itr.Err(), itr.Close()); err != nil {
+			return currentTXID, fmt.Errorf("max snapshot ltx file: %w", err)
+		}
 		if snapshot.MaxTXID > currentTXID && snapshot.MaxTXID >= gapMinTXID-1 {
-			if err := r.applyLTXFile(ctx, f, &snapshot, pageSize, lockTimeout); err != nil {
+			if err := r.applyLTXFileWithClient(ctx, client, f, &snapshot, pageSize, lockTimeout); err != nil {
 				return currentTXID, fmt.Errorf(
 					"apply snapshot gap-fill ltx file (level=%d, min=%s, max=%s): %w",
 					snapshot.Level, snapshot.MinTXID, snapshot.MaxTXID, err,
@@ -1526,10 +1608,14 @@ func (r *Replica) fillFollowGap(ctx context.Context, f *os.File, afterTXID ltx.T
 
 // RestoreV3 restores from a v0.3.x format backup.
 func (r *Replica) RestoreV3(ctx context.Context, opt RestoreOptions) error {
-	client, ok := r.Client.(ReplicaClientV3)
+	client, ok := r.client().(ReplicaClientV3)
 	if !ok {
 		return fmt.Errorf("replica client does not support v0.3.x restore")
 	}
+	return r.restoreV3WithClient(ctx, client, opt)
+}
+
+func (r *Replica) restoreV3WithClient(ctx context.Context, client ReplicaClientV3, opt RestoreOptions) error {
 
 	// Validate options.
 	if opt.OutputPath == "" {
@@ -1858,15 +1944,15 @@ func (r *Replica) findBestV3SnapshotForTimestamp(ctx context.Context, client Rep
 
 // shouldUseV3Restore determines whether to use v0.3.x restore instead of LTX.
 // Returns true if v0.3.x has a better backup for the given options.
-func (r *Replica) shouldUseV3Restore(ctx context.Context, client ReplicaClientV3, timestamp time.Time) (bool, error) {
+func (r *Replica) shouldUseV3Restore(ctx context.Context, client ReplicaClient, v3Client ReplicaClientV3, timestamp time.Time) (bool, error) {
 	// Get v0.3.x time bounds.
-	_, v3UpdatedAt, err := r.TimeBoundsV3(ctx, client)
+	_, v3UpdatedAt, err := r.TimeBoundsV3(ctx, v3Client)
 	if err != nil {
 		return false, fmt.Errorf("get v0.3.x time bounds: %w", err)
 	}
 
-	// Get LTX time bounds.
-	_, ltxUpdatedAt, err := r.TimeBounds(ctx)
+	// Get LTX time bounds using the pinned client.
+	_, ltxUpdatedAt, err := r.timeBoundsWithClient(ctx, client)
 	if err != nil {
 		return false, fmt.Errorf("get LTX time bounds: %w", err)
 	}
@@ -1885,12 +1971,12 @@ func (r *Replica) shouldUseV3Restore(ctx context.Context, client ReplicaClientV3
 	// Both formats have backups - compare based on timestamp or latest.
 	if !timestamp.IsZero() {
 		// With timestamp: use format with best snapshot before timestamp.
-		v3Snapshot, err := r.findBestV3SnapshotForTimestamp(ctx, client, timestamp)
+		v3Snapshot, err := r.findBestV3SnapshotForTimestamp(ctx, v3Client, timestamp)
 		if err != nil {
 			return false, fmt.Errorf("find v0.3.x snapshot: %w", err)
 		}
 
-		ltxSnapshot, err := r.findBestLTXSnapshotForTimestamp(ctx, timestamp)
+		ltxSnapshot, err := r.findBestLTXSnapshotForTimestamp(ctx, client, timestamp)
 		if err != nil {
 			return false, fmt.Errorf("find LTX snapshot: %w", err)
 		}
@@ -1955,9 +2041,9 @@ func (r *Replica) TimeBoundsV3(ctx context.Context, client ReplicaClientV3) (cre
 
 // findBestLTXSnapshotForTimestamp returns the best LTX snapshot for the given timestamp.
 // Returns nil if no suitable snapshot exists.
-func (r *Replica) findBestLTXSnapshotForTimestamp(ctx context.Context, timestamp time.Time) (*ltx.FileInfo, error) {
+func (r *Replica) findBestLTXSnapshotForTimestamp(ctx context.Context, client ReplicaClient, timestamp time.Time) (*ltx.FileInfo, error) {
 	// Find snapshots at the snapshot level that are before the timestamp.
-	snapshots, err := FindLTXFiles(ctx, r.Client, SnapshotLevel, true, func(info *ltx.FileInfo) (bool, error) {
+	snapshots, err := FindLTXFiles(ctx, client, SnapshotLevel, true, func(info *ltx.FileInfo) (bool, error) {
 		return info.CreatedAt.Before(timestamp), nil
 	})
 	if err != nil {
