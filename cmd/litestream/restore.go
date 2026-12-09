@@ -195,6 +195,21 @@ func (c *RestoreCommand) dryRunPlan(ctx context.Context, source string, r *lites
 		return RestorePlan{}, fmt.Errorf("cannot use -dry-run with -f")
 	}
 
+	// Automatic/timestamp restores can fall back to legacy v0.3 backups on
+	// mixed replicas. Refuse to emit an LTX-only preview when legacy backups
+	// exist unless an explicit TXID selects LTX.
+	if opt.TXID == 0 {
+		if v3Client, ok := r.Client.(litestream.ReplicaClientV3); ok {
+			gens, err := v3Client.GenerationsV3(ctx)
+			if err != nil {
+				return RestorePlan{}, fmt.Errorf("check legacy v0.3 generations: %w", err)
+			}
+			if len(gens) > 0 {
+				return RestorePlan{}, errors.New("restore preview is not supported when legacy v0.3 backups are present without an explicit txid")
+			}
+		}
+	}
+
 	infos, err := litestream.CalcRestorePlan(ctx, r.Client, opt.TXID, opt.Timestamp, r.Logger())
 	if err != nil {
 		return RestorePlan{}, err

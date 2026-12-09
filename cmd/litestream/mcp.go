@@ -122,6 +122,8 @@ func NewMCPWithOptions(ctx context.Context, opts MCPOptions) (*MCPServer, error)
 	mcp.AddTool(mcpServer, databasesTool, databasesHandler)
 	restoreTool, restoreHandler := newRestoreTool(opts, s.restoreLocks)
 	mcp.AddTool(mcpServer, restoreTool, restoreHandler)
+	restorePlanTool, restorePlanHandler := newRestorePlanTool(opts)
+	mcp.AddTool(mcpServer, restorePlanTool, restorePlanHandler)
 	ltxTool, ltxHandler := newLTXTool(opts)
 	mcp.AddTool(mcpServer, ltxTool, ltxHandler)
 	versionTool, versionHandler := VersionTool()
@@ -808,6 +810,7 @@ type restoreInput struct {
 	Parallelism     *string `json:"parallelism,omitempty" jsonschema:"Deprecated. Accepted for compatibility but has no effect in 0.5.x. Optional."`
 	IfDBNotExists   *bool   `json:"if_db_not_exists,omitempty" jsonschema:"Skip restore if the database already exists. Optional."`
 	IfReplicaExists *bool   `json:"if_replica_exists,omitempty" jsonschema:"Skip restore if no backups are found. Optional."`
+	IntegrityCheck  *string `json:"integrity_check,omitempty" jsonschema:"Post-restore SQLite integrity check mode: none, quick, or full. Defaults to none. Optional."`
 }
 
 type restoreOutput struct {
@@ -867,10 +870,27 @@ func newRestoreTool(opts MCPOptions, locks *pathAdmission) (*mcp.Tool, mcp.ToolH
 			opt.Parallelism = p
 		}
 
+		integrityCheckMode := "none"
+		if input.IntegrityCheck != nil && *input.IntegrityCheck != "" {
+			switch *input.IntegrityCheck {
+			case "none":
+				opt.IntegrityCheck = litestream.IntegrityCheckNone
+				integrityCheckMode = "none"
+			case "quick":
+				opt.IntegrityCheck = litestream.IntegrityCheckQuick
+				integrityCheckMode = "quick"
+			case "full":
+				opt.IntegrityCheck = litestream.IntegrityCheckFull
+				integrityCheckMode = "full"
+			default:
+				return nil, restoreOutput{}, fmt.Errorf("invalid integrity_check %q: must be none, quick, or full", *input.IntegrityCheck)
+			}
+		}
+
 		ifDBNotExists := input.IfDBNotExists != nil && *input.IfDBNotExists
 		ifReplicaExists := input.IfReplicaExists != nil && *input.IfReplicaExists
 
-		r, skipped, err := resolveRestoreReplica(ctx, opts, input.Path, input.Config, ifDBNotExists, &opt)
+		r, skipped, err := resolveRestoreReplica(ctx, opts, input.Path, input.Config, ifDBNotExists, true, &opt)
 		if err != nil {
 			return nil, restoreOutput{}, err
 		}
@@ -928,7 +948,7 @@ func newRestoreTool(opts MCPOptions, locks *pathAdmission) (*mcp.Tool, mcp.ToolH
 			return nil, restoreOutput{}, err
 		}
 
-		res, err := restoreCmd.restore(ctx, r, opt, "none")
+		res, err := restoreCmd.restore(ctx, r, opt, integrityCheckMode)
 		if errors.Is(err, litestream.ErrTxNotAvailable) {
 			if ifReplicaExists {
 				out := restoreOutput{
@@ -959,13 +979,15 @@ func newRestoreTool(opts MCPOptions, locks *pathAdmission) (*mcp.Tool, mcp.ToolH
 	}
 }
 
-func resolveRestoreReplica(ctx context.Context, opts MCPOptions, sourcePath string, configOverride *string, ifDBNotExists bool, opt *litestream.RestoreOptions) (*litestream.Replica, bool, error) {
+func resolveRestoreReplica(ctx context.Context, opts MCPOptions, sourcePath string, configOverride *string, ifDBNotExists, checkDestination bool, opt *litestream.RestoreOptions) (*litestream.Replica, bool, error) {
 	if litestream.IsURL(sourcePath) {
 		if opt.OutputPath == "" {
 			return nil, false, errors.New("output path is required when restoring from a replica URL")
 		}
-		if err := validateRestoreDestination(opts, sourcePath, opt.OutputPath); err != nil {
-			return nil, false, err
+		if checkDestination {
+			if err := validateRestoreDestination(opts, sourcePath, opt.OutputPath); err != nil {
+				return nil, false, err
+			}
 		}
 		if ifDBNotExists {
 			if _, err := os.Stat(opt.OutputPath); err == nil {
@@ -1013,8 +1035,10 @@ func resolveRestoreReplica(ctx context.Context, opts MCPOptions, sourcePath stri
 	if opt.OutputPath == "" {
 		opt.OutputPath = dbPath
 	}
-	if err := validateRestoreDestination(opts, sourcePath, opt.OutputPath); err != nil {
-		return nil, false, errors.Join(err, closeReplicaClient(db.Replica.Client))
+	if checkDestination {
+		if err := validateRestoreDestination(opts, sourcePath, opt.OutputPath); err != nil {
+			return nil, false, errors.Join(err, closeReplicaClient(db.Replica.Client))
+		}
 	}
 	if ifDBNotExists {
 		if _, err := os.Stat(opt.OutputPath); err == nil {
@@ -1034,6 +1058,108 @@ func resolveRestoreOutputPath(input restoreInput) string {
 		return *input.LegacyOutput
 	}
 	return ""
+}
+
+type restorePlanInput struct {
+	Path      string  `json:"path" jsonschema:"Database path or replica URL."`
+	Output    *string `json:"output,omitempty" jsonschema:"Target output path for the restore plan. Required for replica URLs; defaults to the database path for configured databases. Optional."`
+	Config    *string `json:"config,omitempty" jsonschema:"Path to the Litestream config file. Optional."`
+	TXID      *string `json:"txid,omitempty" jsonschema:"Preview restore up to a specific transaction ID. Optional."`
+	Timestamp *string `json:"timestamp,omitempty" jsonschema:"Preview restore to a specific point-in-time (RFC3339). Optional."`
+}
+
+func RestorePlanTool(configPath string) (*mcp.Tool, mcp.ToolHandlerFor[restorePlanInput, RestorePlan]) {
+	return newRestorePlanTool(MCPOptions{ConfigPath: configPath})
+}
+
+func newRestorePlanTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[restorePlanInput, RestorePlan]) {
+	inputSchema := nonNullableInputSchema[restorePlanInput]()
+	requireNonEmptySchemaString(inputSchema, "path")
+	tool := &mcp.Tool{
+		Name:        "litestream_restore_plan",
+		Description: "Preview the LTX files that a restore would fetch without writing or modifying any local files.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+		InputSchema: inputSchema,
+	}
+
+	return tool, func(ctx context.Context, _ *mcp.CallToolRequest, input restorePlanInput) (_ *mcp.CallToolResult, _ RestorePlan, retErr error) {
+		if err := validateRequiredPath(input.Path); err != nil {
+			return nil, RestorePlan{}, err
+		}
+		if err := validateSourcePath(opts, input.Path); err != nil {
+			return nil, RestorePlan{}, err
+		}
+
+		opt := litestream.NewRestoreOptions()
+		if input.Output != nil && *input.Output != "" {
+			opt.OutputPath = *input.Output
+		}
+		if input.TXID != nil && *input.TXID != "" {
+			txid, err := ltx.ParseTXID(*input.TXID)
+			if err != nil {
+				return nil, RestorePlan{}, fmt.Errorf("invalid txid: %w", err)
+			}
+			opt.TXID = txid
+		}
+		if input.Timestamp != nil && *input.Timestamp != "" {
+			ts, err := time.Parse(time.RFC3339, *input.Timestamp)
+			if err != nil {
+				return nil, RestorePlan{}, errors.New("invalid timestamp, must specify in RFC3339 format (e.g. 2000-01-01T00:00:00Z)")
+			}
+			opt.Timestamp = ts
+		}
+
+		r, _, err := resolveRestoreReplica(ctx, opts, input.Path, input.Config, false, false, &opt)
+		if err != nil {
+			return nil, RestorePlan{}, err
+		}
+		defer func() {
+			if closeErr := closeReplicaClient(r.Client); closeErr != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("close replica client: %w", closeErr))
+			}
+		}()
+
+		plan, err := (&RestoreCommand{}).dryRunPlan(ctx, redactSourceURL(input.Path), r, opt)
+		if errors.Is(err, litestream.ErrTxNotAvailable) {
+			return nil, RestorePlan{}, fmt.Errorf("no matching backup files available: %w", err)
+		} else if err != nil {
+			return nil, RestorePlan{}, err
+		}
+
+		var buf strings.Builder
+		fmt.Fprintf(&buf, "Restore plan for %s -> %s (%s): %d file(s), txid %s-%s\n",
+			plan.Source, plan.TargetPath, plan.Replica, len(plan.Files), plan.MinTXID, plan.MaxTXID)
+		return textResult(buf.String()), plan, nil
+	}
+}
+
+func redactSourceURL(raw string) string {
+	if !litestream.IsURL(raw) {
+		return raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "<redacted-url>"
+	}
+	if u.User != nil {
+		u.User = url.User("redacted")
+	}
+	if u.RawQuery != "" {
+		q := u.Query()
+		for k := range q {
+			lower := strings.ToLower(k)
+			if strings.Contains(lower, "secret") ||
+				strings.Contains(lower, "token") ||
+				strings.Contains(lower, "pass") ||
+				strings.Contains(lower, "key") ||
+				strings.Contains(lower, "sig") ||
+				strings.Contains(lower, "cred") {
+				q.Set(k, "REDACTED")
+			}
+		}
+		u.RawQuery = q.Encode()
+	}
+	return u.String()
 }
 
 type versionInput struct{}
