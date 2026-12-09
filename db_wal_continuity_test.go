@@ -2,8 +2,11 @@ package litestream_test
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/binary"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -150,6 +153,290 @@ func TestDB_WALContinuityAfterPowerLoss(t *testing.T) {
 		execContinuity(t, sqldb, `UPDATE t SET v = ? WHERE id = 50`, "kept")
 		assertReplicaMatches(t, db, sqldb)
 	})
+
+	// A stale advisory checksum (TXID behind the latest durable L0 file,
+	// simulating an unflushed wal-checksum.json across a power loss) must
+	// trigger a safe resnapshot on restart.
+	t.Run("StaleChecksumTXIDResnapshots", func(t *testing.T) {
+		c := setupPowerLoss(t)
+		checksumPath := filepath.Join(litestream.NewDB(c.path).LTXDir(), "wal-checksum.json")
+		raw, err := os.ReadFile(checksumPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var meta map[string]any
+		if err := json.Unmarshal(raw, &meta); err != nil {
+			t.Fatal(err)
+		}
+		meta["txid"] = meta["txid"].(float64) - 1
+		updated, err := json.Marshal(meta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(checksumPath, updated, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		db := openContinuityDB(t, c)
+		sqldb := testingutil.MustOpenSQLDB(t, c.path)
+		defer testingutil.MustCloseSQLDB(t, sqldb)
+		before, err := db.Pos()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		after, err := db.Pos()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.TXID != before.TXID+1 {
+			t.Fatalf("expected one resnapshot transaction after stale checksum txid, txid advanced from %s to %s", before.TXID, after.TXID)
+		}
+		assertReplicaMatches(t, db, sqldb)
+	})
+
+	// A clean restart after a PASSIVE checkpoint WAL reset (#1616) must
+	// preserve incremental sync with the updated salt in wal-checksum.json.
+	t.Run("PassiveCheckpointRestart", func(t *testing.T) {
+		ctx := t.Context()
+		dir := t.TempDir()
+		c := powerLoss{path: filepath.Join(t.TempDir(), "db"), replicaDir: t.TempDir()}
+
+		sqldb := testingutil.MustOpenSQLDB(t, filepath.Join(dir, "db"))
+		if _, err := sqldb.ExecContext(ctx, `CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)`); err != nil {
+			t.Fatal(err)
+		}
+		execContinuity(t, sqldb, `INSERT INTO t (v, id) VALUES (?, ?)`, "v1", 0)
+		execContinuity(t, sqldb, `INSERT INTO t (v, id) VALUES (?, ?)`, "v1", 10)
+		execContinuity(t, sqldb, `INSERT INTO t (v, id) VALUES (?, ?)`, "v1", 50)
+		execContinuity(t, sqldb, `INSERT INTO t (v, id) VALUES (?, ?)`, "v1", 100)
+
+		db := openContinuityDB(t, powerLoss{path: filepath.Join(dir, "db"), replicaDir: c.replicaDir})
+		if err := db.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Checkpoint(ctx, litestream.CheckpointModePassive); err != nil {
+			t.Fatal(err)
+		}
+		execContinuity(t, sqldb, `UPDATE t SET v = ? WHERE id = 10`, "after-passive")
+		if err := db.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Replica.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.CopyFS(filepath.Dir(c.path), os.DirFS(dir)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(c.path + "-shm"); err != nil {
+			t.Fatal(err)
+		}
+		testingutil.MustCloseSQLDB(t, sqldb)
+		if err := db.Close(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		restarted := openContinuityDB(t, c)
+		sqldb2 := testingutil.MustOpenSQLDB(t, c.path)
+		defer testingutil.MustCloseSQLDB(t, sqldb2)
+		before, err := restarted.Pos()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := restarted.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		after, err := restarted.Pos()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.TXID != before.TXID {
+			t.Fatalf("unexpected resnapshot after passive checkpoint restart: txid advanced from %s to %s", before.TXID, after.TXID)
+		}
+		assertReplicaMatches(t, restarted, sqldb2)
+	})
+
+	// Trailing uncommitted frames present during sync must not pollute the
+	// saved CommitChecksum; a subsequent clean restart must stay incremental.
+	t.Run("TrailingUncommittedFrames", func(t *testing.T) {
+		ctx := t.Context()
+		dir := t.TempDir()
+		c := powerLoss{path: filepath.Join(t.TempDir(), "db"), replicaDir: t.TempDir()}
+
+		sqldb := testingutil.MustOpenSQLDB(t, filepath.Join(dir, "db"))
+		if _, err := sqldb.ExecContext(ctx, `CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)`); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []int{0, 10, 50, 100} {
+			execContinuity(t, sqldb, `INSERT INTO t (v, id) VALUES (?, ?)`, "v1", id)
+		}
+
+		db := openContinuityDB(t, powerLoss{path: filepath.Join(dir, "db"), replicaDir: c.replicaDir})
+		if err := db.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// Commit one change, then spill an uncommitted transaction into the WAL.
+		execContinuity(t, sqldb, `UPDATE t SET v = ? WHERE id = 0`, "committed")
+		tx, err := sqldb.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range 50 {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO t (id, v) VALUES (?, ?)`, 1000+i, strings.Repeat("u", 4000)); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		if err := db.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Replica.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Rollback(); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.CopyFS(filepath.Dir(c.path), os.DirFS(dir)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(c.path + "-shm"); err != nil {
+			t.Fatal(err)
+		}
+		testingutil.MustCloseSQLDB(t, sqldb)
+		if err := db.Close(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		restarted := openContinuityDB(t, c)
+		sqldb2 := testingutil.MustOpenSQLDB(t, c.path)
+		defer testingutil.MustCloseSQLDB(t, sqldb2)
+		before, err := restarted.Pos()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := restarted.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		after, err := restarted.Pos()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.TXID != before.TXID {
+			t.Fatalf("unexpected resnapshot after trailing uncommitted frames: txid advanced from %s to %s", before.TXID, after.TXID)
+		}
+		assertReplicaMatches(t, restarted, sqldb2)
+	})
+
+	// A single-frame WAL (offset == WALHeaderSize + frameSize) skips
+	// lastPageMatch; continuity verification must still detect a corrupted
+	// first frame on restart and resnapshot.
+	t.Run("SingleFrameWALCorruption", func(t *testing.T) {
+		ctx := t.Context()
+		dir := t.TempDir()
+		c := powerLoss{path: filepath.Join(t.TempDir(), "db"), replicaDir: t.TempDir()}
+
+		sqldb := testingutil.MustOpenSQLDB(t, filepath.Join(dir, "db"))
+		if _, err := sqldb.ExecContext(ctx, `CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)`); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []int{0, 10, 50, 100} {
+			execContinuity(t, sqldb, `INSERT INTO t (v, id) VALUES (?, ?)`, "v1", id)
+		}
+
+		db := openContinuityDB(t, powerLoss{path: filepath.Join(dir, "db"), replicaDir: c.replicaDir})
+		if err := db.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Checkpoint(ctx, litestream.CheckpointModeTruncate); err != nil {
+			t.Fatal(err)
+		}
+		// One single-page update produces a 1-frame WAL after TRUNCATE.
+		execContinuity(t, sqldb, `UPDATE t SET v = ? WHERE id = 0`, "lost-single-frame")
+		if err := db.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Replica.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.CopyFS(filepath.Dir(c.path), os.DirFS(dir)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(c.path + "-shm"); err != nil {
+			t.Fatal(err)
+		}
+		testingutil.MustCloseSQLDB(t, sqldb)
+		if err := db.Close(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// Corrupt the first (and only) WAL frame payload.
+		f, err := os.OpenFile(c.path+"-wal", os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteAt(bytes.Repeat([]byte{0xff}, 512), litestream.WALHeaderSize+litestream.WALFrameHeaderSize); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		restarted := openContinuityDB(t, c)
+		before, err := restarted.Pos()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := restarted.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		after, err := restarted.Pos()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.TXID != before.TXID+1 {
+			t.Fatalf("expected resnapshot for corrupted single-frame WAL, txid advanced from %s to %s", before.TXID, after.TXID)
+		}
+		sqldb2 := testingutil.MustOpenSQLDB(t, c.path)
+		defer testingutil.MustCloseSQLDB(t, sqldb2)
+		assertReplicaMatches(t, restarted, sqldb2)
+	})
+
+	// Context cancellation during continuity verification must return the
+	// context error rather than triggering a false resnapshot.
+	t.Run("ContextCanceled", func(t *testing.T) {
+		c := setupPowerLoss(t)
+		db := openContinuityDB(t, c)
+		sqldb := testingutil.MustOpenSQLDB(t, c.path)
+		defer testingutil.MustCloseSQLDB(t, sqldb)
+
+		before, err := db.Pos()
+		if err != nil {
+			t.Fatal(err)
+		}
+		canceledCtx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := db.Sync(canceledCtx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+
+		// Subsequent sync with live context should verify cleanly without resnapshotting.
+		if err := db.Sync(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		after, err := db.Pos()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.TXID != before.TXID {
+			t.Fatalf("unexpected resnapshot after canceled sync: txid advanced from %s to %s", before.TXID, after.TXID)
+		}
+		assertReplicaMatches(t, db, sqldb)
+	})
 }
 
 type powerLoss struct {
@@ -252,7 +539,11 @@ func openContinuityDB(t *testing.T, c powerLoss) *litestream.DB {
 	if err := db.Open(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = db.Close(t.Context()) })
+	t.Cleanup(func() {
+		if err := db.Close(context.Background()); err != nil {
+			t.Errorf("close db: %v", err)
+		}
+	})
 	return db
 }
 

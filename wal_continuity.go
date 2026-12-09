@@ -38,9 +38,11 @@ func (db *DB) readWALContinuityChecksum() (*walContinuityChecksum, error) {
 
 	var checksum walContinuityChecksum
 	if err := json.Unmarshal(b, &checksum); err != nil {
+		db.Logger.Debug("ignoring invalid wal continuity checksum", "error", err)
 		return nil, nil
 	}
 	if checksum.Version != walContinuityChecksumVersion {
+		db.Logger.Debug("ignoring unsupported wal continuity checksum version", "version", checksum.Version)
 		return nil, nil
 	}
 	return &checksum, nil
@@ -62,23 +64,31 @@ func (db *DB) writeWALContinuityChecksum(checksum walContinuityChecksum) error {
 		return fmt.Errorf("create wal continuity checksum temp file: %w", err)
 	}
 	tmpPath := f.Name()
-	defer func() { _ = os.Remove(tmpPath) }()
+	defer func() {
+		if f != nil {
+			_ = f.Close()
+		}
+		_ = os.Remove(tmpPath)
+	}()
+
+	if db.fileInfo != nil {
+		_ = f.Chmod(db.fileInfo.Mode().Perm())
+	}
+	uid, gid := internal.Fileinfo(db.fileInfo)
+	_ = f.Chown(uid, gid)
 
 	b, err := json.Marshal(checksum)
 	if err != nil {
-		_ = f.Close()
 		return fmt.Errorf("encode wal continuity checksum: %w", err)
 	}
-	if n, err := f.Write(b); err != nil {
-		_ = f.Close()
+	if _, err := f.Write(b); err != nil {
 		return fmt.Errorf("write wal continuity checksum: %w", err)
-	} else if n != len(b) {
-		_ = f.Close()
-		return io.ErrShortWrite
 	}
 	if err := f.Close(); err != nil {
+		f = nil
 		return fmt.Errorf("close wal continuity checksum: %w", err)
 	}
+	f = nil
 	if err := os.Rename(tmpPath, path); err != nil {
 		return fmt.Errorf("rename wal continuity checksum: %w", err)
 	}
@@ -102,21 +112,22 @@ func (db *DB) verifyWALContinuity(ctx context.Context, checksum *walContinuityCh
 		}
 		return false, fmt.Errorf("create wal reader for continuity verification: %w", err)
 	}
-	if offset == WALHeaderSize {
-		checksum1, checksum2 := rd.Checksum()
-		return checksum1 == checksum.Checksum1 && checksum2 == checksum.Checksum2, nil
+	if rd.salt1 != salt1 || rd.salt2 != salt2 || int(rd.PageSize()) != db.pageSize {
+		return false, nil
 	}
-	frameSize := int64(rd.PageSize() + WALFrameHeaderSize)
+	frameSize := int64(rd.PageSize()) + WALFrameHeaderSize
 	if offset < WALHeaderSize || (offset-WALHeaderSize)%frameSize != 0 {
 		return false, nil
 	}
-	page := make([]byte, rd.PageSize())
-	for walOffset := int64(WALHeaderSize); walOffset < offset; walOffset += frameSize {
-		if _, _, err := rd.ReadFrame(ctx, page); err != nil {
-			if errors.Is(err, io.EOF) {
-				return false, nil
+	if offset > WALHeaderSize {
+		page := make([]byte, rd.PageSize())
+		for walOffset := int64(WALHeaderSize); walOffset < offset; walOffset += frameSize {
+			if _, _, err := rd.ReadFrame(ctx, page); err != nil {
+				if errors.Is(err, io.EOF) {
+					return false, nil
+				}
+				return false, fmt.Errorf("read wal frame during continuity verification: %w", err)
 			}
-			return false, fmt.Errorf("read wal frame during continuity verification: %w", err)
 		}
 	}
 	checksum1, checksum2 := rd.Checksum()
