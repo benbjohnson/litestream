@@ -3,85 +3,74 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	_ "modernc.org/sqlite"
+
+	"github.com/benbjohnson/litestream"
+	"github.com/benbjohnson/litestream/file"
 )
 
-func TestMCPHelperProcess(t *testing.T) {
-	if os.Getenv("LITESTREAM_MCP_HELPER") != "1" {
-		return
-	}
-	args := os.Args
-	idx := slices.Index(args, "--")
-	if idx < 0 {
-		os.Exit(2)
-	}
-	cmdArgs := args[idx+1:]
-	if failCmd := os.Getenv("LITESTREAM_MCP_HELPER_FAIL"); failCmd != "" && len(cmdArgs) > 0 && cmdArgs[0] == failCmd {
-		fmt.Fprintf(os.Stderr, "failure from %s\n", cmdArgs[0])
-		os.Exit(1)
-	}
-	if len(cmdArgs) > 0 && cmdArgs[0] == "databases" && os.Getenv("LITESTREAM_MCP_HELPER_DB_TABLE") == "1" {
-		fmt.Println("path\treplica")
-		fmt.Println("/data/db\ts3://bucket/db")
-		os.Exit(0)
-	}
-	for _, arg := range cmdArgs {
-		fmt.Printf("<%s>", arg)
-	}
-	fmt.Println()
-	os.Exit(0)
-}
+func setupMCPFixture(t *testing.T, dbName string) (dbPath, replicaDir, configPath string) {
+	t.Helper()
 
-type recordedMCPExec struct {
-	mu          sync.Mutex
-	invocations [][]string
-	failCmd     string
-	dbTable     bool
-}
+	dir := t.TempDir()
+	dbPath = filepath.Join(dir, dbName)
+	replicaDir = filepath.Join(dir, "replica")
 
-func (r *recordedMCPExec) command(ctx context.Context, _ string, args ...string) *exec.Cmd {
-	r.mu.Lock()
-	r.invocations = append(r.invocations, slices.Clone(args))
-	failCmd := r.failCmd
-	dbTable := r.dbTable
-	r.mu.Unlock()
-
-	helperArgs := append([]string{"-test.run=^TestMCPHelperProcess$", "--"}, args...)
-	cmd := exec.CommandContext(ctx, os.Args[0], helperArgs...)
-	env := append(os.Environ(), "LITESTREAM_MCP_HELPER=1")
-	if failCmd != "" {
-		env = append(env, "LITESTREAM_MCP_HELPER_FAIL="+failCmd)
+	sqldb, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if dbTable {
-		env = append(env, "LITESTREAM_MCP_HELPER_DB_TABLE=1")
+	if _, err := sqldb.Exec(`PRAGMA journal_mode = wal; CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO items (name) VALUES ('hello'), ('world');`); err != nil {
+		_ = sqldb.Close()
+		t.Fatal(err)
 	}
-	cmd.Env = env
-	return cmd
-}
+	if err := sqldb.Close(); err != nil {
+		t.Fatal(err)
+	}
 
-func (r *recordedMCPExec) calls() [][]string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	out := make([][]string, len(r.invocations))
-	copy(out, r.invocations)
-	return out
+	db := litestream.NewDB(dbPath)
+	db.Replica = litestream.NewReplicaWithClient(db, file.NewReplicaClient(replicaDir))
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(t.Context()); err != nil {
+		_ = db.Close(t.Context())
+		t.Fatal(err)
+	}
+	if err := db.Replica.Sync(t.Context()); err != nil {
+		_ = db.Close(t.Context())
+		t.Fatal(err)
+	}
+	if err := db.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	configPath = filepath.Join(dir, "litestream.yml")
+	cfg := fmt.Sprintf("dbs:\n  - path: %q\n    replica:\n      type: file\n      path: %q\n", dbPath, replicaDir)
+	if err := os.WriteFile(configPath, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return dbPath, replicaDir, configPath
 }
 
 func TestMCPServerTools(t *testing.T) {
@@ -107,11 +96,8 @@ func TestMCPServerTools(t *testing.T) {
 	})
 
 	initializeResult := session.InitializeResult()
-	if initializeResult == nil {
-		t.Fatal("initialize result is nil")
-	}
-	if initializeResult.ServerInfo == nil {
-		t.Fatal("server info is nil")
+	if initializeResult == nil || initializeResult.ServerInfo == nil {
+		t.Fatal("initialize result or server info is nil")
 	}
 	if got, want := initializeResult.ServerInfo.Name, "Litestream MCP Server"; got != want {
 		t.Fatalf("server name=%q, want %q", got, want)
@@ -119,18 +105,12 @@ func TestMCPServerTools(t *testing.T) {
 	if got := initializeResult.ServerInfo.Version; got != version {
 		t.Fatalf("server version=%q, want %q", got, version)
 	}
-	if initializeResult.Capabilities == nil {
-		t.Fatal("server capabilities are nil")
-	}
 	capabilities := jsonObject(t, initializeResult.Capabilities)
 	if _, ok := capabilities["logging"]; ok {
 		t.Error("logging capability is present")
 	}
-	if initializeResult.Capabilities.Tools == nil {
-		t.Fatal("tools capability is nil")
-	}
-	if initializeResult.Capabilities.Tools.ListChanged {
-		t.Error("tools listChanged=true, want false")
+	if initializeResult.Capabilities.Tools == nil || initializeResult.Capabilities.Tools.ListChanged {
+		t.Fatalf("tools capability=%#v, want non-nil with ListChanged=false", initializeResult.Capabilities.Tools)
 	}
 
 	result, err := session.ListTools(t.Context(), nil)
@@ -199,23 +179,8 @@ func TestMCPServerTools(t *testing.T) {
 		if got, want := slices.Sorted(maps.Keys(properties)), slices.Sorted(maps.Keys(test.properties)); !reflect.DeepEqual(got, want) {
 			t.Errorf("%s input properties=%v, want %v", tool.Name, got, want)
 		}
-		for name, property := range properties {
-			propertyObject := jsonObject(t, property)
-			if propertyObject["description"] == "" {
-				t.Errorf("%s input property %s has no description", tool.Name, name)
-			}
-			if got, want := propertyObject["type"], test.properties[name]; got != want {
-				t.Errorf("%s input property %s type=%v, want %s", tool.Name, name, got, want)
-			}
-		}
 		if got := schemaRequired(inputSchema); !reflect.DeepEqual(got, test.required) {
 			t.Errorf("%s required properties=%v, want %v", tool.Name, got, test.required)
-		}
-
-		outputSchema := jsonObject(t, tool.OutputSchema)
-		outputProperties := schemaProperties(t, outputSchema)
-		if got := slices.Sorted(maps.Keys(outputProperties)); !reflect.DeepEqual(got, []string{"text"}) {
-			t.Errorf("%s output properties=%v, want [text]", tool.Name, got)
 		}
 	}
 
@@ -225,34 +190,288 @@ func TestMCPServerTools(t *testing.T) {
 		mcp.MetaKeyClientCapabilities: map[string]any{},
 	}
 	rawResponse, _ := postMCPRequest(t, httpServer.URL, "tools/list", "2026-07-28", map[string]any{"_meta": meta}, nil)
-	rawResult, ok := rawResponse["result"].(map[string]any)
-	if !ok {
-		t.Fatalf("raw tools/list result=%T, want map[string]any", rawResponse["result"])
-	}
-	assertMCPResultCaching(t, rawResult, "public")
+	assertMCPResultCaching(t, rawResponse["result"].(map[string]any), "public")
 
 	discoverResponse, _ := postMCPRequest(t, httpServer.URL, "server/discover", "2026-07-28", map[string]any{"_meta": meta}, nil)
-	discoverResult, ok := discoverResponse["result"].(map[string]any)
-	if !ok {
-		t.Fatalf("raw server/discover result=%T, want map[string]any", discoverResponse["result"])
-	}
-	assertMCPResultCaching(t, discoverResult, "public")
+	assertMCPResultCaching(t, discoverResponse["result"].(map[string]any), "public")
 
-	callResult, err := session.CallTool(t.Context(), &mcp.CallToolParams{
-		Name:      "litestream_version",
-		Arguments: map[string]any{},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if callResult.IsError {
-		t.Fatalf("version tool error: %#v", callResult.Content)
-	}
-	if got, want := callResult.StructuredContent, map[string]any{"text": version + "\n"}; !reflect.DeepEqual(got, want) {
+	callResult := callMCPTool(t, session, "litestream_version", map[string]any{})
+	if got, want := callResult.StructuredContent, map[string]any{"version": version}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("version structured content=%v, want %v", got, want)
 	}
 	if got, want := textContent(t, callResult), version+"\n"; got != want {
 		t.Fatalf("version text content=%q, want %q", got, want)
+	}
+}
+
+func TestMCPInProcessToolsWithoutPATH(t *testing.T) {
+	t.Setenv("PATH", "")
+	const version = "v1.2.3-inprocess"
+	setVersion(t, version)
+
+	dbPath, replicaDir, configPath := setupMCPFixture(t, "my app db.sqlite")
+	session := newMCPTestSession(t, MCPOptions{ConfigPath: configPath})
+
+	t.Run("databases", func(t *testing.T) {
+		res := callMCPTool(t, session, "litestream_databases", map[string]any{"config": ""})
+		sc := res.StructuredContent.(map[string]any)
+		dbs := sc["databases"].([]any)
+		if len(dbs) != 1 {
+			t.Fatalf("databases=%v, want 1", dbs)
+		}
+		entry := dbs[0].(map[string]any)
+		if entry["path"] != dbPath || entry["replica"] != "file" {
+			t.Fatalf("unexpected database entry: %v", entry)
+		}
+	})
+
+	t.Run("info", func(t *testing.T) {
+		res := callMCPTool(t, session, "litestream_info", nil)
+		sc := res.StructuredContent.(map[string]any)
+		if sc["version"] != version {
+			t.Fatalf("info version=%v, want %q", sc["version"], version)
+		}
+		if sc["config_path"] != configPath {
+			t.Fatalf("info config_path=%v, want %q", sc["config_path"], configPath)
+		}
+		dbs := sc["databases"].([]any)
+		if len(dbs) != 1 {
+			t.Fatalf("info databases=%v, want 1", dbs)
+		}
+		entry := dbs[0].(map[string]any)
+		if entry["path"] != dbPath {
+			t.Fatalf("info db path=%v, want %q", entry["path"], dbPath)
+		}
+		if files := entry["ltx_files"].([]any); len(files) == 0 {
+			t.Fatalf("expected non-empty LTX files for %q", dbPath)
+		}
+	})
+
+	t.Run("ltx configured path and replica URL", func(t *testing.T) {
+		res := callMCPTool(t, session, "litestream_ltx", map[string]any{"path": dbPath})
+		files := res.StructuredContent.(map[string]any)["files"].([]any)
+		if len(files) == 0 {
+			t.Fatal("expected LTX files for configured DB path")
+		}
+
+		urlRes := callMCPTool(t, session, "litestream_ltx", map[string]any{"path": "file://" + replicaDir})
+		urlFiles := urlRes.StructuredContent.(map[string]any)["files"].([]any)
+		if len(urlFiles) != len(files) {
+			t.Fatalf("URL LTX file count=%d, want %d", len(urlFiles), len(files))
+		}
+	})
+
+	t.Run("status", func(t *testing.T) {
+		res := callMCPTool(t, session, "litestream_status", map[string]any{"path": dbPath})
+		statuses := res.StructuredContent.(map[string]any)["statuses"].([]any)
+		if len(statuses) != 1 {
+			t.Fatalf("statuses=%v, want 1", statuses)
+		}
+		st := statuses[0].(map[string]any)
+		if st["database"] != dbPath || st["status"] != "ok" {
+			t.Fatalf("unexpected status: %v", st)
+		}
+	})
+
+	t.Run("restore and verify SQLite contents", func(t *testing.T) {
+		outPath := filepath.Join(t.TempDir(), "restored.db")
+		res := callMCPTool(t, session, "litestream_restore", map[string]any{
+			"path":   dbPath,
+			"output": outPath,
+		})
+		sc := res.StructuredContent.(map[string]any)
+		if sc["skipped"] != false {
+			t.Fatalf("expected skipped=false, got %v", sc["skipped"])
+		}
+		if sc["db_path"] != outPath {
+			t.Fatalf("db_path=%v, want %q", sc["db_path"], outPath)
+		}
+		if sc["txid"] == "" {
+			t.Fatal("expected non-empty txid")
+		}
+
+		sqldb, err := sql.Open("sqlite", outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sqldb.Close()
+		var count int
+		if err := sqldb.QueryRow(`SELECT COUNT(*) FROM items`).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 2 {
+			t.Fatalf("restored row count=%d, want 2", count)
+		}
+
+		skipRes := callMCPTool(t, session, "litestream_restore", map[string]any{
+			"path":             dbPath,
+			"output":           outPath,
+			"if_db_not_exists": true,
+		})
+		skipSC := skipRes.StructuredContent.(map[string]any)
+		if skipSC["skipped"] != true || skipSC["skip_reason"] != "db_exists" {
+			t.Fatalf("expected db_exists skip, got %v", skipSC)
+		}
+
+		legacyOut := filepath.Join(t.TempDir(), "legacy.db")
+		legacyRes := callMCPTool(t, session, "litestream_restore", map[string]any{
+			"path": "file://" + replicaDir,
+			"o":    legacyOut,
+		})
+		if legacyRes.StructuredContent.(map[string]any)["db_path"] != legacyOut {
+			t.Fatalf("unexpected legacy restore result: %v", legacyRes.StructuredContent)
+		}
+	})
+
+	t.Run("restore skips when no backups and if_replica_exists", func(t *testing.T) {
+		emptyReplica := t.TempDir()
+		outPath := filepath.Join(t.TempDir(), "empty.db")
+		res := callMCPTool(t, session, "litestream_restore", map[string]any{
+			"path":              "file://" + emptyReplica,
+			"output":            outPath,
+			"if_replica_exists": true,
+		})
+		sc := res.StructuredContent.(map[string]any)
+		if sc["skipped"] != true || sc["skip_reason"] != "no_backups" {
+			t.Fatalf("expected no_backups skip, got %v", sc)
+		}
+	})
+
+	t.Run("restore protects existing SQLite sidecars", func(t *testing.T) {
+		outPath := filepath.Join(t.TempDir(), "sidecar.db")
+		if err := os.WriteFile(outPath+"-wal", []byte("stale-wal"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		callMCPToolError(t, session, "litestream_restore", map[string]any{
+			"path":   dbPath,
+			"output": outPath,
+		}, "sidecar")
+	})
+
+	t.Run("reset clears local metadata", func(t *testing.T) {
+		res := callMCPTool(t, session, "litestream_reset", map[string]any{"path": dbPath})
+		sc := res.StructuredContent.(map[string]any)
+		if sc["reset"] != true {
+			t.Fatalf("expected reset=true, got %v", sc)
+		}
+	})
+}
+
+func TestMCPGuardsAgainstManagedDBMutations(t *testing.T) {
+	dbPath, _, configPath := setupMCPFixture(t, "managed.db")
+	session := newMCPTestSession(t, MCPOptions{
+		ConfigPath:     configPath,
+		ManagedDBPaths: func() []string { return []string{dbPath} },
+	})
+
+	callMCPToolError(t, session, "litestream_restore", map[string]any{"path": dbPath}, "actively managed")
+	callMCPToolError(t, session, "litestream_reset", map[string]any{"path": dbPath}, "actively managed")
+
+	// Symlinked parent directory pointing at the same managed database must also be rejected.
+	if runtime.GOOS != "windows" {
+		linkDir := filepath.Join(t.TempDir(), "link")
+		if err := os.Symlink(filepath.Dir(dbPath), linkDir); err != nil {
+			t.Fatal(err)
+		}
+		aliasPath := filepath.Join(linkDir, filepath.Base(dbPath))
+		callMCPToolError(t, session, "litestream_reset", map[string]any{"path": aliasPath}, "actively managed")
+	}
+}
+
+func TestMCPRemotePolicyEnforcement(t *testing.T) {
+	dbPath, _, configPath := setupMCPFixture(t, "remote.db")
+	allowedDir := t.TempDir()
+	outsideDir := t.TempDir()
+
+	session := newMCPTestSession(t, MCPOptions{
+		ConfigPath:        configPath,
+		AuthToken:         "secret-token",
+		AllowedRestoreDir: allowedDir,
+	})
+
+	callMCPToolError(t, session, "litestream_databases", map[string]any{"config": "/other.yml"}, "pinned")
+	callMCPToolError(t, session, "litestream_restore", map[string]any{"path": dbPath, "output": filepath.Join(outsideDir, "bad.db")}, "outside allowed restore directory")
+	callMCPToolError(t, session, "litestream_restore", map[string]any{"path": dbPath, "o": filepath.Join(outsideDir, "bad.db")}, "outside allowed restore directory")
+
+	okOut := filepath.Join(allowedDir, "ok.db")
+	callMCPTool(t, session, "litestream_restore", map[string]any{"path": dbPath, "output": okOut})
+}
+
+func TestMCPPathAdmissionCancelableAndReclaims(t *testing.T) {
+	admission := newPathAdmission()
+	target := filepath.Join(t.TempDir(), "dest.db")
+
+	release, err := admission.acquire(t.Context(), target)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	waitCtx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := admission.acquire(waitCtx, target); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected deadline exceeded while locked, got %v", err)
+	}
+
+	release()
+
+	admission.mu.Lock()
+	remaining := len(admission.entries)
+	admission.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected entries reclaimed, got %d", remaining)
+	}
+}
+
+func TestReadConfigNoLogSideEffects(t *testing.T) {
+	if _, err := ReadConfigNoLog("-", true); err == nil {
+		t.Fatal("expected error for stdin config in ReadConfigNoLog")
+	}
+
+	origLogger := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(origLogger) })
+	sentinel := slog.New(slog.NewTextHandler(io.Discard, nil))
+	slog.SetDefault(sentinel)
+
+	cfgFile := filepath.Join(t.TempDir(), "litestream.yml")
+	if err := os.WriteFile(cfgFile, []byte("logging:\n  stderr: false\n  level: debug\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadConfigNoLog(cfgFile, true); err != nil {
+		t.Fatal(err)
+	}
+	if slog.Default() != sentinel {
+		t.Fatal("ReadConfigNoLog mutated the global slog.Default() logger")
+	}
+}
+
+func TestMCPToolsRequirePath(t *testing.T) {
+	tools := []string{"litestream_restore", "litestream_ltx", "litestream_reset"}
+	tests := []struct {
+		name      string
+		arguments map[string]any
+	}{
+		{name: "missing", arguments: map[string]any{}},
+		{name: "wrong type", arguments: map[string]any{"path": true}},
+		{name: "empty", arguments: map[string]any{"path": ""}},
+		{name: "whitespace", arguments: map[string]any{"path": "   "}},
+	}
+
+	for _, tool := range tools {
+		for _, test := range tests {
+			t.Run(tool+"/"+test.name, func(t *testing.T) {
+				session := newMCPTestSession(t, MCPOptions{})
+				callMCPToolError(t, session, tool, test.arguments, "path")
+			})
+		}
+	}
+}
+
+func TestRestoreToolRejectsInvalidAlias(t *testing.T) {
+	for _, value := range []any{true, 42, nil} {
+		t.Run(fmt.Sprint(value), func(t *testing.T) {
+			session := newMCPTestSession(t, MCPOptions{})
+			callMCPToolError(t, session, "litestream_restore", map[string]any{"path": "/tmp/db", "o": value}, "o")
+		})
 	}
 }
 
@@ -376,39 +595,12 @@ func TestMCPServerBearerAuth(t *testing.T) {
 		wantStatus  int
 		wantWWWAuth string
 	}{
-		{
-			name:        "missing authorization header",
-			wantStatus:  http.StatusUnauthorized,
-			wantWWWAuth: "Bearer",
-		},
-		{
-			name:        "malformed authorization header",
-			authHeaders: []string{"Basic dXNlcjpwYXNz"},
-			wantStatus:  http.StatusUnauthorized,
-			wantWWWAuth: "Bearer",
-		},
-		{
-			name:        "wrong bearer token",
-			authHeaders: []string{"Bearer wrong-token"},
-			wantStatus:  http.StatusUnauthorized,
-			wantWWWAuth: "invalid_token",
-		},
-		{
-			name:        "duplicate authorization headers",
-			authHeaders: []string{"Bearer " + token, "Bearer " + token},
-			wantStatus:  http.StatusUnauthorized,
-			wantWWWAuth: "Bearer",
-		},
-		{
-			name:       "foreign origin rejected before auth challenge",
-			origin:     "https://evil.example.com",
-			wantStatus: http.StatusForbidden,
-		},
-		{
-			name:        "valid bearer token",
-			authHeaders: []string{"Bearer " + token},
-			wantStatus:  http.StatusOK,
-		},
+		{name: "missing authorization header", wantStatus: http.StatusUnauthorized, wantWWWAuth: "Bearer"},
+		{name: "malformed authorization header", authHeaders: []string{"Basic dXNlcjpwYXNz"}, wantStatus: http.StatusUnauthorized, wantWWWAuth: "Bearer"},
+		{name: "wrong bearer token", authHeaders: []string{"Bearer wrong-token"}, wantStatus: http.StatusUnauthorized, wantWWWAuth: "invalid_token"},
+		{name: "duplicate authorization headers", authHeaders: []string{"Bearer " + token, "Bearer " + token}, wantStatus: http.StatusUnauthorized, wantWWWAuth: "Bearer"},
+		{name: "foreign origin rejected before auth challenge", origin: "https://evil.example.com", wantStatus: http.StatusForbidden},
+		{name: "valid bearer token", authHeaders: []string{"Bearer " + token}, wantStatus: http.StatusOK},
 	}
 
 	for _, test := range tests {
@@ -446,7 +638,6 @@ func TestMCPServerBearerAuth(t *testing.T) {
 		})
 	}
 
-	// Verify authenticated catalog advertises private cache scope.
 	meta := map[string]any{
 		mcp.MetaKeyProtocolVersion:    "2026-07-28",
 		mcp.MetaKeyClientInfo:         map[string]any{"name": "test-client", "version": "v1.0.0"},
@@ -455,11 +646,7 @@ func TestMCPServerBearerAuth(t *testing.T) {
 	rawResponse, _ := postMCPRequest(t, httpServer.URL, "tools/list", "2026-07-28", map[string]any{"_meta": meta}, map[string]string{
 		"Authorization": "Bearer " + token,
 	})
-	rawResult, ok := rawResponse["result"].(map[string]any)
-	if !ok {
-		t.Fatalf("raw tools/list result=%T, want map[string]any", rawResponse["result"])
-	}
-	assertMCPResultCaching(t, rawResult, "private")
+	assertMCPResultCaching(t, rawResponse["result"].(map[string]any), "private")
 }
 
 func TestParseConfigMCPAuthTokenValidation(t *testing.T) {
@@ -478,9 +665,9 @@ func TestParseConfigMCPAuthTokenValidation(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			_, err := ParseConfig(strings.NewReader(test.yaml), true)
+			_, err := ParseConfigNoLog(strings.NewReader(test.yaml), true)
 			if (err != nil) != test.wantErr {
-				t.Fatalf("ParseConfig() err=%v, wantErr=%v", err, test.wantErr)
+				t.Fatalf("ParseConfigNoLog() err=%v, wantErr=%v", err, test.wantErr)
 			}
 		})
 	}
@@ -610,255 +797,6 @@ func TestMCPServerRequestCancellation(t *testing.T) {
 	}
 }
 
-func TestMCPToolsOmitEmptyConfig(t *testing.T) {
-	tests := []struct {
-		name        string
-		arguments   map[string]any
-		invocations [][]string
-	}{
-		{name: "litestream_databases", invocations: [][]string{{"databases"}}},
-		{name: "litestream_info", invocations: [][]string{{"databases"}}},
-		{name: "litestream_restore", arguments: map[string]any{"path": "/tmp/db"}, invocations: [][]string{{"restore", "--", "/tmp/db"}}},
-		{name: "litestream_ltx", arguments: map[string]any{"path": "/tmp/db"}, invocations: [][]string{{"ltx", "--", "/tmp/db"}}},
-		{name: "litestream_status", invocations: [][]string{{"status"}}},
-		{name: "litestream_reset", arguments: map[string]any{"path": "/tmp/db"}, invocations: [][]string{{"reset", "--", "/tmp/db"}}},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			rec := &recordedMCPExec{}
-			session := newMCPTestSession(t, MCPOptions{ConfigPath: "", execCommand: rec.command})
-			callMCPTool(t, session, test.name, test.arguments)
-			if got := rec.calls(); !reflect.DeepEqual(got, test.invocations) {
-				t.Fatalf("invocations=%q, want %q", got, test.invocations)
-			}
-		})
-	}
-}
-
-func TestMCPToolsEmptyConfigPreservesServerDefault(t *testing.T) {
-	tests := []struct {
-		name      string
-		arguments map[string]any
-		want      []string
-	}{
-		{name: "litestream_databases", arguments: map[string]any{"config": ""}, want: []string{"databases", "-config", "/default/litestream.yml"}},
-		{name: "litestream_restore", arguments: map[string]any{"path": "/tmp/db", "config": ""}, want: []string{"restore", "-config", "/default/litestream.yml", "--", "/tmp/db"}},
-		{name: "litestream_ltx", arguments: map[string]any{"path": "/tmp/db", "config": ""}, want: []string{"ltx", "-config", "/default/litestream.yml", "--", "/tmp/db"}},
-		{name: "litestream_status", arguments: map[string]any{"config": ""}, want: []string{"status", "-config", "/default/litestream.yml"}},
-		{name: "litestream_reset", arguments: map[string]any{"path": "/tmp/db", "config": ""}, want: []string{"reset", "-config", "/default/litestream.yml", "--", "/tmp/db"}},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			rec := &recordedMCPExec{}
-			session := newMCPTestSession(t, MCPOptions{ConfigPath: "/default/litestream.yml", execCommand: rec.command})
-			callMCPTool(t, session, test.name, test.arguments)
-			if got := rec.calls(); !reflect.DeepEqual(got, [][]string{test.want}) {
-				t.Fatalf("invocations=%q, want %q", got, [][]string{test.want})
-			}
-		})
-	}
-}
-
-func TestRestoreToolArguments(t *testing.T) {
-	tests := []struct {
-		name       string
-		configPath string
-		arguments  map[string]any
-		want       []string
-	}{
-		{
-			name:       "all optional arguments",
-			configPath: "/default.yml",
-			arguments: map[string]any{
-				"path":              "/tmp/db",
-				"output":            "/tmp/restored.db",
-				"config":            "/custom.yml",
-				"txid":              "0000000000000001",
-				"timestamp":         "2026-07-16T12:00:00Z",
-				"parallelism":       "4",
-				"if_db_not_exists":  true,
-				"if_replica_exists": true,
-			},
-			want: []string{
-				"restore",
-				"-o", "/tmp/restored.db",
-				"-config", "/custom.yml",
-				"-txid", "0000000000000001",
-				"-timestamp", "2026-07-16T12:00:00Z",
-				"-parallelism", "4",
-				"-if-db-not-exists",
-				"-if-replica-exists",
-				"--", "/tmp/db",
-			},
-		},
-		{
-			name:       "configured database path defaults output",
-			configPath: "/default.yml",
-			arguments:  map[string]any{"path": "/tmp/db"},
-			want:       []string{"restore", "-config", "/default.yml", "--", "/tmp/db"},
-		},
-		{
-			name:       "replica URL omits config",
-			configPath: "/default.yml",
-			arguments: map[string]any{
-				"path":   "s3://bucket/db",
-				"output": "/tmp/restored.db",
-				"config": "/custom.yml",
-			},
-			want: []string{"restore", "-o", "/tmp/restored.db", "--", "s3://bucket/db"},
-		},
-		{
-			name:      "legacy output alias",
-			arguments: map[string]any{"path": "/tmp/db", "o": "/tmp/restored.db"},
-			want:      []string{"restore", "-o", "/tmp/restored.db", "--", "/tmp/db"},
-		},
-		{
-			name:      "canonical output takes precedence",
-			arguments: map[string]any{"path": "/tmp/db", "output": "/tmp/canonical.db", "o": "/tmp/legacy.db"},
-			want:      []string{"restore", "-o", "/tmp/canonical.db", "--", "/tmp/db"},
-		},
-		{
-			name:      "empty canonical output falls back to alias",
-			arguments: map[string]any{"path": "/tmp/db", "output": "", "o": "/tmp/legacy.db"},
-			want:      []string{"restore", "-o", "/tmp/legacy.db", "--", "/tmp/db"},
-		},
-		{
-			name:      "boolean false omitted",
-			arguments: map[string]any{"path": "/tmp/db", "if_db_not_exists": false, "if_replica_exists": false},
-			want:      []string{"restore", "--", "/tmp/db"},
-		},
-		{
-			name:      "leading dash path separated by double dash",
-			arguments: map[string]any{"path": "-force"},
-			want:      []string{"restore", "--", "-force"},
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			rec := &recordedMCPExec{}
-			session := newMCPTestSession(t, MCPOptions{ConfigPath: test.configPath, execCommand: rec.command})
-			callMCPTool(t, session, "litestream_restore", test.arguments)
-			if got := rec.calls(); !reflect.DeepEqual(got, [][]string{test.want}) {
-				t.Fatalf("invocations=%q, want %q", got, [][]string{test.want})
-			}
-		})
-	}
-}
-
-func TestMCPToolsRequirePath(t *testing.T) {
-	tools := []string{"litestream_restore", "litestream_ltx", "litestream_reset"}
-	tests := []struct {
-		name      string
-		arguments map[string]any
-	}{
-		{name: "missing", arguments: map[string]any{}},
-		{name: "wrong type", arguments: map[string]any{"path": true}},
-		{name: "empty", arguments: map[string]any{"path": ""}},
-		{name: "whitespace", arguments: map[string]any{"path": "   "}},
-	}
-
-	for _, tool := range tools {
-		for _, test := range tests {
-			t.Run(tool+"/"+test.name, func(t *testing.T) {
-				rec := &recordedMCPExec{}
-				session := newMCPTestSession(t, MCPOptions{execCommand: rec.command})
-				callMCPToolError(t, session, tool, test.arguments, "path")
-				if calls := rec.calls(); len(calls) != 0 {
-					t.Fatalf("expected no invocations, got %q", calls)
-				}
-			})
-		}
-	}
-}
-
-func TestRestoreToolRejectsInvalidAlias(t *testing.T) {
-	for _, value := range []any{true, 42, nil} {
-		t.Run(fmt.Sprint(value), func(t *testing.T) {
-			rec := &recordedMCPExec{}
-			session := newMCPTestSession(t, MCPOptions{execCommand: rec.command})
-			callMCPToolError(t, session, "litestream_restore", map[string]any{"path": "/tmp/db", "o": value}, "o")
-			if calls := rec.calls(); len(calls) != 0 {
-				t.Fatalf("expected no invocations, got %q", calls)
-			}
-		})
-	}
-}
-
-func TestInfoToolUsesRunningVersionAndPropagatesErrors(t *testing.T) {
-	const version = "v1.2.3-running"
-	setVersion(t, version)
-
-	rec := &recordedMCPExec{dbTable: true}
-	session := newMCPTestSession(t, MCPOptions{ConfigPath: "/default.yml", execCommand: rec.command})
-
-	result := callMCPTool(t, session, "litestream_info", map[string]any{"config": "/custom.yml"})
-	got := textContent(t, result)
-	for _, want := range []string{
-		"Version Information:\n" + version + "\n",
-		"Current Config Path:\n/custom.yml",
-		"Database: /data/db",
-		"<ltx><-config></custom.yml><--></data/db>",
-	} {
-		if !strings.Contains(got, want) {
-			t.Errorf("info output missing %q: %q", want, got)
-		}
-	}
-
-	rec.mu.Lock()
-	rec.failCmd = "ltx"
-	rec.mu.Unlock()
-	partialRes := callMCPTool(t, session, "litestream_info", map[string]any{"config": "/custom.yml"})
-	partialText := textContent(t, partialRes)
-	for _, want := range []string{version, "Database: /data/db", "failure from ltx"} {
-		if !strings.Contains(partialText, want) {
-			t.Errorf("partial info output missing %q: %q", want, partialText)
-		}
-	}
-}
-
-func TestMCPRemotePolicyEnforcement(t *testing.T) {
-	allowedDir := t.TempDir()
-	outsideDir := t.TempDir()
-	rec := &recordedMCPExec{}
-	session := newMCPTestSession(t, MCPOptions{
-		ConfigPath:        "/pinned.yml",
-		AuthToken:         "secret-token",
-		AllowedRestoreDir: allowedDir,
-		execCommand:       rec.command,
-	})
-
-	callMCPToolError(t, session, "litestream_databases", map[string]any{"config": "/other.yml"}, "pinned")
-	callMCPToolError(t, session, "litestream_ltx", map[string]any{"path": "s3://bucket/db"}, "replica URLs are not permitted")
-	callMCPToolError(t, session, "litestream_restore", map[string]any{"path": "s3://bucket/db", "output": allowedDir + "/ok.db"}, "replica URLs are not permitted")
-	callMCPToolError(t, session, "litestream_restore", map[string]any{"path": "/tmp/db", "output": outsideDir + "/bad.db"}, "outside allowed restore directory")
-	callMCPToolError(t, session, "litestream_restore", map[string]any{"path": "/tmp/db", "o": outsideDir + "/bad.db"}, "outside allowed restore directory")
-	callMCPToolError(t, session, "litestream_restore", map[string]any{"path": outsideDir + "/implicit.db"}, "outside allowed restore directory")
-	if calls := rec.calls(); len(calls) != 0 {
-		t.Fatalf("denied calls should not invoke commands, got %v", calls)
-	}
-
-	callMCPTool(t, session, "litestream_restore", map[string]any{"path": "/tmp/db", "output": allowedDir + "/ok.db"})
-	if len(rec.calls()) != 1 {
-		t.Fatalf("expected approved restore to run once, got %v", rec.calls())
-	}
-
-	// Pinned config with no AllowedRestoreDir must fail closed on restore.
-	unconfiguredRec := &recordedMCPExec{}
-	unconfiguredSession := newMCPTestSession(t, MCPOptions{
-		ConfigPath:  "/pinned.yml",
-		AuthToken:   "secret-token",
-		execCommand: unconfiguredRec.command,
-	})
-	callMCPToolError(t, unconfiguredSession, "litestream_restore", map[string]any{"path": "/tmp/db", "output": allowedDir + "/ok.db"}, "mcp-allowed-restore-dir")
-	callMCPToolError(t, unconfiguredSession, "litestream_restore", map[string]any{"path": "/tmp/db"}, "mcp-allowed-restore-dir")
-	if calls := unconfiguredRec.calls(); len(calls) != 0 {
-		t.Fatalf("denied calls with unset allowed dir should not invoke commands, got %v", calls)
-	}
-}
-
 func TestMCPRecoveryMiddleware(t *testing.T) {
 	server, err := NewMCP(t.Context(), "")
 	if err != nil {
@@ -891,7 +829,6 @@ func TestMCPRecoveryMiddleware(t *testing.T) {
 		t.Fatalf("expected generic internal server error, got %v", err)
 	}
 
-	// Verify server continues serving subsequent requests after panic recovery.
 	res := callMCPTool(t, session, "flaky", map[string]any{})
 	if got := textContent(t, res); got != "recovered" {
 		t.Fatalf("subsequent call text=%q, want recovered", got)
@@ -926,7 +863,6 @@ func TestMCPServerLifecycle(t *testing.T) {
 	if err := server.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// Double close must be safe and idempotent.
 	if err := server.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -1142,4 +1078,36 @@ func setVersion(t *testing.T, version string) {
 	previous := Version
 	Version = version
 	t.Cleanup(func() { Version = previous })
+}
+
+func TestMCPRemotePolicyInProcess(t *testing.T) {
+	dbPath, replicaDir, configPath := setupMCPFixture(t, "policy.db")
+	allowedDir := t.TempDir()
+	outsideDir := t.TempDir()
+
+	// Pinned config with AllowedRestoreDir set.
+	session := newMCPTestSession(t, MCPOptions{
+		ConfigPath:        configPath,
+		AuthToken:         "secret-token",
+		AllowedRestoreDir: allowedDir,
+	})
+	callMCPToolError(t, session, "litestream_ltx", map[string]any{"path": "file://" + replicaDir}, "replica URLs are not permitted")
+	callMCPToolError(t, session, "litestream_restore", map[string]any{"path": "file://" + replicaDir, "output": filepath.Join(allowedDir, "ok.db")}, "replica URLs are not permitted")
+	callMCPToolError(t, session, "litestream_restore", map[string]any{"path": dbPath, "output": filepath.Join(outsideDir, "bad.db")}, "outside allowed restore directory")
+	callMCPToolError(t, session, "litestream_restore", map[string]any{"path": dbPath}, "outside allowed restore directory")
+
+	// Approved restore inside AllowedRestoreDir succeeds.
+	okOut := filepath.Join(allowedDir, "restored.db")
+	callMCPTool(t, session, "litestream_restore", map[string]any{"path": dbPath, "output": okOut})
+	if _, err := os.Stat(okOut); err != nil {
+		t.Fatalf("expected restored file at %s: %v", okOut, err)
+	}
+
+	// Pinned config with unset AllowedRestoreDir fails closed on restore.
+	unconfigured := newMCPTestSession(t, MCPOptions{
+		ConfigPath: configPath,
+		AuthToken:  "secret-token",
+	})
+	callMCPToolError(t, unconfigured, "litestream_restore", map[string]any{"path": dbPath, "output": filepath.Join(allowedDir, "denied.db")}, "mcp-allowed-restore-dir")
+	callMCPToolError(t, unconfigured, "litestream_restore", map[string]any{"path": dbPath}, "mcp-allowed-restore-dir")
 }

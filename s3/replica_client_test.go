@@ -4554,3 +4554,15 @@ func TestReplicaClient_LTXFiles_StartAfter(t *testing.T) {
 		})
 	}
 }
+
+func TestReplicaClient_Close(t *testing.T) {
+	c := NewReplicaClient()
+	var _ io.Closer = c
+
+	if err := c.Close(); err != nil {
+		t.Fatalf("unexpected error closing uninitialized client: %v", err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("unexpected error on second close: %v", err)
+	}
+}

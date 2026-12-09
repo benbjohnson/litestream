@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"net/http"
 	"net/url"
 	"os"
 	"regexp"
@@ -53,6 +54,7 @@ type ReplicaClient struct {
 	mu         sync.Mutex
 	client     *oss.Client
 	uploader   *oss.Uploader
+	transport  *http.Transport
 	logger     *slog.Logger
 	rootPrefix internal.RootPrefixResolver
 
@@ -158,8 +160,18 @@ func (c *ReplicaClient) Init(ctx context.Context) (err error) {
 		cfg = cfg.WithEndpoint(endpoint)
 	}
 
+	transport := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+	cfg = cfg.WithHttpClient(&http.Client{Transport: transport})
+
 	// Create OSS client
 	c.client = oss.NewClient(cfg)
+	c.transport = transport
 
 	// Create uploader with configurable part size and concurrency
 	uploaderOpts := []func(*oss.UploaderOptions){}
@@ -175,6 +187,20 @@ func (c *ReplicaClient) Init(ctx context.Context) (err error) {
 	}
 	c.uploader = c.client.NewUploader(uploaderOpts...)
 
+	return nil
+}
+
+// Close releases idle HTTP connections owned by the OSS client.
+func (c *ReplicaClient) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.transport != nil {
+		c.transport.CloseIdleConnections()
+		c.transport = nil
+	}
+	c.client = nil
+	c.uploader = nil
 	return nil
 }
 
