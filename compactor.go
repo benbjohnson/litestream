@@ -332,11 +332,13 @@ func compactLTX(ctx context.Context, w io.Writer, sources []io.Reader, spillDir 
 		}
 	}
 	if flags == ltx.HeaderFlagNoChecksum {
+		var wg sync.WaitGroup
+		defer wg.Wait()
 		for _, i := range checksumEndpoints {
 			r := readers[i]
 			pr, pw := io.Pipe()
 			defer func() { _ = pr.Close() }()
-			go func() { _ = pw.CloseWithError(copyLTXWithoutChecksums(pw, r)) }()
+			wg.Go(func() { _ = pw.CloseWithError(copyLTXWithoutChecksums(pw, r, spillDir)) })
 			readers[i] = pr
 		}
 	}
@@ -349,7 +351,7 @@ func compactLTX(ctx context.Context, w io.Writer, sources []io.Reader, spillDir 
 	return comp.Compact(ctx)
 }
 
-func copyLTXWithoutChecksums(w io.Writer, r io.Reader) (err error) {
+func copyLTXWithoutChecksums(w io.Writer, r io.Reader, spillDir string) (err error) {
 	dec := ltx.NewDecoder(r)
 	dec.SetRetainPageIndex(false)
 	if err := dec.DecodeHeader(); err != nil {
@@ -363,6 +365,7 @@ func copyLTXWithoutChecksums(w io.Writer, r io.Reader) (err error) {
 	if err != nil {
 		return err
 	}
+	enc.SetSpillDir(spillDir)
 	defer func() {
 		if cerr := enc.Cleanup(); cerr != nil {
 			err = errors.Join(err, cerr)

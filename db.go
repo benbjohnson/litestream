@@ -3151,7 +3151,7 @@ func (db *DB) snapshotReader(ctx context.Context, pos *snapshotReadPosition) (io
 			return
 		}
 		if rd.salt1 != pos.salt1 || rd.salt2 != pos.salt2 {
-			pw.CloseWithError(errors.New("wal changed before snapshot page copy"))
+			snapshotErr = errors.New("wal changed before snapshot page copy")
 			return
 		}
 
@@ -3224,11 +3224,11 @@ func (db *DB) snapshotReader(ctx context.Context, pos *snapshotReadPosition) (io
 		}
 		hdr, err := readWALHeader(db.WALPath())
 		if err != nil {
-			pw.CloseWithError(fmt.Errorf("verify wal after snapshot page copy: %w", err))
+			snapshotErr = fmt.Errorf("verify wal after snapshot page copy: %w", err)
 			return
 		}
 		if binary.BigEndian.Uint32(hdr[16:]) != pos.salt1 || binary.BigEndian.Uint32(hdr[20:]) != pos.salt2 {
-			pw.CloseWithError(errors.New("wal changed during snapshot page copy"))
+			snapshotErr = errors.New("wal changed during snapshot page copy")
 			return
 		}
 

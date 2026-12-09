@@ -7540,7 +7540,7 @@ func TestDB_SnapshotReaderSpillCleanupError(t *testing.T) {
 		t.Fatal(err)
 	}
 	data := make([]byte, 512)
-	for i := 0; i < ltx.DefaultSpillThreshold+1; i++ {
+	for range ltx.DefaultSpillThreshold + 1 {
 		var ph ltx.PageHeader
 		if err := dec.DecodePage(&ph, data); err != nil {
 			t.Fatal(err)
@@ -7567,5 +7567,4 @@ func TestDB_SnapshotReaderSpillCleanupError(t *testing.T) {
 	if err := r.Close(); err == nil || !strings.Contains(err.Error(), "cleanup snapshot encoder") {
 		t.Fatalf("reader close hid spill cleanup error: %v", err)
 	}
-
 }

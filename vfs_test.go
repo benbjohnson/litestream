@@ -1450,8 +1450,8 @@ func TestHydrator_Restore_WriteFailure(t *testing.T) {
 	if err := h.file.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.Restore(context.Background(), []*ltx.FileInfo{fixture.info}); !errors.Is(err, client.closeErr) || !strings.Contains(err.Error(), "write page") {
-		t.Fatalf("expected hydration write error, got %v", err)
+	if err := h.Restore(t.Context(), []*ltx.FileInfo{fixture.info}); !errors.Is(err, client.closeErr) || !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("expected hydration closed-file and input-close errors, got %v", err)
 	}
 	for deadline := time.Now().Add(time.Second); ; {
 		after := strings.Count(string(stack[:runtime.Stack(stack, true)]), "(*Hydrator).Restore.func")
@@ -1463,7 +1463,6 @@ func TestHydrator_Restore_WriteFailure(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-
 }
 
 func TestHydrator_Init_Resume(t *testing.T) {

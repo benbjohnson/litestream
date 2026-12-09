@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -694,12 +695,8 @@ func (s *Store) monitorCompactionLevel(ctx context.Context, lvl *CompactionLevel
 		}
 
 		pending = make(map[*DB]struct{}, len(busySet)+len(notReadySet))
-		for db := range busySet {
-			pending[db] = struct{}{}
-		}
-		for db := range notReadySet {
-			pending[db] = struct{}{}
-		}
+		maps.Copy(pending, busySet)
+		maps.Copy(pending, notReadySet)
 
 		if len(busySet) > 0 {
 			busyStreak++

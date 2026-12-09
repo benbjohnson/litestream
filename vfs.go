@@ -831,10 +831,10 @@ func (h *Hydrator) Restore(ctx context.Context, infos []*ltx.FileInfo) (retErr e
 	defer h.mu.Unlock()
 
 	if _, err := h.file.Seek(0, io.SeekStart); err != nil {
-		cancel()
 		_ = pr.CloseWithError(err)
-		<-compactionDone
-		return fmt.Errorf("seek hydration file: %w", err)
+		closeErr := closeInputs()
+		compactErr := <-compactionDone
+		return fmt.Errorf("seek hydration file: %w", errors.Join(err, compactErr, closeErr))
 	}
 
 	dec := newRestoreDecoder(pr)

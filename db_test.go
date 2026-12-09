@@ -641,6 +641,8 @@ func TestDB_CompactInputCloseError(t *testing.T) {
 
 			var retentionCalls int
 			db := testingutil.NewDB(t, filepath.Join(t.TempDir(), "db"))
+			sqldb := testingutil.MustOpenSQLDB(t, db.Path())
+			defer testingutil.MustCloseSQLDB(t, sqldb)
 			db.MonitorInterval = 0
 			db.L0Retention = time.Minute
 			db.Replica = litestream.NewReplicaWithClient(db, &mock.ReplicaClient{
@@ -653,7 +655,7 @@ func TestDB_CompactInputCloseError(t *testing.T) {
 					return &compactionInputCloser{ReadCloser: r, err: closeErr}, nil
 				},
 				WriteLTXFileFunc: func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
-					if tt.writeErr != nil {
+					if tt.writeErr != nil && level == 1 {
 						return nil, tt.writeErr
 					}
 					return client.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
@@ -666,10 +668,14 @@ func TestDB_CompactInputCloseError(t *testing.T) {
 					return client.DeleteLTXFiles(ctx, infos)
 				},
 			})
+			db.Replica.MonitorEnabled = false
 			if err := db.Open(); err != nil {
 				t.Fatal(err)
 			}
 			defer testingutil.MustCloseDB(t, db)
+			if err := db.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
 
 			info, err := db.Compact(ctx, 1)
 			for _, want := range []error{closeErr, tt.writeErr, tt.deleteErr} {
