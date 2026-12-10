@@ -831,8 +831,11 @@ func TestMCPRemotePolicyEnforcement(t *testing.T) {
 	})
 
 	callMCPToolError(t, session, "litestream_databases", map[string]any{"config": "/other.yml"}, "pinned")
+	callMCPToolError(t, session, "litestream_ltx", map[string]any{"path": "s3://bucket/db"}, "replica URLs are not permitted")
+	callMCPToolError(t, session, "litestream_restore", map[string]any{"path": "s3://bucket/db", "output": allowedDir + "/ok.db"}, "replica URLs are not permitted")
 	callMCPToolError(t, session, "litestream_restore", map[string]any{"path": "/tmp/db", "output": outsideDir + "/bad.db"}, "outside allowed restore directory")
 	callMCPToolError(t, session, "litestream_restore", map[string]any{"path": "/tmp/db", "o": outsideDir + "/bad.db"}, "outside allowed restore directory")
+	callMCPToolError(t, session, "litestream_restore", map[string]any{"path": outsideDir + "/implicit.db"}, "outside allowed restore directory")
 	if calls := rec.calls(); len(calls) != 0 {
 		t.Fatalf("denied calls should not invoke commands, got %v", calls)
 	}
@@ -840,6 +843,19 @@ func TestMCPRemotePolicyEnforcement(t *testing.T) {
 	callMCPTool(t, session, "litestream_restore", map[string]any{"path": "/tmp/db", "output": allowedDir + "/ok.db"})
 	if len(rec.calls()) != 1 {
 		t.Fatalf("expected approved restore to run once, got %v", rec.calls())
+	}
+
+	// Pinned config with no AllowedRestoreDir must fail closed on restore.
+	unconfiguredRec := &recordedMCPExec{}
+	unconfiguredSession := newMCPTestSession(t, MCPOptions{
+		ConfigPath:  "/pinned.yml",
+		AuthToken:   "secret-token",
+		execCommand: unconfiguredRec.command,
+	})
+	callMCPToolError(t, unconfiguredSession, "litestream_restore", map[string]any{"path": "/tmp/db", "output": allowedDir + "/ok.db"}, "mcp-allowed-restore-dir")
+	callMCPToolError(t, unconfiguredSession, "litestream_restore", map[string]any{"path": "/tmp/db"}, "mcp-allowed-restore-dir")
+	if calls := unconfiguredRec.calls(); len(calls) != 0 {
+		t.Fatalf("denied calls with unset allowed dir should not invoke commands, got %v", calls)
 	}
 }
 

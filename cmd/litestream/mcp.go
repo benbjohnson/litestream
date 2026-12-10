@@ -75,7 +75,16 @@ func NewMCPWithOptions(ctx context.Context, opts MCPOptions) (*MCPServer, error)
 		opts.PinConfig = true
 	}
 	if opts.execCommand == nil {
-		opts.execCommand = exec.CommandContext
+		bin := "litestream"
+		if exe, err := os.Executable(); err == nil && exe != "" {
+			bin = exe
+		}
+		opts.execCommand = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+			if name == "litestream" {
+				name = bin
+			}
+			return exec.CommandContext(ctx, name, args...)
+		}
 	}
 
 	s := &MCPServer{
@@ -401,21 +410,38 @@ func resolveMCPConfig(opts MCPOptions, override *string) (string, error) {
 	return opts.ConfigPath, nil
 }
 
-func validateRestoreDestination(opts MCPOptions, outputPath string) error {
-	if opts.AllowedRestoreDir == "" || outputPath == "" {
+func validateSourcePath(opts MCPOptions, path string) error {
+	if opts.PinConfig && litestream.IsURL(path) {
+		return errors.New("replica URLs are not permitted when MCP config is pinned")
+	}
+	return nil
+}
+
+func validateRestoreDestination(opts MCPOptions, sourcePath, outputPath string) error {
+	effectiveOutput := outputPath
+	if effectiveOutput == "" && !litestream.IsURL(sourcePath) {
+		effectiveOutput = sourcePath
+	}
+	if opts.PinConfig && opts.AllowedRestoreDir == "" {
+		return errors.New("restore is not permitted when MCP config is pinned unless mcp-allowed-restore-dir is configured")
+	}
+	if opts.AllowedRestoreDir == "" {
 		return nil
+	}
+	if effectiveOutput == "" {
+		return errors.New("restore output path is required")
 	}
 	allowedRoot, err := evalCanonicalPath(opts.AllowedRestoreDir)
 	if err != nil {
 		return fmt.Errorf("resolve allowed restore directory: %w", err)
 	}
-	target, err := evalCanonicalPath(outputPath)
+	target, err := evalCanonicalPath(effectiveOutput)
 	if err != nil {
 		return fmt.Errorf("resolve restore output path: %w", err)
 	}
 	rel, err := filepath.Rel(allowedRoot, target)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-		return fmt.Errorf("restore output path %q is outside allowed restore directory %q", outputPath, opts.AllowedRestoreDir)
+		return fmt.Errorf("restore output path %q is outside allowed restore directory %q", effectiveOutput, opts.AllowedRestoreDir)
 	}
 	return nil
 }
@@ -628,10 +654,13 @@ func newRestoreTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[restoreInput
 		if err := validateRequiredPath(input.Path); err != nil {
 			return nil, restoreOutput{}, err
 		}
+		if err := validateSourcePath(opts, input.Path); err != nil {
+			return nil, restoreOutput{}, err
+		}
 
 		args := []string{"restore"}
 		outputPath := resolveRestoreOutputPath(input)
-		if err := validateRestoreDestination(opts, outputPath); err != nil {
+		if err := validateRestoreDestination(opts, input.Path, outputPath); err != nil {
 			return nil, restoreOutput{}, err
 		}
 		if outputPath != "" {
@@ -729,6 +758,9 @@ func newLTXTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[ltxInput, ltxOut
 
 	return tool, func(ctx context.Context, _ *mcp.CallToolRequest, input ltxInput) (*mcp.CallToolResult, ltxOutput, error) {
 		if err := validateRequiredPath(input.Path); err != nil {
+			return nil, ltxOutput{}, err
+		}
+		if err := validateSourcePath(opts, input.Path); err != nil {
 			return nil, ltxOutput{}, err
 		}
 
