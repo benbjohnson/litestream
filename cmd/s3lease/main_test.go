@@ -172,14 +172,17 @@ func TestMain_Run_KillsCommandWhenRenewFails(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	err := m.Run(ctx, testCommandArgs())
-	if !errors.Is(err, litestream.ErrLeaseNotHeld) || !errors.Is(err, leaser.releaseErr) {
-		t.Fatalf("Run() error=%v, want renewal and release errors", err)
+	if !errors.Is(err, litestream.ErrLeaseNotHeld) {
+		t.Fatalf("Run() error=%v, want ErrLeaseNotHeld", err)
+	}
+	if errors.Is(err, leaser.releaseErr) {
+		t.Fatalf("Run() error=%v, should not have called ReleaseLease after ErrLeaseNotHeld", err)
 	}
 	if ctx.Err() != nil {
 		t.Fatal("command did not stop after renewal failure")
 	}
-	if got := leaser.releaseN.Load(); got != 1 {
-		t.Fatalf("ReleaseLease() calls=%d, want 1", got)
+	if got := leaser.releaseN.Load(); got != 0 {
+		t.Fatalf("ReleaseLease() calls=%d, want 0", got)
 	}
 }
 
@@ -452,8 +455,8 @@ func TestMain_Run_RejectsExpiredAcquisition(t *testing.T) {
 	if err := m.Run(t.Context(), testCommandArgs()); !errors.Is(err, litestream.ErrLeaseNotHeld) {
 		t.Fatalf("Run() error=%v, want lease loss", err)
 	}
-	if output.Len() != 0 || leaser.releaseN.Load() != 1 {
-		t.Fatalf("output=%q, releases=%d", output.String(), leaser.releaseN.Load())
+	if output.Len() != 0 || leaser.releaseN.Load() != 0 {
+		t.Fatalf("output=%q, releases=%d; want empty output and 0 releases", output.String(), leaser.releaseN.Load())
 	}
 }
 
@@ -512,8 +515,10 @@ func TestMain_Run_ProcessGroup(t *testing.T) {
 				if !errors.Is(err, litestream.ErrLeaseNotHeld) {
 					t.Fatalf("Run() error=%v, want lease loss", err)
 				}
-			}
-			if leaser.releaseN.Load() != 1 {
+				if got := leaser.releaseN.Load(); got != 0 {
+					t.Fatalf("ReleaseLease() calls=%d, want 0 after %s", got, mode)
+				}
+			} else if leaser.releaseN.Load() != 1 {
 				t.Fatalf("lease was not released (err=%v)", err)
 			}
 		})
@@ -678,8 +683,9 @@ type simS3Server struct {
 	objects                map[string]simS3Object
 	etagSeq                int
 	getCount               int
+	deleteCount            int
+	ignoreDeleteIfMatch    bool
 	commitPutThenErrorOnce atomic.Bool
-	deleteETags            []string
 }
 
 func newSimS3Server(t *testing.T) (*simS3Server, *httptest.Server) {
@@ -745,15 +751,15 @@ func (s *simS3Server) handle(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 
 	case http.MethodDelete:
+		s.deleteCount++
 		ifMatch := r.Header.Get("If-Match")
-		s.deleteETags = append(s.deleteETags, ifMatch)
 		obj, exists := s.objects[key]
 		if !exists {
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = w.Write([]byte(`<Error><Code>NoSuchKey</Code></Error>`))
 			return
 		}
-		if ifMatch != "" && obj.etag != ifMatch {
+		if !s.ignoreDeleteIfMatch && ifMatch != "" && obj.etag != ifMatch {
 			w.WriteHeader(http.StatusPreconditionFailed)
 			_, _ = w.Write([]byte(`<Error><Code>PreconditionFailed</Code></Error>`))
 			return
@@ -779,15 +785,24 @@ func (s *simS3Server) objectETag(key string) string {
 	return s.objects[key].etag
 }
 
-func (s *simS3Server) objectOwner(key string) string {
+func (s *simS3Server) objectLease(key string) (*litestream.Lease, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	obj, ok := s.objects[key]
 	if !ok {
-		return ""
+		return nil, false
 	}
 	var lease litestream.Lease
 	if err := json.Unmarshal(obj.body, &lease); err != nil {
+		return nil, false
+	}
+	lease.ETag = obj.etag
+	return &lease, true
+}
+
+func (s *simS3Server) objectOwner(key string) string {
+	lease, ok := s.objectLease(key)
+	if !ok {
 		return ""
 	}
 	return lease.Owner
@@ -799,13 +814,10 @@ func (s *simS3Server) gets() int {
 	return s.getCount
 }
 
-func (s *simS3Server) lastDeleteETag() string {
+func (s *simS3Server) deletes() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.deleteETags) == 0 {
-		return ""
-	}
-	return s.deleteETags[len(s.deleteETags)-1]
+	return s.deleteCount
 }
 
 func simS3URL(serverURL string) string {
@@ -921,15 +933,25 @@ func TestMain_Run_SimulatedS3_ContentionAndMutualExclusion(t *testing.T) {
 		t.Fatalf("lock owner=%q, want runner-2", got)
 	}
 
-	// Allow runner-2's child to exit cleanly; lock must be deleted on exit.
+	// Allow runner-2's child to exit cleanly; lock must be marked expired on exit without DELETE.
 	if err := w2.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-err2Ch; err != nil {
 		t.Fatalf("runner-2 error: %v", err)
 	}
-	if sim.hasObject("/test-bucket/db/lock.json") {
-		t.Fatal("expected lock.json to be deleted after runner-2 exit")
+	if got := sim.deletes(); got != 0 {
+		t.Fatalf("expected 0 DELETE requests, got %d", got)
+	}
+	released, ok := sim.objectLease("/test-bucket/db/lock.json")
+	if !ok {
+		t.Fatal("expected expired lock.json record after runner-2 exit")
+	}
+	if !released.IsExpired() {
+		t.Fatalf("expected lock.json to be expired after runner-2 exit, got ExpiresAt=%v", released.ExpiresAt)
+	}
+	if released.Generation != 2 {
+		t.Fatalf("expected generation=2 after runner-2 release, got %d", released.Generation)
 	}
 }
 
@@ -981,7 +1003,7 @@ func TestMain_Run_SimulatedS3_CommittedPutLostResponse(t *testing.T) {
 	}
 }
 
-func TestMain_Run_SimulatedS3_LateRenewalDeletesLatestETag(t *testing.T) {
+func TestMain_Run_SimulatedS3_LateRenewalSkipsRelease(t *testing.T) {
 	t.Setenv("LITESTREAM_ACCESS_KEY_ID", "test-key")
 	t.Setenv("LITESTREAM_SECRET_ACCESS_KEY", "test-secret")
 	t.Setenv("S3LEASE_TEST_PROCESS", "wait")
@@ -1020,18 +1042,19 @@ func TestMain_Run_SimulatedS3_LateRenewalDeletesLatestETag(t *testing.T) {
 	if late == nil || late.renewedETag == "" {
 		t.Fatal("expected a successful renewal before expiry")
 	}
-	if got := sim.lastDeleteETag(); got != late.renewedETag {
-		t.Fatalf("DELETE If-Match=%q, want renewed ETag %q", got, late.renewedETag)
+	// Renewal failed with ErrLeaseNotHeld, so ReleaseLease must be skipped.
+	if got := late.releaseN.Load(); got != 0 {
+		t.Fatalf("ReleaseLease() calls=%d, want 0 after ErrLeaseNotHeld", got)
 	}
-	// Because renewLease returned nextLease on late success, releaseLease must have deleted the latest ETag cleanly.
-	if sim.hasObject("/test-bucket/db/lock.json") {
-		t.Fatalf("expected lock.json to be deleted using latest ETag, still present with ETag %s", sim.objectETag("/test-bucket/db/lock.json"))
+	if got := sim.objectETag("/test-bucket/db/lock.json"); got != late.renewedETag {
+		t.Fatalf("lock.json ETag=%q, want renewed ETag %q untouched", got, late.renewedETag)
 	}
 }
 
 type lateRenewLeaser struct {
 	litestream.Leaser
 	renewedETag string
+	releaseN    atomic.Int32
 }
 
 func (l *lateRenewLeaser) RenewLease(ctx context.Context, lease *litestream.Lease) (*litestream.Lease, error) {
@@ -1045,4 +1068,357 @@ func (l *lateRenewLeaser) RenewLease(ctx context.Context, lease *litestream.Leas
 		time.Sleep(wait)
 	}
 	return next, nil
+}
+
+func (l *lateRenewLeaser) ReleaseLease(ctx context.Context, lease *litestream.Lease) error {
+	l.releaseN.Add(1)
+	return l.Leaser.ReleaseLease(ctx, lease)
+}
+
+func TestReleaseLease_SkipsExpiredLease(t *testing.T) {
+	leaser := newTestLeaser()
+
+	expired := &litestream.Lease{
+		Generation: 1,
+		ExpiresAt:  time.Now().Add(-time.Second),
+		Owner:      "expired-owner",
+		ETag:       `"etag-1"`,
+	}
+	if err := releaseLease(leaser, expired); err != nil {
+		t.Fatalf("releaseLease(expired) error: %v", err)
+	}
+	if got := leaser.releaseN.Load(); got != 0 {
+		t.Fatalf("ReleaseLease() calls=%d, want 0 for expired lease", got)
+	}
+
+	active := &litestream.Lease{
+		Generation: 1,
+		ExpiresAt:  time.Now().Add(time.Minute),
+		Owner:      "active-owner",
+		ETag:       `"etag-2"`,
+	}
+	if err := releaseLease(leaser, active); err != nil {
+		t.Fatalf("releaseLease(active) error: %v", err)
+	}
+	if got := leaser.releaseN.Load(); got != 1 {
+		t.Fatalf("ReleaseLease() calls=%d, want 1 for active lease", got)
+	}
+}
+
+func TestMain_Run_SkipsReleaseWhenLeaseExpiredOnCommandExit(t *testing.T) {
+	t.Setenv("S3LEASE_TEST_PROCESS", "exit-on-input")
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	defer writer.Close()
+	outR, outW := io.Pipe()
+	defer outR.Close()
+	defer outW.Close()
+
+	childStarted := make(chan struct{})
+	go func() {
+		scanner := bufio.NewScanner(outR)
+		if scanner.Scan() && scanner.Text() == "started" {
+			close(childStarted)
+		}
+	}()
+
+	renewStarted := make(chan struct{}, 1)
+	leaser := newTestLeaser()
+	leaser.acquireFunc = func(context.Context) (*litestream.Lease, error) {
+		return &litestream.Lease{
+			Generation: 1,
+			ExpiresAt:  time.Now().Add(time.Minute),
+			Owner:      "holder-A",
+			ETag:       `"etag-1"`,
+		}, nil
+	}
+	leaser.renewFunc = func(ctx context.Context, lease *litestream.Lease) (*litestream.Lease, error) {
+		select {
+		case renewStarted <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		// Return an already-expired lease during clean shutdown so renewLease returns
+		// (lease, nil) and Run reaches releaseLease with err == nil and lease.IsExpired() == true.
+		return &litestream.Lease{
+			Generation: lease.Generation,
+			ExpiresAt:  time.Now().Add(-time.Second),
+			Owner:      lease.Owner,
+			ETag:       lease.ETag,
+		}, nil
+	}
+
+	m := newTestMain(leaser)
+	m.Stdin = reader
+	m.Stdout = outW
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- m.Run(ctx, []string{"-url", "s3://bucket/path", "-ttl", "10s", "-heartbeat", "10ms", os.Args[0], "-test.run=^TestProcessHarness$"})
+	}()
+
+	// Wait until the child has started and renewal is in flight.
+	select {
+	case <-childStarted:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for child to start")
+	}
+	select {
+	case <-renewStarted:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for renewal to start")
+	}
+
+	// Let the child exit cleanly before the lease expires; renewal cancels and returns nil
+	// after expiry so Run reaches releaseLease with err == nil and lease.IsExpired() == true.
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := <-errCh; err != nil {
+		t.Fatalf("Run() error=%v, want nil on clean exit with expired lease", err)
+	}
+	if got := leaser.releaseN.Load(); got != 0 {
+		t.Fatalf("ReleaseLease() calls=%d, want 0 when lease is already expired", got)
+	}
+}
+
+type blockingRenewLeaser struct {
+	litestream.Leaser
+	blockRenew chan struct{}
+	renewHit   chan struct{}
+	releaseN   atomic.Int32
+}
+
+func (l *blockingRenewLeaser) RenewLease(ctx context.Context, lease *litestream.Lease) (*litestream.Lease, error) {
+	select {
+	case l.renewHit <- struct{}{}:
+	default:
+	}
+	<-l.blockRenew
+	return l.Leaser.RenewLease(ctx, lease)
+}
+
+func (l *blockingRenewLeaser) ReleaseLease(ctx context.Context, lease *litestream.Lease) error {
+	l.releaseN.Add(1)
+	return l.Leaser.ReleaseLease(ctx, lease)
+}
+
+func TestMain_Run_SimulatedS3_MinIOReproduction_ExpiredHolderDoesNotClobberNewOwner(t *testing.T) {
+	t.Setenv("LITESTREAM_ACCESS_KEY_ID", "test-key")
+	t.Setenv("LITESTREAM_SECRET_ACCESS_KEY", "test-secret")
+	t.Setenv("S3LEASE_TEST_PROCESS", "wait")
+
+	// Simulate MinIO RELEASE.2025-09-07 which ignores If-Match on DELETE.
+	sim, srv := newSimS3Server(t)
+	sim.ignoreDeleteIfMatch = true
+	leaseURL := simS3URL(srv.URL)
+
+	blockRenew := make(chan struct{})
+	var unblockOnce sync.Once
+	unblockRenew := func() {
+		unblockOnce.Do(func() {
+			close(blockRenew)
+		})
+	}
+	t.Cleanup(unblockRenew)
+	renewHit := make(chan struct{}, 1)
+	var holderALeaser *blockingRenewLeaser
+
+	mA := NewMain()
+	mA.Stdin = bytes.NewReader(nil)
+	mA.Stdout = io.Discard
+	mA.Stderr = io.Discard
+	mA.signals = make(chan os.Signal, 1)
+	mA.newLeaser = func(ctx context.Context, rawURL string) (litestream.Leaser, error) {
+		base, err := newS3Leaser(ctx, rawURL)
+		if err != nil {
+			return nil, err
+		}
+		if s3l, ok := base.(*litestreams3.Leaser); ok {
+			s3l.TTL = 100 * time.Millisecond
+			s3l.Owner = "holder-A"
+		}
+		holderALeaser = &blockingRenewLeaser{
+			Leaser:     base,
+			blockRenew: blockRenew,
+			renewHit:   renewHit,
+		}
+		return holderALeaser, nil
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	argsA := []string{"-url", leaseURL, "-ttl", "100ms", "-heartbeat", "30ms", "-owner", "holder-A", os.Args[0], "-test.run=^TestProcessHarness$"}
+	errACh := make(chan error, 1)
+	go func() { errACh <- mA.Run(ctx, argsA) }()
+
+	// Wait until holder A hits its first renewal and is paused.
+	select {
+	case <-renewHit:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for holder A renewal")
+	}
+
+	// Wait past holder A's TTL so holder B can acquire lock.json.
+	time.Sleep(150 * time.Millisecond)
+
+	leaserB, err := newS3Leaser(ctx, leaseURL)
+	if err != nil {
+		t.Fatalf("newS3Leaser(B) error: %v", err)
+	}
+	leaserB.(*litestreams3.Leaser).TTL = 30 * time.Second
+	leaserB.(*litestreams3.Leaser).Owner = "holder-B"
+
+	leaseB, err := leaserB.AcquireLease(ctx)
+	if err != nil {
+		t.Fatalf("holder B AcquireLease() error: %v", err)
+	}
+
+	// Unblock holder A: renewal fails with ErrLeaseNotHeld, holder A fences child and exits.
+	unblockRenew()
+
+	errA := <-errACh
+	if !errors.Is(errA, litestream.ErrLeaseNotHeld) {
+		t.Fatalf("holder A Run() error=%v, want ErrLeaseNotHeld", errA)
+	}
+	if got := holderALeaser.releaseN.Load(); got != 0 {
+		t.Fatalf("holder A ReleaseLease() calls=%d, want 0", got)
+	}
+	if got := sim.deletes(); got != 0 {
+		t.Fatalf("expected 0 DELETE calls, got %d", got)
+	}
+
+	// Holder B's lock.json must remain intact and block holder C.
+	if got := sim.objectOwner("/test-bucket/db/lock.json"); got != "holder-B" {
+		t.Fatalf("lock owner=%q, want holder-B", got)
+	}
+	if got := sim.objectETag("/test-bucket/db/lock.json"); got != leaseB.ETag {
+		t.Fatalf("lock ETag=%q, want %q", got, leaseB.ETag)
+	}
+
+	leaserC, err := newS3Leaser(ctx, leaseURL)
+	if err != nil {
+		t.Fatalf("newS3Leaser(C) error: %v", err)
+	}
+	leaserC.(*litestreams3.Leaser).Owner = "holder-C"
+	_, err = leaserC.AcquireLease(ctx)
+	var existsErr *litestream.LeaseExistsError
+	if !errors.As(err, &existsErr) || existsErr.Owner != "holder-B" {
+		t.Fatalf("holder C AcquireLease() error=%v, want LeaseExistsError(holder-B)", err)
+	}
+}
+
+type hookReleaseLeaser struct {
+	litestream.Leaser
+	beforeRelease func()
+}
+
+func (l *hookReleaseLeaser) ReleaseLease(ctx context.Context, lease *litestream.Lease) error {
+	if l.beforeRelease != nil {
+		l.beforeRelease()
+	}
+	return l.Leaser.ReleaseLease(ctx, lease)
+}
+
+func TestMain_Run_SimulatedS3_GracefulShutdownRace_IgnoreDeleteIfMatch(t *testing.T) {
+	t.Setenv("LITESTREAM_ACCESS_KEY_ID", "test-key")
+	t.Setenv("LITESTREAM_SECRET_ACCESS_KEY", "test-secret")
+	t.Setenv("S3LEASE_TEST_PROCESS", "exit-on-input")
+
+	// Simulate MinIO RELEASE.2025-09-07 which ignores If-Match on DELETE.
+	sim, srv := newSimS3Server(t)
+	sim.ignoreDeleteIfMatch = true
+	leaseURL := simS3URL(srv.URL)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	var leaseB *litestream.Lease
+	rA, wA := io.Pipe()
+	defer rA.Close()
+	defer wA.Close()
+	outAR, outAW := io.Pipe()
+	defer outAR.Close()
+	defer outAW.Close()
+
+	childStarted := make(chan struct{})
+	go func() {
+		scanner := bufio.NewScanner(outAR)
+		if scanner.Scan() && scanner.Text() == "started" {
+			close(childStarted)
+		}
+	}()
+
+	mA := NewMain()
+	mA.Stdin = rA
+	mA.Stdout = outAW
+	mA.Stderr = io.Discard
+	mA.signals = make(chan os.Signal, 1)
+	mA.newLeaser = func(ctx context.Context, rawURL string) (litestream.Leaser, error) {
+		base, err := newS3Leaser(ctx, rawURL)
+		if err != nil {
+			return nil, err
+		}
+		if s3l, ok := base.(*litestreams3.Leaser); ok {
+			s3l.TTL = 100 * time.Millisecond
+			s3l.Owner = "holder-A"
+		}
+		return &hookReleaseLeaser{
+			Leaser: base,
+			beforeRelease: func() {
+				// Simulate network delay right after releaseLease's IsExpired() check:
+				// lease expires and holder B acquires lock.json before holder A's release hits S3.
+				time.Sleep(150 * time.Millisecond)
+				leaserB, err := newS3Leaser(ctx, leaseURL)
+				if err != nil {
+					t.Errorf("newS3Leaser(B) error: %v", err)
+					return
+				}
+				leaserB.(*litestreams3.Leaser).TTL = 30 * time.Second
+				leaserB.(*litestreams3.Leaser).Owner = "holder-B"
+				lb, err := leaserB.AcquireLease(ctx)
+				if err != nil {
+					t.Errorf("holder B AcquireLease() error: %v", err)
+					return
+				}
+				leaseB = lb
+			},
+		}, nil
+	}
+
+	argsA := []string{"-url", leaseURL, "-ttl", "100ms", "-heartbeat", "50ms", "-owner", "holder-A", os.Args[0], "-test.run=^TestProcessHarness$"}
+	errACh := make(chan error, 1)
+	go func() { errACh <- mA.Run(ctx, argsA) }()
+
+	select {
+	case <-childStarted:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for holder A child to start")
+	}
+
+	// Trigger graceful child exit while holder A's lease is still valid.
+	if err := wA.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	errA := <-errACh
+	if !errors.Is(errA, litestream.ErrLeaseNotHeld) {
+		t.Fatalf("holder A Run() error=%v, want ErrLeaseNotHeld from conditional PutObject", errA)
+	}
+	if got := sim.deletes(); got != 0 {
+		t.Fatalf("expected 0 DELETE calls, got %d", got)
+	}
+	if leaseB == nil {
+		t.Fatal("expected holder B to have acquired the lease during shutdown race")
+	}
+	if got := sim.objectOwner("/test-bucket/db/lock.json"); got != "holder-B" {
+		t.Fatalf("lock owner=%q, want holder-B", got)
+	}
+	if got := sim.objectETag("/test-bucket/db/lock.json"); got != leaseB.ETag {
+		t.Fatalf("lock ETag=%q, want %q", got, leaseB.ETag)
+	}
 }

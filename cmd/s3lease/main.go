@@ -147,7 +147,7 @@ func (m *Main) Run(ctx context.Context, args []string) error {
 	default:
 	}
 
-	if !exited {
+	if !exited || errors.Is(err, litestream.ErrLeaseNotHeld) {
 		return err
 	}
 	return errors.Join(err, releaseLease(leaser, lease))
@@ -420,7 +420,7 @@ func (m *Main) waitForProcess(ctx context.Context, process *exec.Cmd, waitCh <-c
 }
 
 func releaseLease(leaser litestream.Leaser, lease *litestream.Lease) error {
-	if lease == nil {
+	if lease == nil || lease.IsExpired() {
 		return nil
 	}
 
