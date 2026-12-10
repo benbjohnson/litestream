@@ -240,18 +240,23 @@ if etag == "" {
 
 ### Release Pattern
 
+Release conditionally overwrites `lock.json` (`If-Match: lease.ETag`) with an immediately-expired lease record (`ExpiresAt: time.Unix(0, 0).UTC()`) rather than calling conditional `DeleteObject`, because several S3-compatible stores (including MinIO) silently ignore `If-Match` on `DELETE` while enforcing it on `PUT`:
+
 ```go
-_, err := l.s3.DeleteObject(ctx, &s3.DeleteObjectInput{
-    Bucket:  aws.String(l.Bucket),
-    Key:     aws.String(key),
-    IfMatch: aws.String(lease.ETag), // Only delete if we still hold the lease
-})
+released := &litestream.Lease{
+    Generation: lease.Generation,
+    ExpiresAt:  time.Unix(0, 0).UTC(),
+    Owner:      lease.Owner,
+}
+_, err := l.writeLease(ctx, released, lease.ETag) // Conditional PutObject with If-Match
 ```
+
+Because `lock.json` remains present as an expired record with a new ETag, the next `AcquireLease` immediately takes over using `If-Match` on that ETag and increments `Generation` (`existing.Generation + 1`). Do not treat object presence alone as an active lease; inspect `expires_at`.
 
 ### Error Handling
 
-- Acquisition maps HTTP 412 to `LeaseExistsError`. Renewal and release map HTTP 412 to `ErrLeaseNotHeld`.
-- Release returns `s3.ErrLeaseAlreadyReleased` if the lease is missing.
+- Acquisition maps HTTP 412 (`PreconditionFailed`) and HTTP 409 conflict (`ConditionalRequestConflict` / generic `Conflict`) to `LeaseExistsError`, while preserving specific non-condition 409 errors (such as `ObjectLockedByBucketPolicy`). Renewal and release map those condition failures to `ErrLeaseNotHeld`.
+- Release returns `s3.ErrLeaseAlreadyReleased` if the lease object is missing (`404` / `NoSuchKey`).
 
 ## Timestamp Preservation
 

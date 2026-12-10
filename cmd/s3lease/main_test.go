@@ -1110,36 +1110,76 @@ func TestMain_Run_SkipsReleaseWhenLeaseExpiredOnCommandExit(t *testing.T) {
 	reader, writer := io.Pipe()
 	defer reader.Close()
 	defer writer.Close()
+	outR, outW := io.Pipe()
+	defer outR.Close()
+	defer outW.Close()
 
+	childStarted := make(chan struct{})
+	go func() {
+		scanner := bufio.NewScanner(outR)
+		if scanner.Scan() && scanner.Text() == "started" {
+			close(childStarted)
+		}
+	}()
+
+	renewStarted := make(chan struct{}, 1)
 	leaser := newTestLeaser()
 	leaser.acquireFunc = func(context.Context) (*litestream.Lease, error) {
 		return &litestream.Lease{
 			Generation: 1,
-			ExpiresAt:  time.Now().Add(60 * time.Millisecond),
+			ExpiresAt:  time.Now().Add(time.Minute),
 			Owner:      "holder-A",
 			ETag:       `"etag-1"`,
 		}, nil
 	}
 	leaser.renewFunc = func(ctx context.Context, lease *litestream.Lease) (*litestream.Lease, error) {
+		select {
+		case renewStarted <- struct{}{}:
+		default:
+		}
 		<-ctx.Done()
-		return nil, ctx.Err()
+		// Return an already-expired lease during clean shutdown so renewLease returns
+		// (lease, nil) and Run reaches releaseLease with err == nil and lease.IsExpired() == true.
+		return &litestream.Lease{
+			Generation: lease.Generation,
+			ExpiresAt:  time.Now().Add(-time.Second),
+			Owner:      lease.Owner,
+			ETag:       lease.ETag,
+		}, nil
 	}
 
 	m := newTestMain(leaser)
 	m.Stdin = reader
+	m.Stdout = outW
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- m.Run(ctx, []string{"-url", "s3://bucket/path", "-ttl", "10s", "-heartbeat", "5s", os.Args[0], "-test.run=^TestProcessHarness$"})
+		errCh <- m.Run(ctx, []string{"-url", "s3://bucket/path", "-ttl", "10s", "-heartbeat", "10ms", os.Args[0], "-test.run=^TestProcessHarness$"})
 	}()
 
-	// Let the lease expire, then allow the child to exit cleanly.
-	time.Sleep(100 * time.Millisecond)
-	_ = writer.Close()
+	// Wait until the child has started and renewal is in flight.
+	select {
+	case <-childStarted:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for child to start")
+	}
+	select {
+	case <-renewStarted:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for renewal to start")
+	}
 
-	<-errCh
+	// Let the child exit cleanly before the lease expires; renewal cancels and returns nil
+	// after expiry so Run reaches releaseLease with err == nil and lease.IsExpired() == true.
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := <-errCh; err != nil {
+		t.Fatalf("Run() error=%v, want nil on clean exit with expired lease", err)
+	}
 	if got := leaser.releaseN.Load(); got != 0 {
 		t.Fatalf("ReleaseLease() calls=%d, want 0 when lease is already expired", got)
 	}
@@ -1177,6 +1217,13 @@ func TestMain_Run_SimulatedS3_MinIOReproduction_ExpiredHolderDoesNotClobberNewOw
 	leaseURL := simS3URL(srv.URL)
 
 	blockRenew := make(chan struct{})
+	var unblockOnce sync.Once
+	unblockRenew := func() {
+		unblockOnce.Do(func() {
+			close(blockRenew)
+		})
+	}
+	t.Cleanup(unblockRenew)
 	renewHit := make(chan struct{}, 1)
 	var holderALeaser *blockingRenewLeaser
 
@@ -1232,7 +1279,7 @@ func TestMain_Run_SimulatedS3_MinIOReproduction_ExpiredHolderDoesNotClobberNewOw
 	}
 
 	// Unblock holder A: renewal fails with ErrLeaseNotHeld, holder A fences child and exits.
-	close(blockRenew)
+	unblockRenew()
 
 	errA := <-errACh
 	if !errors.Is(errA, litestream.ErrLeaseNotHeld) {

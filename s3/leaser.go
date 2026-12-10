@@ -273,7 +273,11 @@ func (l *Leaser) writeLease(ctx context.Context, lease *litestream.Lease, etag s
 func isPreconditionFailed(err error) bool {
 	if apiErr, ok := errors.AsType[smithy.APIError](err); ok {
 		code := apiErr.ErrorCode()
-		return code == "PreconditionFailed" || code == "ConditionalRequestConflict" || code == "412" || code == "409"
+		return code == "PreconditionFailed" ||
+			code == "ConditionalRequestConflict" ||
+			code == "Conflict" ||
+			code == "412" ||
+			code == "409"
 	}
 
 	if respErr, ok := errors.AsType[*smithy.OperationError](err); ok {

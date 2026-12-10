@@ -328,26 +328,30 @@ func TestLeaser_RenewLease_EmptyETag(t *testing.T) {
 }
 
 func TestLeaser_ReleaseLease(t *testing.T) {
-	var putCalled atomic.Bool
-	var receivedIfMatch string
-	var receivedIfNoneMatch string
-	var releasedLease litestream.Lease
+	type capturedPut struct {
+		ifMatch     string
+		ifNoneMatch string
+		lease       litestream.Lease
+		err         error
+	}
+	capturedCh := make(chan capturedPut, 1)
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodPut:
-			putCalled.Store(true)
-			receivedIfMatch = r.Header.Get("If-Match")
-			receivedIfNoneMatch = r.Header.Get("If-None-Match")
+			req := capturedPut{
+				ifMatch:     r.Header.Get("If-Match"),
+				ifNoneMatch: r.Header.Get("If-None-Match"),
+			}
 
 			body, err := io.ReadAll(r.Body)
 			r.Body.Close()
 			if err != nil {
-				t.Errorf("failed to read body: %v", err)
+				req.err = err
+			} else if err := json.Unmarshal(body, &req.lease); err != nil {
+				req.err = err
 			}
-			if err := json.Unmarshal(body, &releasedLease); err != nil {
-				t.Errorf("failed to unmarshal released lock file: %v", err)
-			}
+			capturedCh <- req
 
 			w.Header().Set("ETag", `"released-etag"`)
 			w.WriteHeader(http.StatusOK)
@@ -373,26 +377,32 @@ func TestLeaser_ReleaseLease(t *testing.T) {
 		t.Fatalf("ReleaseLease() error: %v", err)
 	}
 
-	if !putCalled.Load() {
-		t.Error("expected PUT to be called")
+	var got capturedPut
+	select {
+	case got = <-capturedCh:
+	default:
+		t.Fatal("expected PUT to be called")
 	}
-	if receivedIfMatch != `"my-etag"` {
-		t.Errorf("expected If-Match=%q, got %q", `"my-etag"`, receivedIfMatch)
+	if got.err != nil {
+		t.Fatalf("failed to capture PUT body: %v", got.err)
 	}
-	if receivedIfNoneMatch != "" {
-		t.Errorf("expected empty If-None-Match, got %q", receivedIfNoneMatch)
+	if got.ifMatch != `"my-etag"` {
+		t.Errorf("expected If-Match=%q, got %q", `"my-etag"`, got.ifMatch)
 	}
-	if releasedLease.Generation != 5 {
-		t.Errorf("expected generation=5, got %d", releasedLease.Generation)
+	if got.ifNoneMatch != "" {
+		t.Errorf("expected empty If-None-Match, got %q", got.ifNoneMatch)
 	}
-	if releasedLease.Owner != "me" {
-		t.Errorf("expected owner=%q, got %q", "me", releasedLease.Owner)
+	if got.lease.Generation != 5 {
+		t.Errorf("expected generation=5, got %d", got.lease.Generation)
 	}
-	if !releasedLease.IsExpired() {
-		t.Errorf("expected released lease to be immediately expired, got ExpiresAt=%v", releasedLease.ExpiresAt)
+	if got.lease.Owner != "me" {
+		t.Errorf("expected owner=%q, got %q", "me", got.lease.Owner)
 	}
-	if !releasedLease.ExpiresAt.Equal(time.Unix(0, 0).UTC()) {
-		t.Errorf("expected ExpiresAt=%v, got %v", time.Unix(0, 0).UTC(), releasedLease.ExpiresAt)
+	if !got.lease.IsExpired() {
+		t.Errorf("expected released lease to be immediately expired, got ExpiresAt=%v", got.lease.ExpiresAt)
+	}
+	if !got.lease.ExpiresAt.Equal(time.Unix(0, 0).UTC()) {
+		t.Errorf("expected ExpiresAt=%v, got %v", time.Unix(0, 0).UTC(), got.lease.ExpiresAt)
 	}
 }
 
@@ -423,29 +433,43 @@ func TestLeaser_ReleaseLease_StaleETag(t *testing.T) {
 }
 
 func TestLeaser_ReleaseLease_Conflict409(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPut {
-			w.WriteHeader(http.StatusConflict)
-			_, _ = w.Write([]byte(`<Error><Code>ConditionalRequestConflict</Code></Error>`))
-		} else {
-			t.Errorf("unexpected method: %s", r.Method)
-		}
-	}))
-	defer server.Close()
-
-	leaser := newTestLeaser(t, server.URL)
-
-	ctx := context.Background()
-	lease := &litestream.Lease{
-		Generation: 5,
-		ExpiresAt:  time.Now().Add(5 * time.Minute),
-		Owner:      "me",
-		ETag:       `"my-etag"`,
+	tests := []struct {
+		name string
+		body string
+	}{
+		{name: "XMLBody", body: `<Error><Code>ConditionalRequestConflict</Code></Error>`},
+		{name: "EmptyBody", body: ``},
 	}
 
-	err := leaser.ReleaseLease(ctx, lease)
-	if !errors.Is(err, litestream.ErrLeaseNotHeld) {
-		t.Errorf("expected ErrLeaseNotHeld for 409 conflict, got %v", err)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPut {
+					w.WriteHeader(http.StatusConflict)
+					if tt.body != "" {
+						_, _ = w.Write([]byte(tt.body))
+					}
+				} else {
+					t.Errorf("unexpected method: %s", r.Method)
+				}
+			}))
+			defer server.Close()
+
+			leaser := newTestLeaser(t, server.URL)
+
+			ctx := context.Background()
+			lease := &litestream.Lease{
+				Generation: 5,
+				ExpiresAt:  time.Now().Add(5 * time.Minute),
+				Owner:      "me",
+				ETag:       `"my-etag"`,
+			}
+
+			err := leaser.ReleaseLease(ctx, lease)
+			if !errors.Is(err, litestream.ErrLeaseNotHeld) {
+				t.Errorf("expected ErrLeaseNotHeld for 409 conflict, got %v", err)
+			}
+		})
 	}
 }
 
@@ -477,63 +501,130 @@ func TestLeaser_ReleaseLease_AlreadyDeleted(t *testing.T) {
 }
 
 func TestLeaser_AcquireLease_Conflict409(t *testing.T) {
-	var getCalls atomic.Int32
-	winnerLease := litestream.Lease{
-		Generation: 1,
-		ExpiresAt:  time.Now().Add(30 * time.Second),
-		Owner:      "conflict-winner",
+	tests := []struct {
+		name string
+		body string
+	}{
+		{name: "XMLBody", body: `<Error><Code>ConditionalRequestConflict</Code></Error>`},
+		{name: "EmptyBody", body: ``},
 	}
-	winnerData, _ := json.Marshal(winnerLease)
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodGet:
-			if getCalls.Add(1) == 1 {
-				w.WriteHeader(http.StatusNotFound)
-			} else {
-				w.Header().Set("ETag", `"winner-etag"`)
-				w.WriteHeader(http.StatusOK)
-				w.Write(winnerData)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var getCalls atomic.Int32
+			winnerLease := litestream.Lease{
+				Generation: 1,
+				ExpiresAt:  time.Now().Add(30 * time.Second),
+				Owner:      "conflict-winner",
 			}
-		case http.MethodPut:
-			w.WriteHeader(http.StatusConflict)
-			_, _ = w.Write([]byte(`<Error><Code>ConditionalRequestConflict</Code></Error>`))
-		}
-	}))
-	defer server.Close()
+			winnerData, _ := json.Marshal(winnerLease)
 
-	leaser := newTestLeaser(t, server.URL)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method {
+				case http.MethodGet:
+					if getCalls.Add(1) == 1 {
+						w.WriteHeader(http.StatusNotFound)
+					} else {
+						w.Header().Set("ETag", `"winner-etag"`)
+						w.WriteHeader(http.StatusOK)
+						w.Write(winnerData)
+					}
+				case http.MethodPut:
+					w.WriteHeader(http.StatusConflict)
+					if tt.body != "" {
+						_, _ = w.Write([]byte(tt.body))
+					}
+				}
+			}))
+			defer server.Close()
 
-	_, err := leaser.AcquireLease(context.Background())
-	var leaseErr *litestream.LeaseExistsError
-	if !errors.As(err, &leaseErr) {
-		t.Fatalf("expected *LeaseExistsError, got %T: %v", err, err)
-	}
-	if leaseErr.Owner != "conflict-winner" {
-		t.Errorf("expected Owner=%q, got %q", "conflict-winner", leaseErr.Owner)
+			leaser := newTestLeaser(t, server.URL)
+
+			_, err := leaser.AcquireLease(context.Background())
+			var leaseErr *litestream.LeaseExistsError
+			if !errors.As(err, &leaseErr) {
+				t.Fatalf("expected *LeaseExistsError, got %T: %v", err, err)
+			}
+			if leaseErr.Owner != "conflict-winner" {
+				t.Errorf("expected Owner=%q, got %q", "conflict-winner", leaseErr.Owner)
+			}
+		})
 	}
 }
 
 func TestLeaser_RenewLease_Conflict409(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{name: "XMLBody", body: `<Error><Code>ConditionalRequestConflict</Code></Error>`},
+		{name: "EmptyBody", body: ``},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPut {
+					w.WriteHeader(http.StatusConflict)
+					if tt.body != "" {
+						_, _ = w.Write([]byte(tt.body))
+					}
+				}
+			}))
+			defer server.Close()
+
+			leaser := newTestLeaser(t, server.URL)
+			oldLease := &litestream.Lease{
+				Generation: 5,
+				ExpiresAt:  time.Now().Add(5 * time.Second),
+				Owner:      "me",
+				ETag:       `"my-etag"`,
+			}
+
+			_, err := leaser.RenewLease(context.Background(), oldLease)
+			if !errors.Is(err, litestream.ErrLeaseNotHeld) {
+				t.Errorf("expected ErrLeaseNotHeld for 409 conflict, got %v", err)
+			}
+		})
+	}
+}
+
+func TestLeaser_Conflict409_NonConditionErrorPreserved(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPut {
+		switch r.Method {
+		case http.MethodGet:
+			w.WriteHeader(http.StatusNotFound)
+		case http.MethodPut:
 			w.WriteHeader(http.StatusConflict)
-			_, _ = w.Write([]byte(`<Error><Code>ConditionalRequestConflict</Code></Error>`))
+			_, _ = w.Write([]byte(`<Error><Code>ObjectLockedByBucketPolicy</Code><Message>object locked by bucket policy</Message></Error>`))
 		}
 	}))
 	defer server.Close()
 
 	leaser := newTestLeaser(t, server.URL)
-	oldLease := &litestream.Lease{
+	held := &litestream.Lease{
 		Generation: 5,
-		ExpiresAt:  time.Now().Add(5 * time.Second),
+		ExpiresAt:  time.Now().Add(5 * time.Minute),
 		Owner:      "me",
 		ETag:       `"my-etag"`,
 	}
 
-	_, err := leaser.RenewLease(context.Background(), oldLease)
-	if !errors.Is(err, litestream.ErrLeaseNotHeld) {
-		t.Errorf("expected ErrLeaseNotHeld for 409 conflict, got %v", err)
+	if _, err := leaser.AcquireLease(context.Background()); err == nil {
+		t.Fatal("AcquireLease() expected error for ObjectLockedByBucketPolicy")
+	} else if _, ok := errors.AsType[*litestream.LeaseExistsError](err); ok {
+		t.Fatalf("AcquireLease() must not map ObjectLockedByBucketPolicy to LeaseExistsError: %v", err)
+	}
+
+	if _, err := leaser.RenewLease(context.Background(), held); err == nil {
+		t.Fatal("RenewLease() expected error for ObjectLockedByBucketPolicy")
+	} else if errors.Is(err, litestream.ErrLeaseNotHeld) {
+		t.Fatalf("RenewLease() must not map ObjectLockedByBucketPolicy to ErrLeaseNotHeld: %v", err)
+	}
+
+	if err := leaser.ReleaseLease(context.Background(), held); err == nil {
+		t.Fatal("ReleaseLease() expected error for ObjectLockedByBucketPolicy")
+	} else if errors.Is(err, litestream.ErrLeaseNotHeld) {
+		t.Fatalf("ReleaseLease() must not map ObjectLockedByBucketPolicy to ErrLeaseNotHeld: %v", err)
 	}
 }
 
