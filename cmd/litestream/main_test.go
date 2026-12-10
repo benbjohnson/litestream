@@ -1,11 +1,14 @@
 package main_test
 
 import (
+	"bytes"
+	"io"
 	"io/ioutil"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"filippo.io/age"
 	main "github.com/benbjohnson/litestream/cmd/litestream"
 	"github.com/benbjohnson/litestream/file"
 	"github.com/benbjohnson/litestream/gcs"
@@ -173,5 +176,108 @@ func TestNewGCSReplicaFromConfig(t *testing.T) {
 		t.Fatalf("Bucket=%s, want %s", got, want)
 	} else if got, want := client.Path, "bar"; got != want {
 		t.Fatalf("Path=%s, want %s", got, want)
+	}
+}
+
+func TestNewReplicaFromConfig_Age(t *testing.T) {
+	t.Run("PostQuantum", func(t *testing.T) {
+		id, err := age.GenerateHybridIdentity()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := &main.ReplicaConfig{Path: "/foo"}
+		cfg.Age.Identities = []string{id.String()}
+		cfg.Age.Recipients = []string{id.Recipient().String()}
+
+		r, err := main.NewReplicaFromConfig(cfg, nil)
+		if err != nil {
+			t.Fatal(err)
+		} else if got, want := len(r.AgeIdentities), 1; got != want {
+			t.Fatalf("len(AgeIdentities)=%d, want %d", got, want)
+		} else if got, want := len(r.AgeRecipients), 1; got != want {
+			t.Fatalf("len(AgeRecipients)=%d, want %d", got, want)
+		}
+
+		assertAgeRoundTrip(t, r.AgeRecipients, r.AgeIdentities)
+	})
+
+	t.Run("X25519", func(t *testing.T) {
+		id, err := age.GenerateX25519Identity()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := &main.ReplicaConfig{Path: "/foo"}
+		cfg.Age.Identities = []string{id.String()}
+		cfg.Age.Recipients = []string{id.Recipient().String()}
+
+		r, err := main.NewReplicaFromConfig(cfg, nil)
+		if err != nil {
+			t.Fatal(err)
+		} else if got, want := len(r.AgeIdentities), 1; got != want {
+			t.Fatalf("len(AgeIdentities)=%d, want %d", got, want)
+		} else if got, want := len(r.AgeRecipients), 1; got != want {
+			t.Fatalf("len(AgeRecipients)=%d, want %d", got, want)
+		}
+
+		assertAgeRoundTrip(t, r.AgeRecipients, r.AgeIdentities)
+	})
+
+	t.Run("Mixed", func(t *testing.T) {
+		pqID, err := age.GenerateHybridIdentity()
+		if err != nil {
+			t.Fatal(err)
+		}
+		x25519ID, err := age.GenerateX25519Identity()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := &main.ReplicaConfig{Path: "/foo"}
+		cfg.Age.Identities = []string{pqID.String(), x25519ID.String()}
+		cfg.Age.Recipients = []string{pqID.Recipient().String(), x25519ID.Recipient().String()}
+
+		r, err := main.NewReplicaFromConfig(cfg, nil)
+		if err != nil {
+			t.Fatal(err)
+		} else if got, want := len(r.AgeIdentities), 2; got != want {
+			t.Fatalf("len(AgeIdentities)=%d, want %d", got, want)
+		} else if got, want := len(r.AgeRecipients), 2; got != want {
+			t.Fatalf("len(AgeRecipients)=%d, want %d", got, want)
+		}
+
+		assertAgeRoundTrip(t, []age.Recipient{r.AgeRecipients[0]}, r.AgeIdentities)
+		assertAgeRoundTrip(t, []age.Recipient{r.AgeRecipients[1]}, r.AgeIdentities)
+	})
+}
+
+func assertAgeRoundTrip(t *testing.T, recipients []age.Recipient, identities []age.Identity) {
+	t.Helper()
+
+	const want = "litestream age test payload"
+
+	var buf bytes.Buffer
+	w, err := age.Encrypt(&buf, recipients...)
+	if err != nil {
+		t.Fatalf("encrypt: %v", err)
+	}
+	if _, err := io.WriteString(w, want); err != nil {
+		t.Fatalf("write plaintext: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("close encrypt writer: %v", err)
+	}
+
+	r, err := age.Decrypt(&buf, identities...)
+	if err != nil {
+		t.Fatalf("decrypt: %v", err)
+	}
+	got, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("read plaintext: %v", err)
+	}
+	if string(got) != want {
+		t.Fatalf("plaintext=%q, want %q", string(got), want)
 	}
 }
