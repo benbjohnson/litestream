@@ -3249,8 +3249,8 @@ func snapshotHeaderWALRange(maxOffset, frameSize int64) (offset, size int64) {
 	return offset, maxOffset - offset
 }
 
-// Compact performs a compaction of the LTX file at the previous level into dstLevel.
-// Returns metadata for the published file even if cleanup fails. Returns
+// Compact compacts LTX files at the previous level into dstLevel.
+// Returns metadata for the last published file even if cleanup fails. Returns
 // ErrNoCompaction if no new files are available to be compacted.
 func (db *DB) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, error) {
 	if err := db.checkStartupReady(); err != nil {

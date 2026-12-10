@@ -17,6 +17,9 @@ import (
 	"github.com/benbjohnson/litestream/internal"
 )
 
+// DefaultCompactionMaxSourceFiles is the default maximum number of sources per compaction file.
+const DefaultCompactionMaxSourceFiles = 128
+
 // Compactor handles compaction and retention for LTX files.
 // It operates solely through the ReplicaClient interface, making it
 // suitable for both DB (with local file caching) and VFS (remote-only).
@@ -24,6 +27,11 @@ type Compactor struct {
 	client              ReplicaClient
 	logger              *slog.Logger
 	snapshotTransitions snapshotTransitionLog
+
+	// MaxSourceFiles is the most source files merged into one destination file.
+	// When more are pending, Compact writes several destination files in sequence.
+	// Zero or less means no limit.
+	MaxSourceFiles int
 
 	// VerifyCompaction enables post-compaction TXID consistency verification.
 	// When enabled, verifies that files at the destination level have
@@ -100,6 +108,7 @@ func NewCompactor(client ReplicaClient, logger *slog.Logger) *Compactor {
 	return &Compactor{
 		client:           client,
 		logger:           logger,
+		MaxSourceFiles:   DefaultCompactionMaxSourceFiles,
 		RetentionEnabled: true,
 	}
 }
@@ -138,22 +147,49 @@ func (c *Compactor) MaxLTXFileInfo(ctx context.Context, level int) (ltx.FileInfo
 	return info, itr.Close()
 }
 
-// Compact compacts source level files into the destination level.
+// Compact compacts source level files into the destination level and returns the last file written.
 // Returns ErrNoCompaction if there are no files to compact.
-func (c *Compactor) Compact(ctx context.Context, dstLevel int) (info *ltx.FileInfo, err error) {
-	srcLevel := dstLevel - 1
-	producerCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
+func (c *Compactor) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, error) {
 	prevMaxInfo, err := c.MaxLTXFileInfo(ctx, dstLevel)
 	if err != nil {
 		return nil, fmt.Errorf("cannot determine max ltx file for destination level: %w", err)
 	}
-	seekTXID := prevMaxInfo.MaxTXID + 1
+	info, more, err := c.compactBatch(ctx, dstLevel, prevMaxInfo.MaxTXID)
+	if err != nil || !more {
+		return info, err
+	}
+
+	// Drain only the sources that exist now, so a source level that keeps
+	// receiving files cannot hold this call open indefinitely.
+	srcMaxInfo, err := c.MaxLTXFileInfo(ctx, dstLevel-1)
+	if err != nil {
+		return info, fmt.Errorf("cannot determine max ltx file for source level: %w", err)
+	}
+	for more && info.MaxTXID < srcMaxInfo.MaxTXID {
+		if err := ctx.Err(); err != nil {
+			return info, err
+		}
+		last := info
+		info, more, err = c.compactBatch(ctx, dstLevel, last.MaxTXID)
+		if errors.Is(err, ErrNoCompaction) {
+			return last, nil
+		} else if err != nil {
+			return info, err
+		}
+	}
+	return info, nil
+}
+
+// compactBatch writes one destination file and reports whether the source cap left more to compact.
+func (c *Compactor) compactBatch(ctx context.Context, dstLevel int, prevMaxTXID ltx.TXID) (info *ltx.FileInfo, more bool, err error) {
+	srcLevel := dstLevel - 1
+	seekTXID := prevMaxTXID + 1
+	producerCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	itr, err := c.client.LTXFiles(ctx, srcLevel, seekTXID, false)
 	if err != nil {
-		return nil, fmt.Errorf("source ltx files after %s: %w", seekTXID, err)
+		return nil, false, fmt.Errorf("source ltx files after %s: %w", seekTXID, err)
 	}
 	defer itr.Close()
 
@@ -180,6 +216,19 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (info *ltx.FileIn
 			continue
 		}
 
+		// Split only where the next source continues the batch exactly. An
+		// overlapping source joins the batch so the next pass cannot leave a
+		// hole, and a gap keeps its existing stop below.
+		if c.MaxSourceFiles > 0 && len(rdrs) >= c.MaxSourceFiles && info.MinTXID == maxTXID+1 {
+			more = true
+			c.logger.Info("compaction source file limit reached",
+				"ltx_level", dstLevel,
+				"min_txid", minTXID,
+				"max_txid", maxTXID,
+				"max_source_files", c.MaxSourceFiles)
+			break
+		}
+
 		// When L1 already has files, L0 must continue exactly at seekTXID or L1
 		// would become non-contiguous: L0 retention only deletes files already
 		// compacted into L1, so a missing seek file is always a real gap. Above
@@ -190,14 +239,14 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (info *ltx.FileIn
 			expectedMinTXID = maxTXID + 1
 		} else if baselineTXID != 0 {
 			expectedMinTXID = baselineTXID + 1
-		} else if srcLevel == 0 && prevMaxInfo.MaxTXID > 0 {
+		} else if srcLevel == 0 && prevMaxTXID > 0 {
 			expectedMinTXID = seekTXID
 		}
 		straddlesBaseline := baselineTXID != 0 && len(rdrs) == 0 && info.MinTXID <= baselineTXID+1
 		if expectedMinTXID != 0 && info.MinTXID != expectedMinTXID && !straddlesBaseline {
 			if info.MinTXID < expectedMinTXID {
 				if srcLevel == 0 || baselineTXID != 0 {
-					return nil, fmt.Errorf("overlapping transaction ids in source files at level %d: expected min %s, got %s", srcLevel, expectedMinTXID, info.MinTXID)
+					return nil, false, fmt.Errorf("overlapping transaction ids in source files at level %d: expected min %s, got %s", srcLevel, expectedMinTXID, info.MinTXID)
 				}
 			} else if len(rdrs) > 0 {
 				if srcLevel == 0 {
@@ -223,18 +272,18 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (info *ltx.FileIn
 				switch {
 				case err == nil:
 					if err := f.Close(); err != nil {
-						return nil, fmt.Errorf("close local gap probe: %w", err)
+						return nil, false, fmt.Errorf("close local gap probe: %w", err)
 					}
 					localUnavailable = false
 				case !errors.Is(err, fs.ErrNotExist):
-					return nil, fmt.Errorf("probe local gap file: %w", err)
+					return nil, false, fmt.Errorf("probe local gap file: %w", err)
 				}
 			}
 			var snapshot ltx.FileInfo
 			if localUnavailable {
 				snapshot, err = c.MaxLTXFileInfo(ctx, SnapshotLevel)
 				if err != nil {
-					return nil, fmt.Errorf("snapshot baseline: %w", err)
+					return nil, false, fmt.Errorf("snapshot baseline: %w", err)
 				}
 			}
 			if snapshot.MaxTXID >= info.MinTXID-1 {
@@ -265,21 +314,21 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (info *ltx.FileIn
 				rdrs = append(rdrs, f)
 				continue
 			} else if !os.IsNotExist(err) {
-				return nil, fmt.Errorf("open local ltx file: %w", err)
+				return nil, false, fmt.Errorf("open local ltx file: %w", err)
 			}
 		}
 
 		f, err := c.client.OpenLTXFile(producerCtx, info.Level, info.MinTXID, info.MaxTXID, 0, 0)
 		if err != nil {
-			return nil, fmt.Errorf("open ltx file: %w", err)
+			return nil, false, fmt.Errorf("open ltx file: %w", err)
 		}
 		rdrs = append(rdrs, internal.NewResumableReader(producerCtx, c.client, info.Level, info.MinTXID, info.MaxTXID, info.Size, f, c.logger))
 	}
 	if err := itr.Close(); err != nil {
-		return nil, fmt.Errorf("close source iterator: %w", err)
+		return nil, false, fmt.Errorf("close source iterator: %w", err)
 	}
 	if len(rdrs) == 0 {
-		return nil, ErrNoCompaction
+		return nil, false, ErrNoCompaction
 	}
 
 	pr, pw := io.Pipe()
@@ -292,7 +341,7 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (info *ltx.FileIn
 	info, err = c.client.WriteLTXFile(ctx, dstLevel, minTXID, maxTXID, pr)
 	_ = pr.CloseWithError(err)
 	if err != nil {
-		return nil, fmt.Errorf("write ltx file: %w", err)
+		return nil, false, fmt.Errorf("write ltx file: %w", err)
 	}
 
 	if c.CacheSetter != nil {
@@ -311,7 +360,7 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (info *ltx.FileIn
 		}
 	}
 
-	return info, nil
+	return info, more, nil
 }
 
 func compactLTX(ctx context.Context, w io.Writer, sources []io.Reader, spillDir string) error {
