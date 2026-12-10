@@ -92,6 +92,7 @@ type ReplicaClient struct {
 	mu         sync.Mutex
 	s3         *s3.Client // s3 service
 	uploader   *manager.Uploader
+	transport  *http.Transport
 	logger     *slog.Logger
 	rootPrefix internal.RootPrefixResolver
 
@@ -421,6 +422,12 @@ func (c *ReplicaClient) Init(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
+	transport, _ := httpClient.Transport.(*http.Transport)
+	defer func() {
+		if err != nil && transport != nil {
+			transport.CloseIdleConnections()
+		}
+	}()
 
 	// Look up region if not specified and no endpoint is used.
 	// Endpoints are typically used for non-S3 object stores and do not
@@ -526,7 +533,22 @@ func (c *ReplicaClient) Init(ctx context.Context) (err error) {
 		})
 	}
 	c.uploader = manager.NewUploader(c.s3, uploaderOpts...)
+	c.transport = transport
 
+	return nil
+}
+
+// Close releases idle HTTP connections owned by the S3 client.
+func (c *ReplicaClient) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.transport != nil {
+		c.transport.CloseIdleConnections()
+		c.transport = nil
+	}
+	c.s3 = nil
+	c.uploader = nil
 	return nil
 }
 
@@ -750,6 +772,9 @@ func (c *ReplicaClient) findBucketRegion(ctx context.Context, bucket string) (st
 	httpClient, err := c.newHTTPClient()
 	if err != nil {
 		return "", err
+	}
+	if transport, ok := httpClient.Transport.(*http.Transport); ok {
+		defer transport.CloseIdleConnections()
 	}
 	return c.findBucketRegionWithHTTPClient(ctx, bucket, httpClient)
 }

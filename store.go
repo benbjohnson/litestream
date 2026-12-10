@@ -106,6 +106,7 @@ const (
 // is not overloaded by too many concurrent tasks.
 type Store struct {
 	mu     sync.Mutex
+	regMu  sync.Mutex
 	dbs    []*DB
 	levels CompactionLevels
 
@@ -296,11 +297,33 @@ func (s *Store) DBs() []*DB {
 	return slices.Clone(s.dbs)
 }
 
+// RunIfUnmanaged executes fn while holding the registration lock if canonicalPath
+// is not currently managed by the store. This prevents concurrent RegisterDB calls
+// from taking ownership of the database while a destructive local operation runs.
+func (s *Store) RunIfUnmanaged(canonicalPath string, resolve func(string) string, fn func() error) error {
+	s.regMu.Lock()
+	defer s.regMu.Unlock()
+
+	s.mu.Lock()
+	for _, existing := range s.dbs {
+		if resolve(existing.Path()) == canonicalPath {
+			s.mu.Unlock()
+			return fmt.Errorf("refusing operation on actively managed database %q while replication is running", existing.Path())
+		}
+	}
+	s.mu.Unlock()
+
+	return fn()
+}
+
 // RegisterDB registers a new database with the store and starts monitoring it.
 func (s *Store) RegisterDB(db *DB) error {
 	if db == nil {
 		return fmt.Errorf("db required")
 	}
+
+	s.regMu.Lock()
+	defer s.regMu.Unlock()
 
 	// First check: see if database already exists
 	s.mu.Lock()

@@ -182,6 +182,25 @@ func (c *ReplicaClient) getConn(ctx context.Context) (*replicaConn, error) {
 	return c.conn, nil
 }
 
+// Close closes the underlying SFTP and SSH connections.
+func (c *ReplicaClient) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.conn == nil {
+		return nil
+	}
+	var err error
+	if c.conn.sftp != nil {
+		err = errors.Join(err, c.conn.sftp.Close())
+	}
+	if c.conn.ssh != nil {
+		err = errors.Join(err, c.conn.ssh.Close())
+	}
+	c.conn = nil
+	return err
+}
+
 // sshAddr returns the SSH address, adding the standard port when omitted.
 func (c *ReplicaClient) sshAddr() string {
 	if _, _, err := net.SplitHostPort(c.Host); err == nil {

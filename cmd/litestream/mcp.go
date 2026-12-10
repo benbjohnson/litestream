@@ -1,23 +1,23 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"text/tabwriter"
 	"time"
 	"unicode"
 
@@ -25,11 +25,15 @@ import (
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/superfly/ltx"
 
 	"github.com/benbjohnson/litestream"
 )
 
-const mcpCatalogCacheTTL = 5 * time.Minute
+const (
+	mcpCatalogCacheTTL = 5 * time.Minute
+	maxMCPLTXFiles     = 1000
+)
 
 // MCPOptions configures an MCPServer instance.
 type MCPOptions struct {
@@ -43,22 +47,29 @@ type MCPOptions struct {
 	// AllowedRestoreDir restricts restore output paths to this directory tree when set.
 	AllowedRestoreDir string
 
-	// execCommand overrides exec.CommandContext for tests.
-	execCommand func(ctx context.Context, name string, args ...string) *exec.Cmd
+	// ManagedDBPaths returns database paths currently managed by an active
+	// Litestream daemon in this process. When set, MCP refuses to restore over
+	// or reset an actively managed database.
+	ManagedDBPaths func() []string
+
+	// WithUnmanagedDB, when set, runs fn exclusively against concurrent store
+	// registration if canonicalPath is not managed by the active store.
+	WithUnmanagedDB func(canonicalPath string, fn func() error) error
 }
 
 type MCPServer struct {
-	ctx        context.Context
-	opts       MCPOptions
-	mux        *http.ServeMux
-	mcpServer  *mcp.Server
-	httpServer *http.Server
-	httpCancel context.CancelFunc
-	errCh      chan error
-	httpDone   chan struct{}
-	httpErr    error
-	closeOnce  sync.Once
-	closeErr   error
+	ctx          context.Context
+	opts         MCPOptions
+	mux          *http.ServeMux
+	mcpServer    *mcp.Server
+	httpServer   *http.Server
+	httpCancel   context.CancelFunc
+	errCh        chan error
+	httpDone     chan struct{}
+	httpErr      error
+	closeOnce    sync.Once
+	closeErr     error
+	restoreLocks *pathAdmission
 }
 
 func NewMCP(ctx context.Context, configPath string) (*MCPServer, error) {
@@ -74,22 +85,11 @@ func NewMCPWithOptions(ctx context.Context, opts MCPOptions) (*MCPServer, error)
 	if opts.AuthToken != "" || opts.AllowUnauthenticatedRemote {
 		opts.PinConfig = true
 	}
-	if opts.execCommand == nil {
-		bin := "litestream"
-		if exe, err := os.Executable(); err == nil && exe != "" {
-			bin = exe
-		}
-		opts.execCommand = func(ctx context.Context, name string, args ...string) *exec.Cmd {
-			if name == "litestream" {
-				name = bin
-			}
-			return exec.CommandContext(ctx, name, args...)
-		}
-	}
 
 	s := &MCPServer{
-		ctx:  ctx,
-		opts: opts,
+		ctx:          ctx,
+		opts:         opts,
+		restoreLocks: newPathAdmission(),
 	}
 
 	cacheScope := "public"
@@ -114,7 +114,7 @@ func NewMCPWithOptions(ctx context.Context, opts MCPOptions) (*MCPServer, error)
 	mcp.AddTool(mcpServer, infoTool, infoHandler)
 	databasesTool, databasesHandler := newDatabasesTool(opts)
 	mcp.AddTool(mcpServer, databasesTool, databasesHandler)
-	restoreTool, restoreHandler := newRestoreTool(opts)
+	restoreTool, restoreHandler := newRestoreTool(opts, s.restoreLocks)
 	mcp.AddTool(mcpServer, restoreTool, restoreHandler)
 	ltxTool, ltxHandler := newLTXTool(opts)
 	mcp.AddTool(mcpServer, ltxTool, ltxHandler)
@@ -176,8 +176,6 @@ func newOriginProtectionMiddleware(allowedOrigins []string) (func(http.Handler) 
 					http.Error(w, "invalid Origin header", http.StatusForbidden)
 					return
 				}
-				// Validate the exact scheme+host origin independently of Sec-Fetch-Site
-				// metadata so conflicting fetch headers or scheme mismatches cannot bypass.
 				if _, trusted := allowed[norm]; !trusted && norm != requestOrigin(r) {
 					http.Error(w, "cross-origin request rejected", http.StatusForbidden)
 					return
@@ -400,14 +398,113 @@ func (s *MCPServer) shutdownHTTP() error {
 	return s.httpServer.Shutdown(ctx)
 }
 
-func resolveMCPConfig(opts MCPOptions, override *string) (string, error) {
-	if override != nil && *override != "" {
-		if opts.PinConfig && *override != opts.ConfigPath {
-			return "", errors.New("config override is not permitted when MCP config is pinned")
-		}
-		return *override, nil
+// pathAdmission provides bounded, cancelable, ref-counted mutual exclusion per
+// canonical filesystem path so map entries are reclaimed when idle.
+type pathAdmission struct {
+	mu      sync.Mutex
+	entries map[string]*pathAdmissionEntry
+}
+
+type pathAdmissionEntry struct {
+	sem  chan struct{}
+	refs int
+}
+
+func newPathAdmission() *pathAdmission {
+	return &pathAdmission{entries: make(map[string]*pathAdmissionEntry)}
+}
+
+func (p *pathAdmission) acquire(ctx context.Context, path string) (func(), error) {
+	key, err := evalCanonicalPath(path)
+	if err != nil {
+		key = filepath.Clean(path)
 	}
-	return opts.ConfigPath, nil
+
+	p.mu.Lock()
+	entry, ok := p.entries[key]
+	if !ok {
+		entry = &pathAdmissionEntry{sem: make(chan struct{}, 1)}
+		p.entries[key] = entry
+	}
+	entry.refs++
+	p.mu.Unlock()
+
+	releaseRef := func() {
+		p.mu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(p.entries, key)
+		}
+		p.mu.Unlock()
+	}
+
+	select {
+	case entry.sem <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-entry.sem
+			releaseRef()
+			return nil, err
+		}
+		return func() {
+			<-entry.sem
+			releaseRef()
+		}, nil
+	case <-ctx.Done():
+		releaseRef()
+		return nil, ctx.Err()
+	}
+}
+
+func evalCanonicalPath(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	abs = filepath.Clean(abs)
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved, nil
+	}
+	var tail []string
+	cur := abs
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs, nil
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := append([]string{resolved}, tail...)
+			return filepath.Join(parts...), nil
+		}
+	}
+}
+
+func canonicalPathOrClean(p string) string {
+	if resolved, err := evalCanonicalPath(p); err == nil {
+		return resolved
+	}
+	return filepath.Clean(p)
+}
+
+func isManagedDBPath(opts MCPOptions, targetPath string) bool {
+	if opts.ManagedDBPaths == nil {
+		return false
+	}
+	target, err := evalCanonicalPath(targetPath)
+	if err != nil {
+		target = filepath.Clean(targetPath)
+	}
+	for _, managed := range opts.ManagedDBPaths() {
+		m, err := evalCanonicalPath(managed)
+		if err != nil {
+			m = filepath.Clean(managed)
+		}
+		if m == target {
+			return true
+		}
+	}
+	return false
 }
 
 func validateSourcePath(opts MCPOptions, path string) error {
@@ -446,30 +543,34 @@ func validateRestoreDestination(opts MCPOptions, sourcePath, outputPath string) 
 	return nil
 }
 
-func evalCanonicalPath(p string) (string, error) {
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		return "", err
+func closeReplicaClient(c litestream.ReplicaClient) error {
+	if c == nil {
+		return nil
 	}
-	abs = filepath.Clean(abs)
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		return resolved, nil
+	if closer, ok := c.(io.Closer); ok {
+		return closer.Close()
 	}
-	// Walk up to the nearest existing ancestor to resolve symlinked parent dirs.
-	var tail []string
-	cur := abs
-	for {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return abs, nil
-		}
-		tail = append([]string{filepath.Base(cur)}, tail...)
-		cur = parent
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
-			parts := append([]string{resolved}, tail...)
-			return filepath.Join(parts...), nil
+	return nil
+}
+
+func closeDBReplicaClients(dbs []*litestream.DB) error {
+	var err error
+	for _, db := range dbs {
+		if db != nil && db.Replica != nil {
+			err = errors.Join(err, closeReplicaClient(db.Replica.Client))
 		}
 	}
+	return err
+}
+
+func resolveMCPConfig(opts MCPOptions, override *string) (string, error) {
+	if override != nil && *override != "" {
+		if opts.PinConfig && *override != opts.ConfigPath {
+			return "", errors.New("config override is not permitted when MCP config is pinned")
+		}
+		return *override, nil
+	}
+	return opts.ConfigPath, nil
 }
 
 func validateRequiredPath(path string) error {
@@ -479,16 +580,63 @@ func validateRequiredPath(path string) error {
 	return nil
 }
 
+func loadConfiguredDBs(configPath string) (Config, []*litestream.DB, error) {
+	cfg, err := ReadConfigNoLog(configPath, true)
+	if err != nil {
+		return cfg, nil, err
+	}
+	dbs := make([]*litestream.DB, 0, len(cfg.DBs))
+	for _, dbConfig := range cfg.DBs {
+		expanded, err := newDBsFromConfig(dbConfig)
+		if err != nil {
+			return cfg, nil, errors.Join(err, closeDBReplicaClients(dbs))
+		}
+		dbs = append(dbs, expanded...)
+	}
+	return cfg, dbs, nil
+}
+
+func listReplicaLTXFiles(ctx context.Context, client litestream.ReplicaClient, level, limit int) ([]LTXFileInfo, bool, error) {
+	itr, err := client.LTXFiles(ctx, level, 0, false)
+	if err != nil {
+		return nil, false, err
+	}
+	files := make([]LTXFileInfo, 0)
+	truncated := false
+	for itr.Next() {
+		if err := ctx.Err(); err != nil {
+			_ = itr.Close()
+			return nil, false, err
+		}
+		if limit > 0 && len(files) >= limit {
+			truncated = true
+			break
+		}
+		info := itr.Item()
+		files = append(files, LTXFileInfo{
+			Level:     level,
+			MinTXID:   info.MinTXID.String(),
+			MaxTXID:   info.MaxTXID.String(),
+			Size:      info.Size,
+			Timestamp: info.CreatedAt.Format(time.RFC3339),
+		})
+	}
+	if err := itr.Close(); err != nil {
+		return nil, false, err
+	}
+	return files, truncated, nil
+}
+
 type databasesInput struct {
 	Config *string `json:"config,omitempty" jsonschema:"Path to the Litestream config file. Optional."`
 }
 
 type databasesOutput struct {
-	Text string `json:"text" jsonschema:"Databases and replicas from the Litestream config file."`
+	Databases []DatabaseInfo `json:"databases" jsonschema:"Databases and replicas configured in Litestream."`
 }
 
 func DatabasesTool(configPath string) (*mcp.Tool, mcp.ToolHandlerFor[databasesInput, databasesOutput]) {
-	return newDatabasesTool(MCPOptions{ConfigPath: configPath, execCommand: exec.CommandContext})
+	return newDatabasesTool(MCPOptions{ConfigPath: configPath})
 }
 
 func newDatabasesTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[databasesInput, databasesOutput]) {
@@ -499,22 +647,40 @@ func newDatabasesTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[databasesI
 		InputSchema: nonNullableInputSchema[databasesInput](),
 	}
 
-	return tool, func(ctx context.Context, _ *mcp.CallToolRequest, input databasesInput) (*mcp.CallToolResult, databasesOutput, error) {
-		args := []string{"databases"}
-		config, err := resolveMCPConfig(opts, input.Config)
+	return tool, func(_ context.Context, _ *mcp.CallToolRequest, input databasesInput) (_ *mcp.CallToolResult, _ databasesOutput, retErr error) {
+		configPath, err := resolveMCPConfig(opts, input.Config)
 		if err != nil {
 			return nil, databasesOutput{}, err
 		}
-		if config != "" {
-			args = append(args, "-config", config)
-		}
-		cmd := opts.execCommand(ctx, "litestream", args...)
-		output, err := cmd.CombinedOutput()
+		_, dbs, err := loadConfiguredDBs(configPath)
 		if err != nil {
-			return nil, databasesOutput{}, commandError(output, err)
+			return nil, databasesOutput{}, err
 		}
-		text := string(output)
-		return textResult(text), databasesOutput{Text: text}, nil
+		defer func() {
+			retErr = errors.Join(retErr, closeDBReplicaClients(dbs))
+		}()
+
+		databases := make([]DatabaseInfo, 0, len(dbs))
+		for _, db := range dbs {
+			replicaType := ""
+			if db.Replica != nil && db.Replica.Client != nil {
+				replicaType = db.Replica.Client.Type()
+			}
+			databases = append(databases, DatabaseInfo{
+				Path:    db.Path(),
+				Replica: replicaType,
+			})
+		}
+
+		var buf strings.Builder
+		w := tabwriter.NewWriter(&buf, 0, 8, 2, ' ', 0)
+		fmt.Fprintln(w, "path\treplica")
+		for _, db := range databases {
+			fmt.Fprintf(w, "%s\t%s\n", db.Path, db.Replica)
+		}
+		_ = w.Flush()
+
+		return textResult(buf.String()), databasesOutput{Databases: databases}, nil
 	}
 }
 
@@ -522,12 +688,22 @@ type infoInput struct {
 	Config *string `json:"config,omitempty" jsonschema:"Path to the Litestream config file. Optional."`
 }
 
+type MCPInfoDatabase struct {
+	Path      string        `json:"path" jsonschema:"Configured database path."`
+	Replica   string        `json:"replica" jsonschema:"Replica backend type."`
+	LTXFiles  []LTXFileInfo `json:"ltx_files" jsonschema:"LTX files at level 0 for this database (bounded)."`
+	Truncated bool          `json:"truncated,omitempty" jsonschema:"Whether the LTX file list was truncated at the server limit."`
+	Error     string        `json:"error,omitempty" jsonschema:"Error listing LTX files for this database, if any."`
+}
+
 type infoOutput struct {
-	Text string `json:"text" jsonschema:"Comprehensive Litestream status report."`
+	Version    string            `json:"version" jsonschema:"Running Litestream version."`
+	ConfigPath string            `json:"config_path" jsonschema:"Resolved Litestream configuration path."`
+	Databases  []MCPInfoDatabase `json:"databases" jsonschema:"Configured databases and their LTX files."`
 }
 
 func InfoTool(configPath string) (*mcp.Tool, mcp.ToolHandlerFor[infoInput, infoOutput]) {
-	return newInfoTool(MCPOptions{ConfigPath: configPath, execCommand: exec.CommandContext})
+	return newInfoTool(MCPOptions{ConfigPath: configPath})
 }
 
 func newInfoTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[infoInput, infoOutput]) {
@@ -538,85 +714,74 @@ func newInfoTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[infoInput, info
 		InputSchema: nonNullableInputSchema[infoInput](),
 	}
 
-	return tool, func(ctx context.Context, _ *mcp.CallToolRequest, input infoInput) (*mcp.CallToolResult, infoOutput, error) {
-		var summary strings.Builder
-		summary.WriteString("=== Litestream Status Report ===\n\n")
-
-		summary.WriteString("Version Information:\n")
-		summary.WriteString(Version)
-		summary.WriteString("\n\n")
-
-		args := []string{"databases"}
-		config, err := resolveMCPConfig(opts, input.Config)
+	return tool, func(ctx context.Context, _ *mcp.CallToolRequest, input infoInput) (_ *mcp.CallToolResult, _ infoOutput, retErr error) {
+		configPath, err := resolveMCPConfig(opts, input.Config)
 		if err != nil {
 			return nil, infoOutput{}, err
 		}
-		summary.WriteString("Current Config Path:\n")
-		summary.WriteString(config + "\n\n")
-
-		if config != "" {
-			args = append(args, "-config", config)
-		}
-		dbCmd := opts.execCommand(ctx, "litestream", args...)
-		dbOutput, err := dbCmd.CombinedOutput()
+		resolvedConfigPath, _ := resolveConfigPath(configPath)
+		_, dbs, err := loadConfiguredDBs(configPath)
 		if err != nil {
-			return nil, infoOutput{}, fmt.Errorf("get databases info: %w", commandError(dbOutput, err))
+			return nil, infoOutput{}, fmt.Errorf("load databases info: %w", err)
 		}
+		defer func() {
+			retErr = errors.Join(retErr, closeDBReplicaClients(dbs))
+		}()
 
+		var summary strings.Builder
+		summary.WriteString("=== Litestream Status Report ===\n\n")
+		summary.WriteString("Version Information:\n")
+		summary.WriteString(Version + "\n\n")
+		summary.WriteString("Current Config Path:\n")
+		summary.WriteString(resolvedConfigPath + "\n\n")
 		summary.WriteString("Databases:\n")
-		summary.WriteString(string(dbOutput))
-		summary.WriteString("\n")
 
-		var dbPaths []string
-		var jsonDBs []DatabaseInfo
-		if json.Unmarshal(dbOutput, &jsonDBs) == nil {
-			for _, d := range jsonDBs {
-				if d.Path != "" {
-					dbPaths = append(dbPaths, d.Path)
+		dbInfos := make([]MCPInfoDatabase, 0, len(dbs))
+		for _, db := range dbs {
+			if err := ctx.Err(); err != nil {
+				return nil, infoOutput{}, err
+			}
+			replicaType := ""
+			var files []LTXFileInfo
+			var truncated bool
+			var ltxErr string
+			if db.Replica != nil && db.Replica.Client != nil {
+				replicaType = db.Replica.Client.Type()
+				var err error
+				files, truncated, err = listReplicaLTXFiles(ctx, db.Replica.Client, 0, maxMCPLTXFiles)
+				if err != nil {
+					if ctx.Err() != nil {
+						return nil, infoOutput{}, ctx.Err()
+					}
+					ltxErr = err.Error()
+					files = []LTXFileInfo{}
 				}
+			} else {
+				files = []LTXFileInfo{}
 			}
-		} else {
-			scanner := bufio.NewScanner(strings.NewReader(string(dbOutput)))
-			scanner.Scan()
-			for scanner.Scan() {
-				line := strings.TrimSpace(scanner.Text())
-				if line == "" {
-					continue
-				}
-				if tabIdx := strings.IndexByte(line, '\t'); tabIdx > 0 {
-					dbPaths = append(dbPaths, strings.TrimSpace(line[:tabIdx]))
-				} else if fields := strings.Fields(line); len(fields) > 0 {
-					dbPaths = append(dbPaths, fields[0])
-				}
+			dbInfos = append(dbInfos, MCPInfoDatabase{
+				Path:      db.Path(),
+				Replica:   replicaType,
+				LTXFiles:  files,
+				Truncated: truncated,
+				Error:     ltxErr,
+			})
+			fmt.Fprintf(&summary, "  %s (%s): %d LTX files", db.Path(), replicaType, len(files))
+			if truncated {
+				summary.WriteString(" (truncated)")
 			}
-			if err := scanner.Err(); err != nil {
-				return nil, infoOutput{}, fmt.Errorf("scan databases info: %w", err)
+			if ltxErr != "" {
+				fmt.Fprintf(&summary, " [error: %s]", ltxErr)
 			}
-		}
-
-		summary.WriteString("LTX Files:\n")
-		for _, dbPath := range dbPaths {
-			if ctx.Err() != nil {
-				return nil, infoOutput{}, ctx.Err()
-			}
-			ltxArgs := []string{"ltx"}
-			if config != "" {
-				ltxArgs = append(ltxArgs, "-config", config)
-			}
-			ltxArgs = append(ltxArgs, "--", dbPath)
-			ltxCmd := opts.execCommand(ctx, "litestream", ltxArgs...)
-			ltxOutput, err := ltxCmd.CombinedOutput()
-			summary.WriteString("Database: " + dbPath + "\n")
-			if err != nil {
-				fmt.Fprintf(&summary, "Error: %v\n\n", commandError(ltxOutput, err))
-				continue
-			}
-			summary.WriteString(string(ltxOutput))
 			summary.WriteString("\n")
 		}
 
-		text := summary.String()
-		return textResult(text), infoOutput{Text: text}, nil
+		out := infoOutput{
+			Version:    Version,
+			ConfigPath: resolvedConfigPath,
+			Databases:  dbInfos,
+		}
+		return textResult(summary.String()), out, nil
 	}
 }
 
@@ -627,20 +792,26 @@ type restoreInput struct {
 	Config          *string `json:"config,omitempty" jsonschema:"Path to the Litestream config file. Optional."`
 	TXID            *string `json:"txid,omitempty" jsonschema:"Restore up to a specific transaction ID. Optional."`
 	Timestamp       *string `json:"timestamp,omitempty" jsonschema:"Restore to a specific point-in-time (RFC3339). Optional."`
-	Parallelism     *string `json:"parallelism,omitempty" jsonschema:"Deprecated. Accepted for compatibility but has no effect in 0.5.x. Logs a warning when set. Optional."`
+	Parallelism     *string `json:"parallelism,omitempty" jsonschema:"Deprecated. Accepted for compatibility but has no effect in 0.5.x. Optional."`
 	IfDBNotExists   *bool   `json:"if_db_not_exists,omitempty" jsonschema:"Skip restore if the database already exists. Optional."`
 	IfReplicaExists *bool   `json:"if_replica_exists,omitempty" jsonschema:"Skip restore if no backups are found. Optional."`
 }
 
 type restoreOutput struct {
-	Text string `json:"text" jsonschema:"Restore command output."`
+	DBPath         string `json:"db_path" jsonschema:"Target database file path."`
+	Replica        string `json:"replica,omitempty" jsonschema:"Replica backend type."`
+	TXID           string `json:"txid,omitempty" jsonschema:"Restored transaction ID, when known."`
+	DurationMS     int64  `json:"duration_ms" jsonschema:"Restore duration in milliseconds."`
+	IntegrityCheck string `json:"integrity_check,omitempty" jsonschema:"Post-restore integrity check mode."`
+	Skipped        bool   `json:"skipped" jsonschema:"Whether the restore was skipped due to conditional flags."`
+	SkipReason     string `json:"skip_reason,omitempty" jsonschema:"Reason restore was skipped (db_exists or no_backups)."`
 }
 
 func RestoreTool(configPath string) (*mcp.Tool, mcp.ToolHandlerFor[restoreInput, restoreOutput]) {
-	return newRestoreTool(MCPOptions{ConfigPath: configPath, execCommand: exec.CommandContext})
+	return newRestoreTool(MCPOptions{ConfigPath: configPath}, newPathAdmission())
 }
 
-func newRestoreTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[restoreInput, restoreOutput]) {
+func newRestoreTool(opts MCPOptions, locks *pathAdmission) (*mcp.Tool, mcp.ToolHandlerFor[restoreInput, restoreOutput]) {
 	inputSchema := nonNullableInputSchema[restoreInput]()
 	requireNonEmptySchemaString(inputSchema, "path")
 	tool := &mcp.Tool{
@@ -650,7 +821,7 @@ func newRestoreTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[restoreInput
 		InputSchema: inputSchema,
 	}
 
-	return tool, func(ctx context.Context, _ *mcp.CallToolRequest, input restoreInput) (*mcp.CallToolResult, restoreOutput, error) {
+	return tool, func(ctx context.Context, _ *mcp.CallToolRequest, input restoreInput) (_ *mcp.CallToolResult, _ restoreOutput, retErr error) {
 		if err := validateRequiredPath(input.Path); err != nil {
 			return nil, restoreOutput{}, err
 		}
@@ -658,50 +829,188 @@ func newRestoreTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[restoreInput
 			return nil, restoreOutput{}, err
 		}
 
-		args := []string{"restore"}
-		outputPath := resolveRestoreOutputPath(input)
-		if err := validateRestoreDestination(opts, input.Path, outputPath); err != nil {
-			return nil, restoreOutput{}, err
-		}
-		if outputPath != "" {
-			args = append(args, "-o", outputPath)
-		}
-
-		if !litestream.IsURL(input.Path) {
-			config, err := resolveMCPConfig(opts, input.Config)
-			if err != nil {
-				return nil, restoreOutput{}, err
-			}
-			if config != "" {
-				args = append(args, "-config", config)
-			}
-		}
+		opt := litestream.NewRestoreOptions()
+		opt.OutputPath = resolveRestoreOutputPath(input)
 
 		if input.TXID != nil && *input.TXID != "" {
-			args = append(args, "-txid", *input.TXID)
+			txid, err := ltx.ParseTXID(*input.TXID)
+			if err != nil {
+				return nil, restoreOutput{}, fmt.Errorf("invalid txid: %w", err)
+			}
+			opt.TXID = txid
 		}
 		if input.Timestamp != nil && *input.Timestamp != "" {
-			args = append(args, "-timestamp", *input.Timestamp)
+			ts, err := time.Parse(time.RFC3339, *input.Timestamp)
+			if err != nil {
+				return nil, restoreOutput{}, errors.New("invalid timestamp, must specify in RFC3339 format (e.g. 2000-01-01T00:00:00Z)")
+			}
+			opt.Timestamp = ts
 		}
 		if input.Parallelism != nil && *input.Parallelism != "" {
-			args = append(args, "-parallelism", *input.Parallelism)
+			p, err := strconv.Atoi(*input.Parallelism)
+			if err != nil || p < 0 {
+				return nil, restoreOutput{}, fmt.Errorf("invalid parallelism %q: must be a non-negative integer", *input.Parallelism)
+			}
+			opt.Parallelism = p
 		}
-		if input.IfDBNotExists != nil && *input.IfDBNotExists {
-			args = append(args, "-if-db-not-exists")
-		}
-		if input.IfReplicaExists != nil && *input.IfReplicaExists {
-			args = append(args, "-if-replica-exists")
-		}
-		args = append(args, "--", input.Path)
 
-		cmd := opts.execCommand(ctx, "litestream", args...)
-		output, err := cmd.CombinedOutput()
+		ifDBNotExists := input.IfDBNotExists != nil && *input.IfDBNotExists
+		ifReplicaExists := input.IfReplicaExists != nil && *input.IfReplicaExists
+
+		r, skipped, err := resolveRestoreReplica(ctx, opts, input.Path, input.Config, ifDBNotExists, &opt)
 		if err != nil {
-			return nil, restoreOutput{}, commandError(output, err)
+			return nil, restoreOutput{}, err
 		}
-		text := string(output)
-		return textResult(text), restoreOutput{Text: text}, nil
+		if r != nil {
+			defer func() {
+				if closeErr := closeReplicaClient(r.Client); closeErr != nil {
+					retErr = errors.Join(retErr, fmt.Errorf("close replica client: %w", closeErr))
+				}
+			}()
+		}
+
+		if err := validateRestoreDestination(opts, input.Path, opt.OutputPath); err != nil {
+			return nil, restoreOutput{}, err
+		}
+
+		if skipped {
+			out := restoreOutput{
+				DBPath:     opt.OutputPath,
+				Skipped:    true,
+				SkipReason: "db_exists",
+			}
+			return textResult(fmt.Sprintf("Database already exists at %s, skipping restore.\n", opt.OutputPath)), out, nil
+		}
+
+		unlock, err := locks.acquire(ctx, opt.OutputPath)
+		if err != nil {
+			return nil, restoreOutput{}, err
+		}
+		defer unlock()
+
+		// Re-check cancellation and managed-DB ownership after admission and before touching output.
+		if err := ctx.Err(); err != nil {
+			return nil, restoreOutput{}, err
+		}
+		if isManagedDBPath(opts, opt.OutputPath) {
+			return nil, restoreOutput{}, fmt.Errorf("refusing to restore over actively managed database %q", opt.OutputPath)
+		}
+
+		if ifDBNotExists {
+			if _, statErr := os.Stat(opt.OutputPath); statErr == nil {
+				out := restoreOutput{
+					DBPath:     opt.OutputPath,
+					Replica:    r.Client.Type(),
+					Skipped:    true,
+					SkipReason: "db_exists",
+				}
+				return textResult(fmt.Sprintf("Database already exists at %s, skipping restore.\n", opt.OutputPath)), out, nil
+			} else if !errors.Is(statErr, os.ErrNotExist) {
+				return nil, restoreOutput{}, fmt.Errorf("cannot access output path: %w", statErr)
+			}
+		}
+
+		restoreCmd := &RestoreCommand{}
+		if err := restoreCmd.prepareOutputPath(opt.OutputPath, false); err != nil {
+			return nil, restoreOutput{}, err
+		}
+
+		res, err := restoreCmd.restore(ctx, r, opt, "none")
+		if errors.Is(err, litestream.ErrTxNotAvailable) {
+			if ifReplicaExists {
+				out := restoreOutput{
+					DBPath:     opt.OutputPath,
+					Replica:    r.Client.Type(),
+					Skipped:    true,
+					SkipReason: "no_backups",
+				}
+				return textResult("No matching backups found, skipping restore.\n"), out, nil
+			}
+			return nil, restoreOutput{}, fmt.Errorf("no matching backup files available: %w", err)
+		} else if err != nil {
+			return nil, restoreOutput{}, err
+		}
+
+		out := restoreOutput{
+			DBPath:         res.DBPath,
+			Replica:        res.Replica,
+			TXID:           res.TXID,
+			DurationMS:     res.DurationMS,
+			IntegrityCheck: res.IntegrityCheck,
+		}
+		msg := fmt.Sprintf("Restored %s from %s in %dms", res.DBPath, res.Replica, res.DurationMS)
+		if res.TXID != "" {
+			msg += fmt.Sprintf(" (txid %s)", res.TXID)
+		}
+		return textResult(msg + "\n"), out, nil
 	}
+}
+
+func resolveRestoreReplica(ctx context.Context, opts MCPOptions, sourcePath string, configOverride *string, ifDBNotExists bool, opt *litestream.RestoreOptions) (*litestream.Replica, bool, error) {
+	if litestream.IsURL(sourcePath) {
+		if opt.OutputPath == "" {
+			return nil, false, errors.New("output path is required when restoring from a replica URL")
+		}
+		if err := validateRestoreDestination(opts, sourcePath, opt.OutputPath); err != nil {
+			return nil, false, err
+		}
+		if ifDBNotExists {
+			if _, err := os.Stat(opt.OutputPath); err == nil {
+				return nil, true, nil
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return nil, false, fmt.Errorf("cannot access output path: %w", err)
+			}
+		}
+		syncInterval := litestream.DefaultSyncInterval
+		r, err := NewReplicaFromConfig(&ReplicaConfig{
+			URL: sourcePath,
+			ReplicaSettings: ReplicaSettings{
+				SyncInterval: &syncInterval,
+			},
+		}, nil)
+		if err != nil {
+			return nil, false, err
+		}
+		return r, false, nil
+	}
+
+	configPath, err := resolveMCPConfig(opts, configOverride)
+	if err != nil {
+		return nil, false, err
+	}
+	cfg, err := ReadConfigNoLog(configPath, true)
+	if err != nil {
+		return nil, false, err
+	}
+	dbPath, err := expand(sourcePath)
+	if err != nil {
+		return nil, false, err
+	}
+	dbConfig := cfg.DBConfig(dbPath)
+	if dbConfig == nil {
+		return nil, false, fmt.Errorf("database not found in config: %s", dbPath)
+	}
+	db, err := NewDBFromConfig(dbConfig)
+	if err != nil {
+		return nil, false, err
+	}
+	if db.Replica == nil {
+		return nil, false, fmt.Errorf("database has no replica: %s", dbPath)
+	}
+	if opt.OutputPath == "" {
+		opt.OutputPath = dbPath
+	}
+	if err := validateRestoreDestination(opts, sourcePath, opt.OutputPath); err != nil {
+		return nil, false, errors.Join(err, closeReplicaClient(db.Replica.Client))
+	}
+	if ifDBNotExists {
+		if _, err := os.Stat(opt.OutputPath); err == nil {
+			return nil, true, closeReplicaClient(db.Replica.Client)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, false, errors.Join(fmt.Errorf("cannot access output path: %w", err), closeReplicaClient(db.Replica.Client))
+		}
+	}
+	return db.Replica, false, nil
 }
 
 func resolveRestoreOutputPath(input restoreInput) string {
@@ -717,7 +1026,7 @@ func resolveRestoreOutputPath(input restoreInput) string {
 type versionInput struct{}
 
 type versionOutput struct {
-	Text string `json:"text" jsonschema:"Running Litestream instance version."`
+	Version string `json:"version" jsonschema:"Running Litestream instance version."`
 }
 
 func VersionTool() (*mcp.Tool, mcp.ToolHandlerFor[versionInput, versionOutput]) {
@@ -728,8 +1037,7 @@ func VersionTool() (*mcp.Tool, mcp.ToolHandlerFor[versionInput, versionOutput]) 
 	}
 
 	return tool, func(context.Context, *mcp.CallToolRequest, versionInput) (*mcp.CallToolResult, versionOutput, error) {
-		text := Version + "\n"
-		return textResult(text), versionOutput{Text: text}, nil
+		return textResult(Version + "\n"), versionOutput{Version: Version}, nil
 	}
 }
 
@@ -739,11 +1047,12 @@ type ltxInput struct {
 }
 
 type ltxOutput struct {
-	Text string `json:"text" jsonschema:"LTX files for the database or replica URL."`
+	Files     []LTXFileInfo `json:"files" jsonschema:"LTX files for the database or replica URL (bounded)."`
+	Truncated bool          `json:"truncated,omitempty" jsonschema:"Whether results were truncated at the server limit."`
 }
 
 func LTXTool(configPath string) (*mcp.Tool, mcp.ToolHandlerFor[ltxInput, ltxOutput]) {
-	return newLTXTool(MCPOptions{ConfigPath: configPath, execCommand: exec.CommandContext})
+	return newLTXTool(MCPOptions{ConfigPath: configPath})
 }
 
 func newLTXTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[ltxInput, ltxOutput]) {
@@ -756,7 +1065,7 @@ func newLTXTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[ltxInput, ltxOut
 		InputSchema: inputSchema,
 	}
 
-	return tool, func(ctx context.Context, _ *mcp.CallToolRequest, input ltxInput) (*mcp.CallToolResult, ltxOutput, error) {
+	return tool, func(ctx context.Context, _ *mcp.CallToolRequest, input ltxInput) (_ *mcp.CallToolResult, _ ltxOutput, retErr error) {
 		if err := validateRequiredPath(input.Path); err != nil {
 			return nil, ltxOutput{}, err
 		}
@@ -764,25 +1073,60 @@ func newLTXTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[ltxInput, ltxOut
 			return nil, ltxOutput{}, err
 		}
 
-		args := []string{"ltx"}
-		if !litestream.IsURL(input.Path) {
-			config, err := resolveMCPConfig(opts, input.Config)
+		var r *litestream.Replica
+		if litestream.IsURL(input.Path) {
+			var err error
+			r, err = NewReplicaFromConfig(&ReplicaConfig{URL: input.Path}, nil)
 			if err != nil {
 				return nil, ltxOutput{}, err
 			}
-			if config != "" {
-				args = append(args, "-config", config)
+		} else {
+			configPath, err := resolveMCPConfig(opts, input.Config)
+			if err != nil {
+				return nil, ltxOutput{}, err
 			}
+			cfg, err := ReadConfigNoLog(configPath, true)
+			if err != nil {
+				return nil, ltxOutput{}, err
+			}
+			dbPath, err := expand(input.Path)
+			if err != nil {
+				return nil, ltxOutput{}, err
+			}
+			dbConfig := cfg.DBConfig(dbPath)
+			if dbConfig == nil {
+				return nil, ltxOutput{}, fmt.Errorf("database not found in config: %s", dbPath)
+			}
+			db, err := NewDBFromConfig(dbConfig)
+			if err != nil {
+				return nil, ltxOutput{}, err
+			}
+			if db.Replica == nil {
+				return nil, ltxOutput{}, fmt.Errorf("database has no replica: %s", dbPath)
+			}
+			r = db.Replica
 		}
-		args = append(args, "--", input.Path)
+		defer func() {
+			retErr = errors.Join(retErr, closeReplicaClient(r.Client))
+		}()
 
-		cmd := opts.execCommand(ctx, "litestream", args...)
-		output, err := cmd.CombinedOutput()
+		files, truncated, err := listReplicaLTXFiles(ctx, r.Client, 0, maxMCPLTXFiles)
 		if err != nil {
-			return nil, ltxOutput{}, commandError(output, err)
+			return nil, ltxOutput{}, err
 		}
-		text := string(output)
-		return textResult(text), ltxOutput{Text: text}, nil
+
+		var buf strings.Builder
+		w := tabwriter.NewWriter(&buf, 0, 8, 2, ' ', 0)
+		fmt.Fprintln(w, "min_txid\tmax_txid\tsize\tcreated")
+		for _, f := range files {
+			fmt.Fprintf(w, "%s\t%s\t%d\t%s\n", f.MinTXID, f.MaxTXID, f.Size, f.Timestamp)
+		}
+		_ = w.Flush()
+		if truncated {
+			fmt.Fprintf(&buf, "(truncated at %d files)\n", maxMCPLTXFiles)
+		}
+
+		return textResult(buf.String()), ltxOutput{Files: files, Truncated: truncated}, nil
 	}
 }
 
@@ -792,11 +1136,11 @@ type statusInput struct {
 }
 
 type statusOutput struct {
-	Text string `json:"text" jsonschema:"Litestream replication status."`
+	Statuses []DBStatus `json:"statuses" jsonschema:"On-disk replication status for each matching database."`
 }
 
 func StatusTool(configPath string) (*mcp.Tool, mcp.ToolHandlerFor[statusInput, statusOutput]) {
-	return newStatusTool(MCPOptions{ConfigPath: configPath, execCommand: exec.CommandContext})
+	return newStatusTool(MCPOptions{ConfigPath: configPath})
 }
 
 func newStatusTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[statusInput, statusOutput]) {
@@ -807,25 +1151,42 @@ func newStatusTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[statusInput, 
 		InputSchema: nonNullableInputSchema[statusInput](),
 	}
 
-	return tool, func(ctx context.Context, _ *mcp.CallToolRequest, input statusInput) (*mcp.CallToolResult, statusOutput, error) {
-		args := []string{"status"}
-		config, err := resolveMCPConfig(opts, input.Config)
+	return tool, func(_ context.Context, _ *mcp.CallToolRequest, input statusInput) (_ *mcp.CallToolResult, _ statusOutput, retErr error) {
+		configPath, err := resolveMCPConfig(opts, input.Config)
 		if err != nil {
 			return nil, statusOutput{}, err
 		}
-		if config != "" {
-			args = append(args, "-config", config)
-		}
-		if input.Path != nil && *input.Path != "" {
-			args = append(args, "--", *input.Path)
-		}
-		cmd := opts.execCommand(ctx, "litestream", args...)
-		output, err := cmd.CombinedOutput()
+		_, dbs, err := loadConfiguredDBs(configPath)
 		if err != nil {
-			return nil, statusOutput{}, commandError(output, err)
+			return nil, statusOutput{}, err
 		}
-		text := string(output)
-		return textResult(text), statusOutput{Text: text}, nil
+		defer func() {
+			retErr = errors.Join(retErr, closeDBReplicaClients(dbs))
+		}()
+
+		filterPath := ""
+		if input.Path != nil && *input.Path != "" {
+			filterPath = *input.Path
+		}
+
+		statusCmd := &StatusCommand{}
+		statuses := make([]DBStatus, 0, len(dbs))
+		for _, db := range dbs {
+			if filterPath != "" && db.Path() != filterPath {
+				continue
+			}
+			statuses = append(statuses, statusCmd.getDBStatus(db))
+		}
+
+		var buf strings.Builder
+		w := tabwriter.NewWriter(&buf, 0, 8, 2, ' ', 0)
+		fmt.Fprintln(w, "database\tstatus\tlocal txid\twal size")
+		for _, st := range statuses {
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", st.Database, st.Status, st.LocalTXID, st.WALSize)
+		}
+		_ = w.Flush()
+
+		return textResult(buf.String()), statusOutput{Statuses: statuses}, nil
 	}
 }
 
@@ -835,11 +1196,14 @@ type resetInput struct {
 }
 
 type resetOutput struct {
-	Text string `json:"text" jsonschema:"Reset command output."`
+	Path     string `json:"path" jsonschema:"Database path."`
+	MetaPath string `json:"meta_path" jsonschema:"Local Litestream metadata directory path."`
+	Reset    bool   `json:"reset" jsonschema:"Whether local LTX state was removed."`
+	Message  string `json:"message" jsonschema:"Human-readable result summary."`
 }
 
 func ResetTool(configPath string) (*mcp.Tool, mcp.ToolHandlerFor[resetInput, resetOutput]) {
-	return newResetTool(MCPOptions{ConfigPath: configPath, execCommand: exec.CommandContext})
+	return newResetTool(MCPOptions{ConfigPath: configPath})
 }
 
 func newResetTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[resetInput, resetOutput]) {
@@ -852,40 +1216,111 @@ func newResetTool(opts MCPOptions) (*mcp.Tool, mcp.ToolHandlerFor[resetInput, re
 		InputSchema: inputSchema,
 	}
 
-	return tool, func(ctx context.Context, _ *mcp.CallToolRequest, input resetInput) (*mcp.CallToolResult, resetOutput, error) {
+	return tool, func(ctx context.Context, _ *mcp.CallToolRequest, input resetInput) (_ *mcp.CallToolResult, _ resetOutput, retErr error) {
 		if err := validateRequiredPath(input.Path); err != nil {
 			return nil, resetOutput{}, err
 		}
 
-		args := []string{"reset"}
-		config, err := resolveMCPConfig(opts, input.Config)
+		dbPath := input.Path
+		if !filepath.IsAbs(dbPath) {
+			var err error
+			if dbPath, err = filepath.Abs(dbPath); err != nil {
+				return nil, resetOutput{}, err
+			}
+		}
+
+		if isManagedDBPath(opts, dbPath) {
+			return nil, resetOutput{}, fmt.Errorf("refusing to reset local state for actively managed database %q while replication is running", dbPath)
+		}
+
+		configPath, err := resolveMCPConfig(opts, input.Config)
 		if err != nil {
 			return nil, resetOutput{}, err
 		}
-		if config != "" {
-			args = append(args, "-config", config)
-		}
-		args = append(args, "--", input.Path)
+		resolvedConfigPath, explicitConfig := resolveConfigPath(configPath)
 
-		cmd := opts.execCommand(ctx, "litestream", args...)
-		output, err := cmd.CombinedOutput()
-		if err != nil {
-			return nil, resetOutput{}, commandError(output, err)
+		var dbConfig *DBConfig
+		cfg, configErr := ReadConfigNoLog(resolvedConfigPath, true)
+		if configErr != nil && (explicitConfig || !errors.Is(configErr, ErrConfigFileNotFound)) {
+			return nil, resetOutput{}, fmt.Errorf("cannot read config: %w", configErr)
 		}
-		text := string(output)
-		return textResult(text), resetOutput{Text: text}, nil
+		if configErr == nil {
+			for _, dbc := range cfg.DBs {
+				expandedPath := dbc.Path
+				if expandedPath == "" {
+					continue
+				}
+				if !filepath.IsAbs(expandedPath) {
+					expandedPath, _ = filepath.Abs(expandedPath)
+				}
+				if expandedPath == dbPath {
+					dbConfig = dbc
+					break
+				}
+			}
+		}
+
+		if opts.PinConfig && dbConfig == nil {
+			return nil, resetOutput{}, fmt.Errorf("database %q is not configured in pinned config", dbPath)
+		}
+
+		if _, err := os.Stat(dbPath); errors.Is(err, os.ErrNotExist) {
+			return nil, resetOutput{}, fmt.Errorf("database does not exist: %s", dbPath)
+		} else if err != nil {
+			return nil, resetOutput{}, fmt.Errorf("cannot access database: %w", err)
+		}
+
+		var db *litestream.DB
+		if dbConfig != nil {
+			var err error
+			db, err = NewDBFromConfig(dbConfig)
+			if err != nil {
+				return nil, resetOutput{}, fmt.Errorf("cannot create database from config: %w", err)
+			}
+			if db.Replica != nil {
+				defer func() {
+					retErr = errors.Join(retErr, closeReplicaClient(db.Replica.Client))
+				}()
+			}
+		} else {
+			db = litestream.NewDB(dbPath)
+		}
+
+		metaPath := db.MetaPath()
+		if _, err := os.Stat(metaPath); errors.Is(err, os.ErrNotExist) {
+			msg := fmt.Sprintf("No local state to reset for %s (meta directory does not exist: %s)", dbPath, metaPath)
+			out := resetOutput{Path: dbPath, MetaPath: metaPath, Reset: false, Message: msg}
+			return textResult(msg + "\n"), out, nil
+		} else if err != nil {
+			return nil, resetOutput{}, fmt.Errorf("cannot access meta directory: %w", err)
+		}
+
+		canonicalDB := canonicalPathOrClean(dbPath)
+		runReset := func() error {
+			if isManagedDBPath(opts, dbPath) {
+				return fmt.Errorf("refusing to reset local state for actively managed database %q while replication is running", dbPath)
+			}
+			if err := db.ResetLocalState(ctx); err != nil {
+				return fmt.Errorf("reset failed: %w", err)
+			}
+			return nil
+		}
+		if opts.WithUnmanagedDB != nil {
+			if err := opts.WithUnmanagedDB(canonicalDB, runReset); err != nil {
+				return nil, resetOutput{}, err
+			}
+		} else if err := runReset(); err != nil {
+			return nil, resetOutput{}, err
+		}
+
+		msg := fmt.Sprintf("Reset complete for %s. Next replication sync will create a fresh snapshot.", dbPath)
+		out := resetOutput{Path: dbPath, MetaPath: metaPath, Reset: true, Message: msg}
+		return textResult(msg + "\n"), out, nil
 	}
 }
 
 func textResult(text string) *mcp.CallToolResult {
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}
-}
-
-func commandError(output []byte, err error) error {
-	if message := strings.TrimSpace(string(output)); message != "" {
-		return fmt.Errorf("%s: %w", message, err)
-	}
-	return err
 }
 
 func nonNullableInputSchema[Input any]() *jsonschema.Schema {
