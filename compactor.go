@@ -275,7 +275,15 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, e
 	info, err := c.client.WriteLTXFile(ctx, dstLevel, minTXID, maxTXID, pr)
 	_ = pr.CloseWithError(err)
 	if err != nil {
-		return nil, fmt.Errorf("write ltx file: %w", err)
+		if dstLevel != SnapshotLevel && IsLTXExistsError(err) {
+			existingInfo, verifyErr := c.verifyExistingCompactedFile(ctx, dstLevel, minTXID, maxTXID)
+			if verifyErr != nil {
+				return nil, fmt.Errorf("write ltx file: %w (%v)", err, verifyErr)
+			}
+			info = existingInfo
+		} else {
+			return nil, fmt.Errorf("write ltx file: %w", err)
+		}
 	}
 
 	if c.CacheSetter != nil {
@@ -295,6 +303,52 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, e
 	}
 
 	return info, nil
+}
+
+func (c *Compactor) verifyExistingCompactedFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID) (*ltx.FileInfo, error) {
+	itr, err := c.client.LTXFiles(ctx, level, minTXID, false)
+	if err != nil {
+		return nil, fmt.Errorf("list existing ltx files: %w", err)
+	}
+	var existingInfo *ltx.FileInfo
+	for itr.Next() {
+		item := itr.Item()
+		if item.Level == level && item.MinTXID == minTXID && item.MaxTXID == maxTXID {
+			infoCopy := *item
+			existingInfo = &infoCopy
+			break
+		}
+	}
+	if err := errors.Join(itr.Err(), itr.Close()); err != nil {
+		return nil, fmt.Errorf("close existing ltx iterator: %w", err)
+	}
+	if existingInfo == nil {
+		return nil, fmt.Errorf("existing ltx file not found in remote listing for level=%d minTXID=%s maxTXID=%s", level, minTXID, maxTXID)
+	}
+
+	rc, err := c.client.OpenLTXFile(ctx, level, minTXID, maxTXID, 0, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open existing ltx file: %w", err)
+	}
+	defer func() { _ = rc.Close() }()
+
+	dec := ltx.NewDecoder(rc)
+	dec.SetRetainPageIndex(false)
+	if err := dec.Verify(); err != nil {
+		return nil, fmt.Errorf("verify existing ltx file: %w", err)
+	}
+	hdr := dec.Header()
+	if hdr.MinTXID != minTXID || hdr.MaxTXID != maxTXID || hdr.PageSize == 0 {
+		return nil, fmt.Errorf("existing ltx file header mismatch: got %s-%s (pageSize=%d), want %s-%s", hdr.MinTXID, hdr.MaxTXID, hdr.PageSize, minTXID, maxTXID)
+	}
+
+	c.logger.Debug("compacted ltx file already exists remotely and verified, treating as already compacted",
+		"ltx_level", level,
+		"minTXID", minTXID,
+		"maxTXID", maxTXID,
+		"size", existingInfo.Size)
+
+	return existingInfo, nil
 }
 
 func compactLTX(ctx context.Context, w io.Writer, sources []io.Reader) error {

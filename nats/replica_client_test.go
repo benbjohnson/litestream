@@ -1,20 +1,25 @@
 package nats
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	natsgo "github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/superfly/ltx"
+
+	"github.com/benbjohnson/litestream"
 )
 
 func TestReplicaClient_Type(t *testing.T) {
@@ -351,3 +356,191 @@ func TestReplicaClientDefaults(t *testing.T) {
 		t.Errorf("Expected Timeout=10s, got %v", client.Timeout)
 	}
 }
+
+func TestReplicaClient_WriteLTXFile_NoOverwrite(t *testing.T) {
+	t.Run("RejectsExistingNonSnapshot", func(t *testing.T) {
+		store := newMockObjectStore()
+		client := NewReplicaClient()
+		client.objectStore = store
+
+		first := buildTestLTX(1, 1, []byte("first-payload-content"))
+		second := buildTestLTX(1, 1, []byte("second"))
+
+		if _, err := client.WriteLTXFile(t.Context(), 0, 1, 1, bytes.NewReader(first)); err != nil {
+			t.Fatalf("first WriteLTXFile failed: %v", err)
+		}
+
+		_, err := client.WriteLTXFile(t.Context(), 0, 1, 1, bytes.NewReader(second))
+		if !errors.Is(err, os.ErrExist) {
+			t.Fatalf("expected os.ErrExist on overwrite, got %v", err)
+		}
+		if !errors.Is(err, litestream.ErrLTXExists) {
+			t.Fatalf("expected litestream.ErrLTXExists on overwrite, got %v", err)
+		}
+		if store.putCalls != 1 {
+			t.Fatalf("putCalls=%d, want 1", store.putCalls)
+		}
+		if store.getInfoCalls != 2 {
+			t.Fatalf("getInfoCalls=%d, want 2", store.getInfoCalls)
+		}
+
+		rc, err := client.OpenLTXFile(t.Context(), 0, 1, 1, 0, 0)
+		if err != nil {
+			t.Fatalf("OpenLTXFile failed: %v", err)
+		}
+		defer rc.Close()
+
+		got, err := io.ReadAll(rc)
+		if err != nil {
+			t.Fatalf("ReadAll failed: %v", err)
+		}
+		if !bytes.Equal(got, first) {
+			t.Fatalf("stored bytes changed after rejected overwrite: got %q, want %q", got, first)
+		}
+	})
+
+	t.Run("PropagatesGetInfoError", func(t *testing.T) {
+		store := newMockObjectStore()
+		wantErr := errors.New("jetstream unavailable")
+		store.getInfoErr = wantErr
+
+		client := NewReplicaClient()
+		client.objectStore = store
+
+		data := buildTestLTX(1, 1, []byte("payload"))
+		_, err := client.WriteLTXFile(t.Context(), 0, 1, 1, bytes.NewReader(data))
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("expected %v, got %v", wantErr, err)
+		}
+		if errors.Is(err, os.ErrExist) {
+			t.Fatalf("did not expect os.ErrExist for non-not-found GetInfo error: %v", err)
+		}
+		if store.putCalls != 0 {
+			t.Fatalf("putCalls=%d, want 0", store.putCalls)
+		}
+	})
+}
+
+func TestReplicaClient_WriteLTXFile_AllowsSnapshotOverwrite(t *testing.T) {
+	store := newMockObjectStore()
+	client := NewReplicaClient()
+	client.objectStore = store
+
+	first := buildTestLTX(1, 5, []byte("snapshot-v1-long"))
+	second := buildTestLTX(1, 5, []byte("snapshot-v2"))
+
+	if _, err := client.WriteLTXFile(t.Context(), litestream.SnapshotLevel, 1, 5, bytes.NewReader(first)); err != nil {
+		t.Fatalf("first snapshot WriteLTXFile failed: %v", err)
+	}
+	if _, err := client.WriteLTXFile(t.Context(), litestream.SnapshotLevel, 1, 5, bytes.NewReader(second)); err != nil {
+		t.Fatalf("second snapshot WriteLTXFile failed: %v", err)
+	}
+	if store.getInfoCalls != 0 {
+		t.Fatalf("getInfoCalls=%d, want 0 for SnapshotLevel", store.getInfoCalls)
+	}
+	if store.putCalls != 2 {
+		t.Fatalf("putCalls=%d, want 2", store.putCalls)
+	}
+
+	rc, err := client.OpenLTXFile(t.Context(), litestream.SnapshotLevel, 1, 5, 0, 0)
+	if err != nil {
+		t.Fatalf("OpenLTXFile failed: %v", err)
+	}
+	defer rc.Close()
+
+	got, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatalf("ReadAll failed: %v", err)
+	}
+	if !bytes.Equal(got, second) {
+		t.Fatalf("snapshot bytes = %q, want %q", got, second)
+	}
+}
+
+func buildTestLTX(minTXID, maxTXID ltx.TXID, payload []byte) []byte {
+	hdr := ltx.Header{
+		Version:   1,
+		PageSize:  4096,
+		Commit:    1,
+		MinTXID:   minTXID,
+		MaxTXID:   maxTXID,
+		Timestamp: time.Now().UnixMilli(),
+	}
+	headerBytes, _ := hdr.MarshalBinary()
+	return append(headerBytes, payload...)
+}
+
+type mockObject struct {
+	info *jetstream.ObjectInfo
+	data []byte
+}
+
+type mockObjectStore struct {
+	jetstream.ObjectStore
+	mu           sync.Mutex
+	objects      map[string]mockObject
+	getInfoErr   error
+	getInfoCalls int
+	putCalls     int
+}
+
+func newMockObjectStore() *mockObjectStore {
+	return &mockObjectStore{
+		objects: make(map[string]mockObject),
+	}
+}
+
+func (m *mockObjectStore) GetInfo(_ context.Context, name string, _ ...jetstream.GetObjectInfoOpt) (*jetstream.ObjectInfo, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.getInfoCalls++
+	if m.getInfoErr != nil {
+		return nil, m.getInfoErr
+	}
+	obj, ok := m.objects[name]
+	if !ok {
+		return nil, jetstream.ErrObjectNotFound
+	}
+	cp := *obj.info
+	return &cp, nil
+}
+
+func (m *mockObjectStore) Put(_ context.Context, obj jetstream.ObjectMeta, reader io.Reader) (*jetstream.ObjectInfo, error) {
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.putCalls++
+	info := &jetstream.ObjectInfo{
+		ObjectMeta: obj,
+		Size:       uint64(len(data)),
+		ModTime:    time.Now().UTC(),
+	}
+	m.objects[obj.Name] = mockObject{info: info, data: data}
+	cp := *info
+	return &cp, nil
+}
+
+func (m *mockObjectStore) Get(_ context.Context, name string, _ ...jetstream.GetObjectOpt) (jetstream.ObjectResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	obj, ok := m.objects[name]
+	if !ok {
+		return nil, jetstream.ErrObjectNotFound
+	}
+	cp := *obj.info
+	return &mockObjectResult{
+		ReadCloser: io.NopCloser(bytes.NewReader(obj.data)),
+		info:       &cp,
+	}, nil
+}
+
+type mockObjectResult struct {
+	io.ReadCloser
+	info *jetstream.ObjectInfo
+}
+
+func (r *mockObjectResult) Info() (*jetstream.ObjectInfo, error) { return r.info, nil }
+func (r *mockObjectResult) Error() error                         { return nil }

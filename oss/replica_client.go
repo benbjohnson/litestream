@@ -320,13 +320,21 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 		MetadataKeyTimestamp: timestamp.Format(time.RFC3339Nano),
 	}
 
-	// Use uploader for automatic multipart handling (files >5GB)
-	result, err := c.uploader.UploadFrom(ctx, &oss.PutObjectRequest{
+	req := &oss.PutObjectRequest{
 		Bucket:   new(c.Bucket),
 		Key:      new(key),
 		Metadata: metadata,
-	}, rc)
+	}
+	if level != litestream.SnapshotLevel {
+		req.ForbidOverwrite = oss.Ptr("true")
+	}
+
+	// Use uploader for automatic multipart handling (files >5GB)
+	result, err := c.uploader.UploadFrom(ctx, req, rc)
 	if err != nil {
+		if isAlreadyExists(err) {
+			return nil, fmt.Errorf("oss: upload to %s: %w: %w", key, litestream.ErrLTXExists, err)
+		}
 		return nil, fmt.Errorf("oss: upload to %s: %w", key, err)
 	}
 
@@ -740,6 +748,15 @@ var (
 func isNotExists(err error) bool {
 	if serviceErr, ok := errors.AsType[*oss.ServiceError](err); ok {
 		return serviceErr.Code == "NoSuchKey"
+	}
+	return false
+}
+
+func isAlreadyExists(err error) bool {
+	if serviceErr, ok := errors.AsType[*oss.ServiceError](err); ok {
+		return serviceErr.StatusCode == http.StatusConflict ||
+			serviceErr.StatusCode == http.StatusPreconditionFailed ||
+			serviceErr.Code == "FileAlreadyExists"
 	}
 	return false
 }

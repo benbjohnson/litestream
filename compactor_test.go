@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -1410,4 +1411,170 @@ func countCompactorPipeWriters() int {
 	buf := make([]byte, 2<<20)
 	n := runtime.Stack(buf, true)
 	return strings.Count(string(buf[:n]), "github.com/benbjohnson/litestream.(*Compactor).Compact.func")
+}
+
+func TestCompactor_Compact_ExistingDestination(t *testing.T) {
+	setupSources := func(t *testing.T, client *existingDestCompactionClient) ([]byte, []byte) {
+		t.Helper()
+		createTestLTXFile(t, client, 0, 1, 1)
+		createTestLTXFile(t, client, 0, 2, 2)
+
+		b1, err := os.ReadFile(client.LTXFilePath(0, 1, 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b2, err := os.ReadFile(client.LTXFilePath(0, 2, 2))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b1, b2
+	}
+
+	writeDirect := func(t *testing.T, path string, data []byte) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("ValidMatch", func(t *testing.T) {
+		ctx := t.Context()
+		client := &existingDestCompactionClient{
+			createOnlyReplicaClient: &createOnlyReplicaClient{
+				ReplicaClient: file.NewReplicaClient(t.TempDir()),
+			},
+		}
+		b1, b2 := setupSources(t, client)
+
+		// Produce the valid compacted L1 (1-2) file in a staging replica.
+		staging := file.NewReplicaClient(t.TempDir())
+		if _, err := staging.WriteLTXFile(ctx, 0, 1, 1, bytes.NewReader(b1)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := staging.WriteLTXFile(ctx, 0, 2, 2, bytes.NewReader(b2)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := litestream.NewCompactor(staging, slog.Default()).Compact(ctx, 1); err != nil {
+			t.Fatal(err)
+		}
+		validL1Bytes, err := os.ReadFile(staging.LTXFilePath(1, 1, 2))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Simulate an interrupted compaction whose L1 upload already landed
+		// remotely right before this retry attempts WriteLTXFile(1, 1, 2).
+		client.beforeWrite = func(level int, minTXID, maxTXID ltx.TXID) error {
+			if level == 1 && minTXID == 1 && maxTXID == 2 {
+				writeDirect(t, client.LTXFilePath(1, 1, 2), validL1Bytes)
+			}
+			return nil
+		}
+
+		info, err := litestream.NewCompactor(client, slog.Default()).Compact(ctx, 1)
+		if err != nil {
+			t.Fatalf("Compact failed on valid existing destination: %v", err)
+		}
+		if got := client.existsErrs.Load(); got != 1 {
+			t.Fatalf("existsErrs = %d, want 1", got)
+		}
+		if info == nil || info.Level != 1 || info.MinTXID != 1 || info.MaxTXID != 2 {
+			t.Fatalf("unexpected FileInfo: %+v", info)
+		}
+
+		gotBytes, err := os.ReadFile(client.LTXFilePath(1, 1, 2))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(gotBytes, validL1Bytes) {
+			t.Fatal("existing valid compacted L1 file was modified")
+		}
+	})
+
+	t.Run("CorruptRemote", func(t *testing.T) {
+		ctx := t.Context()
+		client := &existingDestCompactionClient{
+			createOnlyReplicaClient: &createOnlyReplicaClient{
+				ReplicaClient: file.NewReplicaClient(t.TempDir()),
+			},
+		}
+		setupSources(t, client)
+
+		corruptBytes := []byte("corrupt-ltx-payload")
+		client.beforeWrite = func(level int, minTXID, maxTXID ltx.TXID) error {
+			if level == 1 && minTXID == 1 && maxTXID == 2 {
+				writeDirect(t, client.LTXFilePath(1, 1, 2), corruptBytes)
+			}
+			return nil
+		}
+
+		if _, err := litestream.NewCompactor(client, slog.Default()).Compact(ctx, 1); err == nil {
+			t.Fatal("expected Compact to fail when existing destination is corrupt")
+		}
+		if got := client.existsErrs.Load(); got != 1 {
+			t.Fatalf("existsErrs = %d, want 1", got)
+		}
+		gotBytes, err := os.ReadFile(client.LTXFilePath(1, 1, 2))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(gotBytes, corruptBytes) {
+			t.Fatal("existing remote file was overwritten")
+		}
+	})
+
+	t.Run("MismatchedRange", func(t *testing.T) {
+		ctx := t.Context()
+		client := &existingDestCompactionClient{
+			createOnlyReplicaClient: &createOnlyReplicaClient{
+				ReplicaClient: file.NewReplicaClient(t.TempDir()),
+			},
+		}
+		setupSources(t, client)
+
+		staging := file.NewReplicaClient(t.TempDir())
+		createTestLTXFile(t, staging, 1, 1, 99)
+		mismatchedBytes, err := os.ReadFile(staging.LTXFilePath(1, 1, 99))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		client.beforeWrite = func(level int, minTXID, maxTXID ltx.TXID) error {
+			if level == 1 && minTXID == 1 && maxTXID == 2 {
+				writeDirect(t, client.LTXFilePath(1, 1, 2), mismatchedBytes)
+			}
+			return nil
+		}
+
+		if _, err := litestream.NewCompactor(client, slog.Default()).Compact(ctx, 1); err == nil {
+			t.Fatal("expected Compact to fail when existing destination header range mismatches")
+		}
+		if got := client.existsErrs.Load(); got != 1 {
+			t.Fatalf("existsErrs = %d, want 1", got)
+		}
+		gotBytes, err := os.ReadFile(client.LTXFilePath(1, 1, 2))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(gotBytes, mismatchedBytes) {
+			t.Fatal("existing remote file was overwritten")
+		}
+	})
+}
+
+type existingDestCompactionClient struct {
+	*createOnlyReplicaClient
+	beforeWrite func(level int, minTXID, maxTXID ltx.TXID) error
+}
+
+func (c *existingDestCompactionClient) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+	if c.beforeWrite != nil {
+		if err := c.beforeWrite(level, minTXID, maxTXID); err != nil {
+			return nil, err
+		}
+	}
+	return c.createOnlyReplicaClient.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
 }

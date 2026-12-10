@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pkg/sftp"
@@ -43,6 +44,7 @@ type ReplicaClient struct {
 	mu     sync.Mutex
 	conn   *replicaConn
 	logger *slog.Logger
+	tmpSeq atomic.Uint64
 
 	// SFTP connection info
 	Host        string
@@ -316,7 +318,7 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 		return nil, fmt.Errorf("sftp: cannot make parent snapshot directory %q: %w", path.Dir(filename), err)
 	}
 
-	tmpFilename := fmt.Sprintf("%s.%d.%d.tmp", filename, os.Getpid(), time.Now().UnixNano())
+	tmpFilename := fmt.Sprintf("%s.%d.%d.%d.tmp", filename, os.Getpid(), time.Now().UnixNano(), c.tmpSeq.Add(1))
 	f, err := conn.sftp.OpenFile(tmpFilename, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
 	if err != nil {
 		return nil, fmt.Errorf("sftp: cannot open temporary snapshot file for writing: %w", err)
@@ -358,17 +360,38 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 		}
 	}
 
-	if err := f.Close(); err != nil {
-		return nil, err
-	}
+	closeErr := f.Close()
 	f = nil
+	if closeErr != nil {
+		return nil, closeErr
+	}
 
 	if err := conn.sftp.Chtimes(tmpFilename, timestamp, timestamp); err != nil {
 		return nil, fmt.Errorf("sftp: cannot set file timestamps: %w", err)
 	}
 
-	if err := conn.sftp.Rename(tmpFilename, filename); err != nil {
-		return nil, fmt.Errorf("sftp: cannot rename temporary ltx file %q to %q: %w", tmpFilename, filename, err)
+	if level == litestream.SnapshotLevel {
+		if err := conn.sftp.Rename(tmpFilename, filename); err != nil {
+			return nil, fmt.Errorf("sftp: cannot rename temporary ltx file %q to %q: %w", tmpFilename, filename, err)
+		}
+	} else if _, ok := conn.sftp.HasExtension("hardlink@openssh.com"); ok {
+		if err := conn.sftp.Link(tmpFilename, filename); err != nil {
+			if isSFTPOpUnsupported(err) {
+				if err := c.renameIfNotExists(conn, tmpFilename, filename); err != nil {
+					return nil, err
+				}
+			} else if isSFTPFileExists(conn, filename, err) {
+				return nil, fmt.Errorf("sftp: file already exists %s: %w: %w", filename, litestream.ErrLTXExists, err)
+			} else {
+				return nil, fmt.Errorf("sftp: cannot link temporary ltx file %q to %q: %w", tmpFilename, filename, err)
+			}
+		} else if err := conn.sftp.Remove(tmpFilename); err != nil && !os.IsNotExist(err) {
+			return nil, fmt.Errorf("sftp: cannot remove temporary ltx file %q: %w", tmpFilename, err)
+		}
+	} else {
+		if err := c.renameIfNotExists(conn, tmpFilename, filename); err != nil {
+			return nil, err
+		}
 	}
 
 	internal.OperationTotalCounterVec.WithLabelValues(ReplicaClientType, "PUT").Inc()
@@ -381,6 +404,41 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 		Size:      n,
 		CreatedAt: timestamp,
 	}, nil
+}
+
+func (c *ReplicaClient) renameIfNotExists(conn *replicaConn, tmpFilename, filename string) error {
+	if _, statErr := conn.sftp.Stat(filename); statErr == nil {
+		return fmt.Errorf("sftp: file already exists %s: %w", filename, litestream.ErrLTXExists)
+	} else if !os.IsNotExist(statErr) {
+		return fmt.Errorf("sftp: cannot stat ltx file %q: %w", filename, statErr)
+	}
+
+	if err := conn.sftp.Rename(tmpFilename, filename); err != nil {
+		return fmt.Errorf("sftp: cannot rename temporary ltx file %q to %q: %w", tmpFilename, filename, err)
+	}
+	return nil
+}
+
+const sshFxFileAlreadyExists = 11 // draft-ietf-secsh-filexfer-13 SSH_FX_FILE_ALREADY_EXISTS
+
+func isSFTPOpUnsupported(err error) bool {
+	if errors.Is(err, sftp.ErrSSHFxOpUnsupported) {
+		return true
+	}
+	var statusErr *sftp.StatusError
+	return errors.As(err, &statusErr) && statusErr.FxCode() == sftp.ErrSSHFxOpUnsupported
+}
+
+func isSFTPFileExists(conn *replicaConn, filename string, err error) bool {
+	if errors.Is(err, os.ErrExist) {
+		return true
+	}
+	var statusErr *sftp.StatusError
+	if errors.As(err, &statusErr) && statusErr.Code == sshFxFileAlreadyExists {
+		return true
+	}
+	_, statErr := conn.sftp.Stat(filename)
+	return statErr == nil
 }
 
 // OpenLTXFile returns a reader for an LTX file.

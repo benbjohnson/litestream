@@ -9,6 +9,24 @@ Litestream uses the AWS SDK v2 for S3-compatible storage backends. While most pr
 implement the S3 API, there are important differences in behavior that can affect
 Litestream's operation.
 
+### Conditional Writes and Overwrite Protection
+
+To prevent late or conflicting uploads from overwriting immutable LTX files,
+Litestream enforces a create-only `WriteLTXFile` contract for all non-snapshot
+levels (`level != SnapshotLevel`, i.e., L0–L8). Full snapshots at `SnapshotLevel`
+(L9) remain overwritable for forced snapshots (`-force-snapshot`).
+
+| Backend | Non-Snapshot (`L0–L8`) Mechanism | Caveats and Limitations |
+|---------|----------------------------------|-------------------------|
+| **S3 & S3-compatible** | `If-None-Match: *` on `PutObject` and `CompleteMultipartUpload` | Atomic when supported. Legacy S3-compatible servers that return `501 NotImplemented` or ignore `If-None-Match` cannot enforce atomic create-only writes. |
+| **Google Cloud Storage** | `DoesNotExist: true` (`ifGenerationMatch=0`) | Atomic across GCS APIs. |
+| **Azure Blob Storage** | `If-None-Match: *` access condition | Atomic across single-shot and block-list uploads. |
+| **Alibaba Cloud OSS** | `x-oss-forbid-overwrite: true` | Atomic on unversioned buckets. **OSS ignores `x-oss-forbid-overwrite` when bucket versioning is enabled or suspended.** |
+| **SFTP** | `hardlink@openssh.com` (`Link` + `Remove`) | Atomic when the server advertises `hardlink@openssh.com`. Falls back to `Stat` + `Rename` (best-effort TOCTOU window) on servers without that extension. |
+| **WebDAV** | `If-None-Match: *` on non-snapshot `PUT` | Atomic on RFC 7232/9110-compliant WebDAV servers (`412 Precondition Failed`). |
+| **NATS JetStream ObjectStore** | Preflight `GetInfo` before `Put` | NATS ObjectStore lacks an atomic conditional-put API; the preflight check blocks late overwrites of existing objects but leaves a TOCTOU race window for simultaneous writers. |
+| **Local File** | Unique temp file + `os.Link` | Atomic on POSIX and Windows NTFS. |
+
 ## Provider-Specific Configuration
 
 ### AWS S3 (Default)
@@ -425,6 +443,10 @@ dbs:
       secret-access-key: your-access-key-secret
 ```
 
+**Known Limitations**:
+
+- Litestream sets `x-oss-forbid-overwrite: true` on non-snapshot (`L0–L8`) uploads to prevent overwrites, but Alibaba Cloud OSS ignores `x-oss-forbid-overwrite` when bucket versioning is enabled or suspended. Keep bucket versioning disabled on buckets used for Litestream replicas if strict create-only overwrite protection is required.
+
 ## SFTP
 
 **Status**: Supported
@@ -442,6 +464,19 @@ IPv6 addresses in URLs must be enclosed in brackets, for example
 `sftp://username@[2001:db8::1]/path`. Port 22 is used when omitted; specify a
 different port after the closing bracket, such as
 `sftp://username@[2001:db8::1]:2222/path`.
+
+**Overwrite Protection**:
+
+- On servers advertising `hardlink@openssh.com` (OpenSSH 5.7+ and compatible SFTP servers), Litestream publishes non-snapshot LTX files atomically with `Link` followed by `Remove` on the temporary file.
+- On servers without `hardlink@openssh.com` (or returning `SSH_FX_OP_UNSUPPORTED`), Litestream falls back to a preflight `Stat` check before `Rename`, which has a best-effort TOCTOU window under concurrent writers.
+
+## NATS JetStream Object Store
+
+**Status**: Supported
+
+**Known Limitations**:
+
+- NATS JetStream `ObjectStore` has no atomic conditional-put (`If-None-Match`) operation. For non-snapshot (`L0–L8`) LTX uploads, Litestream performs a preflight `GetInfo` check before `Put`. This rejects late overwrites once an object exists in the store, but leaves a TOCTOU race window if two writers attempt to upload the same TXID concurrently.
 
 ## Configuration Reference
 
