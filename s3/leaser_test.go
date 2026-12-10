@@ -328,14 +328,32 @@ func TestLeaser_RenewLease_EmptyETag(t *testing.T) {
 }
 
 func TestLeaser_ReleaseLease(t *testing.T) {
-	var deleteCalled atomic.Bool
+	var putCalled atomic.Bool
 	var receivedIfMatch string
+	var receivedIfNoneMatch string
+	var releasedLease litestream.Lease
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodDelete {
-			deleteCalled.Store(true)
+		switch r.Method {
+		case http.MethodPut:
+			putCalled.Store(true)
 			receivedIfMatch = r.Header.Get("If-Match")
-			w.WriteHeader(http.StatusNoContent)
+			receivedIfNoneMatch = r.Header.Get("If-None-Match")
+
+			body, err := io.ReadAll(r.Body)
+			r.Body.Close()
+			if err != nil {
+				t.Errorf("failed to read body: %v", err)
+			}
+			if err := json.Unmarshal(body, &releasedLease); err != nil {
+				t.Errorf("failed to unmarshal released lock file: %v", err)
+			}
+
+			w.Header().Set("ETag", `"released-etag"`)
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Errorf("unexpected method: %s", r.Method)
+			w.WriteHeader(http.StatusMethodNotAllowed)
 		}
 	}))
 	defer server.Close()
@@ -355,18 +373,35 @@ func TestLeaser_ReleaseLease(t *testing.T) {
 		t.Fatalf("ReleaseLease() error: %v", err)
 	}
 
-	if !deleteCalled.Load() {
-		t.Error("expected DELETE to be called")
+	if !putCalled.Load() {
+		t.Error("expected PUT to be called")
 	}
 	if receivedIfMatch != `"my-etag"` {
 		t.Errorf("expected If-Match=%q, got %q", `"my-etag"`, receivedIfMatch)
+	}
+	if receivedIfNoneMatch != "" {
+		t.Errorf("expected empty If-None-Match, got %q", receivedIfNoneMatch)
+	}
+	if releasedLease.Generation != 5 {
+		t.Errorf("expected generation=5, got %d", releasedLease.Generation)
+	}
+	if releasedLease.Owner != "me" {
+		t.Errorf("expected owner=%q, got %q", "me", releasedLease.Owner)
+	}
+	if !releasedLease.IsExpired() {
+		t.Errorf("expected released lease to be immediately expired, got ExpiresAt=%v", releasedLease.ExpiresAt)
+	}
+	if !releasedLease.ExpiresAt.Equal(time.Unix(0, 0).UTC()) {
+		t.Errorf("expected ExpiresAt=%v, got %v", time.Unix(0, 0).UTC(), releasedLease.ExpiresAt)
 	}
 }
 
 func TestLeaser_ReleaseLease_StaleETag(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodDelete {
+		if r.Method == http.MethodPut {
 			w.WriteHeader(http.StatusPreconditionFailed)
+		} else {
+			t.Errorf("unexpected method: %s", r.Method)
 		}
 	}))
 	defer server.Close()
@@ -382,15 +417,45 @@ func TestLeaser_ReleaseLease_StaleETag(t *testing.T) {
 	}
 
 	err := leaser.ReleaseLease(ctx, lease)
-	if err != litestream.ErrLeaseNotHeld {
+	if !errors.Is(err, litestream.ErrLeaseNotHeld) {
 		t.Errorf("expected ErrLeaseNotHeld for stale ETag, got %v", err)
+	}
+}
+
+func TestLeaser_ReleaseLease_Conflict409(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`<Error><Code>ConditionalRequestConflict</Code></Error>`))
+		} else {
+			t.Errorf("unexpected method: %s", r.Method)
+		}
+	}))
+	defer server.Close()
+
+	leaser := newTestLeaser(t, server.URL)
+
+	ctx := context.Background()
+	lease := &litestream.Lease{
+		Generation: 5,
+		ExpiresAt:  time.Now().Add(5 * time.Minute),
+		Owner:      "me",
+		ETag:       `"my-etag"`,
+	}
+
+	err := leaser.ReleaseLease(ctx, lease)
+	if !errors.Is(err, litestream.ErrLeaseNotHeld) {
+		t.Errorf("expected ErrLeaseNotHeld for 409 conflict, got %v", err)
 	}
 }
 
 func TestLeaser_ReleaseLease_AlreadyDeleted(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodDelete {
+		if r.Method == http.MethodPut {
 			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`<Error><Code>NoSuchKey</Code></Error>`))
+		} else {
+			t.Errorf("unexpected method: %s", r.Method)
 		}
 	}))
 	defer server.Close()
@@ -408,6 +473,274 @@ func TestLeaser_ReleaseLease_AlreadyDeleted(t *testing.T) {
 	err := leaser.ReleaseLease(ctx, lease)
 	if !errors.Is(err, ErrLeaseAlreadyReleased) {
 		t.Fatalf("expected ErrLeaseAlreadyReleased, got %v", err)
+	}
+}
+
+func TestLeaser_AcquireLease_Conflict409(t *testing.T) {
+	var getCalls atomic.Int32
+	winnerLease := litestream.Lease{
+		Generation: 1,
+		ExpiresAt:  time.Now().Add(30 * time.Second),
+		Owner:      "conflict-winner",
+	}
+	winnerData, _ := json.Marshal(winnerLease)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			if getCalls.Add(1) == 1 {
+				w.WriteHeader(http.StatusNotFound)
+			} else {
+				w.Header().Set("ETag", `"winner-etag"`)
+				w.WriteHeader(http.StatusOK)
+				w.Write(winnerData)
+			}
+		case http.MethodPut:
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`<Error><Code>ConditionalRequestConflict</Code></Error>`))
+		}
+	}))
+	defer server.Close()
+
+	leaser := newTestLeaser(t, server.URL)
+
+	_, err := leaser.AcquireLease(context.Background())
+	var leaseErr *litestream.LeaseExistsError
+	if !errors.As(err, &leaseErr) {
+		t.Fatalf("expected *LeaseExistsError, got %T: %v", err, err)
+	}
+	if leaseErr.Owner != "conflict-winner" {
+		t.Errorf("expected Owner=%q, got %q", "conflict-winner", leaseErr.Owner)
+	}
+}
+
+func TestLeaser_RenewLease_Conflict409(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`<Error><Code>ConditionalRequestConflict</Code></Error>`))
+		}
+	}))
+	defer server.Close()
+
+	leaser := newTestLeaser(t, server.URL)
+	oldLease := &litestream.Lease{
+		Generation: 5,
+		ExpiresAt:  time.Now().Add(5 * time.Second),
+		Owner:      "me",
+		ETag:       `"my-etag"`,
+	}
+
+	_, err := leaser.RenewLease(context.Background(), oldLease)
+	if !errors.Is(err, litestream.ErrLeaseNotHeld) {
+		t.Errorf("expected ErrLeaseNotHeld for 409 conflict, got %v", err)
+	}
+}
+
+func TestLeaser_ReleaseThenReacquire(t *testing.T) {
+	var mu sync.Mutex
+	var storedBody []byte
+	var storedETag string
+	var etagSeq int
+	var deleteCalls atomic.Int32
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		switch r.Method {
+		case http.MethodGet:
+			if storedETag == "" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("ETag", storedETag)
+			w.WriteHeader(http.StatusOK)
+			w.Write(storedBody)
+		case http.MethodPut:
+			if r.Header.Get("If-None-Match") == "*" && storedETag != "" {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+			if ifMatch := r.Header.Get("If-Match"); ifMatch != "" {
+				if storedETag == "" {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				if ifMatch != storedETag {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+			}
+			body, _ := io.ReadAll(r.Body)
+			r.Body.Close()
+			etagSeq++
+			storedBody = body
+			storedETag = `"etag-` + string(rune('0'+etagSeq)) + `"`
+			w.Header().Set("ETag", storedETag)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodDelete:
+			// Simulate MinIO RELEASE.2025-09-07: silently ignores If-Match on DELETE.
+			deleteCalls.Add(1)
+			storedBody = nil
+			storedETag = ""
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer server.Close()
+
+	ctx := context.Background()
+
+	leaserA := newTestLeaser(t, server.URL)
+	leaserA.Owner = "holder-A"
+	leaserA.TTL = 30 * time.Second
+
+	leaseA, err := leaserA.AcquireLease(ctx)
+	if err != nil {
+		t.Fatalf("holder A AcquireLease() error: %v", err)
+	}
+	if leaseA.Generation != 1 {
+		t.Fatalf("holder A generation=%d, want 1", leaseA.Generation)
+	}
+
+	if err := leaserA.ReleaseLease(ctx, leaseA); err != nil {
+		t.Fatalf("holder A ReleaseLease() error: %v", err)
+	}
+	if deleteCalls.Load() != 0 {
+		t.Fatalf("expected 0 DELETE calls, got %d", deleteCalls.Load())
+	}
+
+	// Re-releasing or renewing with the old ETag must fail with ErrLeaseNotHeld.
+	if err := leaserA.ReleaseLease(ctx, leaseA); !errors.Is(err, litestream.ErrLeaseNotHeld) {
+		t.Fatalf("second ReleaseLease() error=%v, want ErrLeaseNotHeld", err)
+	}
+	if _, err := leaserA.RenewLease(ctx, leaseA); !errors.Is(err, litestream.ErrLeaseNotHeld) {
+		t.Fatalf("RenewLease() after release error=%v, want ErrLeaseNotHeld", err)
+	}
+
+	// Holder B can immediately acquire the released lease with incremented generation.
+	leaserB := newTestLeaser(t, server.URL)
+	leaserB.Owner = "holder-B"
+	leaserB.TTL = 30 * time.Second
+
+	leaseB, err := leaserB.AcquireLease(ctx)
+	if err != nil {
+		t.Fatalf("holder B AcquireLease() error: %v", err)
+	}
+	if leaseB.Generation != 2 {
+		t.Fatalf("holder B generation=%d, want 2", leaseB.Generation)
+	}
+	if leaseB.Owner != "holder-B" {
+		t.Fatalf("holder B owner=%q, want holder-B", leaseB.Owner)
+	}
+}
+
+func TestLeaser_ReleaseLease_GracefulShutdownRace_IgnoreDeleteIfMatch(t *testing.T) {
+	var mu sync.Mutex
+	var storedBody []byte
+	var storedETag string
+	var etagSeq int
+	var deleteCalls atomic.Int32
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		switch r.Method {
+		case http.MethodGet:
+			if storedETag == "" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("ETag", storedETag)
+			w.WriteHeader(http.StatusOK)
+			w.Write(storedBody)
+		case http.MethodPut:
+			if r.Header.Get("If-None-Match") == "*" && storedETag != "" {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+			if ifMatch := r.Header.Get("If-Match"); ifMatch != "" {
+				if storedETag == "" {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				if ifMatch != storedETag {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+			}
+			body, _ := io.ReadAll(r.Body)
+			r.Body.Close()
+			etagSeq++
+			storedBody = body
+			storedETag = `"etag-` + string(rune('0'+etagSeq)) + `"`
+			w.Header().Set("ETag", storedETag)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodDelete:
+			// Simulate MinIO RELEASE.2025-09-07: ignores If-Match on DELETE.
+			deleteCalls.Add(1)
+			storedBody = nil
+			storedETag = ""
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer server.Close()
+
+	ctx := context.Background()
+
+	leaserA := newTestLeaser(t, server.URL)
+	leaserA.Owner = "holder-A"
+	leaserA.TTL = 50 * time.Millisecond
+
+	leaseA, err := leaserA.AcquireLease(ctx)
+	if err != nil {
+		t.Fatalf("holder A AcquireLease() error: %v", err)
+	}
+
+	// Wait until holder A's lease expires.
+	time.Sleep(80 * time.Millisecond)
+
+	// Holder B acquires the expired lease.
+	leaserB := newTestLeaser(t, server.URL)
+	leaserB.Owner = "holder-B"
+	leaserB.TTL = 30 * time.Second
+
+	leaseB, err := leaserB.AcquireLease(ctx)
+	if err != nil {
+		t.Fatalf("holder B AcquireLease() error: %v", err)
+	}
+
+	// Holder A attempts to release with its stale ETag (graceful shutdown race).
+	err = leaserA.ReleaseLease(ctx, leaseA)
+	if !errors.Is(err, litestream.ErrLeaseNotHeld) {
+		t.Fatalf("holder A ReleaseLease() error=%v, want ErrLeaseNotHeld", err)
+	}
+	if deleteCalls.Load() != 0 {
+		t.Fatalf("expected 0 DELETE calls, got %d", deleteCalls.Load())
+	}
+
+	// Holder B's lease must still be intact, blocking holder C.
+	leaserC := newTestLeaser(t, server.URL)
+	leaserC.Owner = "holder-C"
+	leaserC.TTL = 30 * time.Second
+
+	_, err = leaserC.AcquireLease(ctx)
+	var leaseErr *litestream.LeaseExistsError
+	if !errors.As(err, &leaseErr) {
+		t.Fatalf("holder C AcquireLease() error=%v, want *LeaseExistsError", err)
+	}
+	if leaseErr.Owner != "holder-B" {
+		t.Fatalf("expected lock owner holder-B, got %q", leaseErr.Owner)
+	}
+
+	// Holder B can still renew its lease cleanly.
+	renewedB, err := leaserB.RenewLease(ctx, leaseB)
+	if err != nil {
+		t.Fatalf("holder B RenewLease() error: %v", err)
+	}
+	if renewedB.Generation != leaseB.Generation {
+		t.Fatalf("holder B renewed generation=%d, want %d", renewedB.Generation, leaseB.Generation)
 	}
 }
 

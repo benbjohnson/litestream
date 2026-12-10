@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"time"
 
@@ -166,6 +167,12 @@ func (l *Leaser) RenewLease(ctx context.Context, lease *litestream.Lease) (*lite
 	return newLease, nil
 }
 
+// ReleaseLease releases the held lease by conditionally overwriting the lock
+// object with an immediately-expired lease record (If-Match: lease.ETag).
+//
+// Conditional PutObject is used instead of conditional DeleteObject because
+// several S3-compatible stores (including MinIO) silently ignore If-Match on
+// DeleteObject while enforcing it on PutObject.
 func (l *Leaser) ReleaseLease(ctx context.Context, lease *litestream.Lease) error {
 	if lease == nil {
 		return ErrLeaseRequired
@@ -174,20 +181,20 @@ func (l *Leaser) ReleaseLease(ctx context.Context, lease *litestream.Lease) erro
 		return ErrLeaseETagRequired
 	}
 
-	key := l.lockKey()
-	_, err := l.s3.DeleteObject(ctx, &s3.DeleteObjectInput{
-		Bucket:  aws.String(l.Bucket),
-		Key:     aws.String(key),
-		IfMatch: aws.String(lease.ETag),
-	})
-	if err != nil {
+	released := &litestream.Lease{
+		Generation: lease.Generation,
+		ExpiresAt:  time.Unix(0, 0).UTC(),
+		Owner:      lease.Owner,
+	}
+
+	if _, err := l.writeLease(ctx, released, lease.ETag); err != nil {
 		if isNotExists(err) || isNotFoundError(err) {
 			return ErrLeaseAlreadyReleased
 		}
-		if isPreconditionFailed(err) {
+		if _, ok := errors.AsType[*litestream.LeaseExistsError](err); ok {
 			return litestream.ErrLeaseNotHeld
 		}
-		return fmt.Errorf("delete lease: %w", err)
+		return fmt.Errorf("release lease: %w", err)
 	}
 
 	l.logger.Debug("lease released",
@@ -266,12 +273,13 @@ func (l *Leaser) writeLease(ctx context.Context, lease *litestream.Lease, etag s
 func isPreconditionFailed(err error) bool {
 	if apiErr, ok := errors.AsType[smithy.APIError](err); ok {
 		code := apiErr.ErrorCode()
-		return code == "PreconditionFailed" || code == "412"
+		return code == "PreconditionFailed" || code == "ConditionalRequestConflict" || code == "412" || code == "409"
 	}
 
 	if respErr, ok := errors.AsType[*smithy.OperationError](err); ok {
 		if httpErr, ok := respErr.Err.(interface{ HTTPStatusCode() int }); ok {
-			return httpErr.HTTPStatusCode() == 412
+			status := httpErr.HTTPStatusCode()
+			return status == http.StatusPreconditionFailed || status == http.StatusConflict
 		}
 	}
 
