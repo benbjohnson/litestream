@@ -809,12 +809,7 @@ func (r *Replica) restore(ctx context.Context, opt RestoreOptions, restoredTXID 
 			}
 
 			r.Logger().Info("resuming follow mode from crash recovery", "txid", txid, "output", opt.OutputPath)
-			if opt.OnRestored != nil {
-				if err := opt.OnRestored(); err != nil {
-					return fmt.Errorf("on restored: %w", err)
-				}
-			}
-			return r.follow(ctx, opt.OutputPath, txid, opt.FollowInterval, opt.FollowLockTimeout)
+			return r.followWithCallback(ctx, opt.OutputPath, txid, opt.FollowInterval, opt.FollowLockTimeout, opt.OnRestored)
 		}
 	}
 
@@ -947,12 +942,7 @@ func (r *Replica) restore(ctx context.Context, opt RestoreOptions, restoredTXID 
 		if err := WriteTXIDFile(opt.OutputPath, maxTXID); err != nil {
 			return fmt.Errorf("write initial txid file: %w", err)
 		}
-		if opt.OnRestored != nil {
-			if err := opt.OnRestored(); err != nil {
-				return fmt.Errorf("on restored: %w", err)
-			}
-		}
-		return r.follow(ctx, opt.OutputPath, maxTXID, opt.FollowInterval, opt.FollowLockTimeout)
+		return r.followWithCallback(ctx, opt.OutputPath, maxTXID, opt.FollowInterval, opt.FollowLockTimeout, opt.OnRestored)
 	}
 
 	if restoredTXID != nil {
@@ -1112,6 +1102,10 @@ func sweepFollowSpools(outputPath string) error {
 // applying them to the restored database. It blocks until the context is
 // cancelled (e.g. Ctrl+C). Returns nil on clean shutdown.
 func (r *Replica) follow(ctx context.Context, outputPath string, lastTXID ltx.TXID, interval, lockTimeout time.Duration) error {
+	return r.followWithCallback(ctx, outputPath, lastTXID, interval, lockTimeout, nil)
+}
+
+func (r *Replica) followWithCallback(ctx context.Context, outputPath string, lastTXID ltx.TXID, interval, lockTimeout time.Duration, onRestored func() error) error {
 	walPath := outputPath + "-wal"
 	if info, err := os.Stat(walPath); err == nil {
 		if info.Size() > 0 {
@@ -1154,6 +1148,17 @@ func (r *Replica) follow(ctx context.Context, outputPath string, lastTXID ltx.TX
 	if hdr[2] != 0x01 || hdr[3] != 0x01 {
 		if err := ensureFollowDeleteJournalMode(ctx, f, lockTimeout); err != nil {
 			return err
+		}
+	}
+
+	if ctx.Err() != nil {
+		r.Logger().Info("follow mode stopped")
+		return nil
+	}
+
+	if onRestored != nil {
+		if err := onRestored(); err != nil {
+			return fmt.Errorf("on restored: %w", err)
 		}
 	}
 

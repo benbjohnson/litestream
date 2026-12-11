@@ -1020,6 +1020,123 @@ func TestRestoreCommand_Exec_RestoreErrorAfterStart(t *testing.T) {
 	}
 }
 
+func TestRestoreCommand_Exec_CanceledRestoreAfterCleanExit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires shell")
+	}
+
+	replicaURL, workDir := createRestoreExecFixture(t)
+	outputPath := filepath.Join(workDir, "follower.db")
+	scriptPath := filepath.Join(workDir, "exit0.sh")
+	if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := &RestoreCommand{
+		restoreFn: func(ctx context.Context, _ *litestream.Replica, opt litestream.RestoreOptions) error {
+			if err := opt.OnRestored(); err != nil {
+				return err
+			}
+			<-ctx.Done()
+			return fmt.Errorf("follow interrupted: %w", ctx.Err())
+		},
+	}
+
+	execArg := fmt.Sprintf("sh %q", scriptPath)
+	if err := cmd.Run(context.Background(), []string{"-exec", execArg, "-o", outputPath, replicaURL}); err != nil {
+		t.Fatalf("expected nil error on clean exec exit with canceled follow, got %v", err)
+	}
+}
+
+func TestRestoreCommand_Exec_FirstSignalDuringRestoreReturnsNil(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires unix signals")
+	}
+
+	replicaURL, workDir := createRestoreExecFixture(t)
+	outputPath := filepath.Join(workDir, "follower.db")
+	sigCh := make(chan os.Signal, 1)
+	cmd := &RestoreCommand{
+		signalChanFn: func() <-chan os.Signal { return sigCh },
+		restoreFn: func(ctx context.Context, _ *litestream.Replica, _ litestream.RestoreOptions) error {
+			<-ctx.Done()
+			return fmt.Errorf("restore aborted: %w", ctx.Err())
+		},
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- cmd.Run(context.Background(), []string{"-exec", "true", "-o", outputPath, replicaURL})
+	}()
+
+	sigCh <- syscall.SIGINT
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("expected nil error on interrupt before exec start, got %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("restore command did not stop after interrupt")
+	}
+}
+
+func TestRestoreCommand_Exec_NotStartedOnResumeNonEmptyWAL(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires shell signal handling")
+	}
+
+	replicaURL, workDir := createRestoreExecFixture(t)
+	outputPath := filepath.Join(workDir, "follower.db")
+
+	// Seed a valid follower database + txid sidecar.
+	seedCmd := &RestoreCommand{}
+	seedSigCh := make(chan os.Signal, 1)
+	seedCmd.signalChanFn = func() <-chan os.Signal { return seedSigCh }
+	seedErrCh := make(chan error, 1)
+	go func() {
+		seedErrCh <- seedCmd.Run(context.Background(), []string{"-f", "-o", outputPath, replicaURL})
+	}()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(outputPath + "-txid"); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Stat(outputPath + "-txid"); err != nil {
+		t.Fatalf("txid sidecar not created: %v", err)
+	}
+
+	seedSigCh <- syscall.SIGINT
+	if err := <-seedErrCh; err != nil {
+		t.Fatalf("seed follow restore returned error: %v", err)
+	}
+
+	// Create a non-empty WAL so follow validation fails on resume.
+	if err := os.WriteFile(outputPath+"-wal", []byte("non-empty-wal"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	markerPath := filepath.Join(workDir, "should-not-start")
+	scriptPath := filepath.Join(workDir, "resume.sh")
+	script := fmt.Sprintf("#!/bin/sh\ntouch %q\nexit 0\n", markerPath)
+	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := &RestoreCommand{}
+	execArg := fmt.Sprintf("sh %q", scriptPath)
+	err := cmd.Run(context.Background(), []string{"-exec", execArg, "-o", outputPath, replicaURL})
+	if err == nil || !strings.Contains(err.Error(), "non-empty WAL") {
+		t.Fatalf("expected non-empty WAL error, got %v", err)
+	}
+	if _, statErr := os.Stat(markerPath); !os.IsNotExist(statErr) {
+		t.Fatalf("exec command should not have started when follow validation fails, stat err=%v", statErr)
+	}
+}
+
 func createRestoreExecFixture(t *testing.T) (replicaURL, workDir string) {
 	t.Helper()
 

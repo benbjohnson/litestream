@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"os/signal"
 	"strings"
 	"sync"
 	"text/tabwriter"
@@ -120,11 +121,14 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 	)
 
 	if opt.Follow {
-		signalChFn := c.signalChanFn
-		if signalChFn == nil {
-			signalChFn = signalChan
+		var ch <-chan os.Signal
+		if c.signalChanFn != nil {
+			ch = c.signalChanFn()
+		} else {
+			sigCh := signalChan()
+			defer signal.Stop(sigCh)
+			ch = sigCh
 		}
-		ch := signalChFn()
 		ctx, cancel = context.WithCancel(ctx)
 		defer cancel()
 
@@ -136,20 +140,16 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 					signalCount++
 					mu.Lock()
 					signaled = true
-					mu.Unlock()
-
-					mu.Lock()
 					c := cmd
-					mu.Unlock()
-
-					if c != nil {
-						if err := c.Process.Signal(sig); err != nil {
-							slog.Warn("cannot signal exec process", "error", err)
-						}
-					}
-
 					if c == nil || signalCount > 1 {
 						cancel()
+					}
+					mu.Unlock()
+
+					if c != nil && c.Process != nil {
+						if err := c.Process.Signal(sig); err != nil && !errors.Is(err, os.ErrProcessDone) {
+							slog.Warn("cannot signal exec process", "error", err)
+						}
 					}
 				case <-ctx.Done():
 					return
@@ -160,15 +160,20 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 
 	if len(execArgs) > 0 {
 		opt.OnRestored = func() error {
+			mu.Lock()
+			if signaled || ctx.Err() != nil {
+				mu.Unlock()
+				return context.Canceled
+			}
 			c := exec.CommandContext(ctx, execArgs[0], execArgs[1:]...)
 			c.Env = os.Environ()
 			c.Stdout = os.Stdout
 			c.Stderr = os.Stderr
 			if err := c.Start(); err != nil {
+				mu.Unlock()
 				return fmt.Errorf("cannot start exec command: %w", err)
 			}
 
-			mu.Lock()
 			cmd = c
 			waitDone = make(chan struct{})
 			mu.Unlock()
@@ -272,6 +277,10 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 				return nil
 			}
 			return e
+		}
+
+		if errors.Is(err, context.Canceled) && (s || ch != nil) {
+			return nil
 		}
 	}
 
@@ -447,8 +456,8 @@ func isSignalExitError(err error) bool {
 	if strings.HasPrefix(err.Error(), "signal:") {
 		return true
 	}
-	var exitErr *exec.ExitError
-	return errors.As(err, &exitErr) && exitErr.ExitCode() == -1
+	exitErr, ok := errors.AsType[*exec.ExitError](err)
+	return ok && exitErr.ExitCode() == -1
 }
 
 // loadFromURL creates a replica & updates the restore options from a replica URL.
