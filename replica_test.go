@@ -438,12 +438,20 @@ func TestReplica_InvalidatePos_MissingLocalL0FallsBackToSnapshot(t *testing.T) {
 			var logBuf bytes.Buffer
 			db.SetLogger(slog.New(slog.NewTextHandler(&logBuf, nil)))
 
+			var afterSyncPos []ltx.Pos
+			db.Replica.AfterSync = func(pos ltx.Pos) {
+				afterSyncPos = append(afterSyncPos, pos)
+			}
+
 			db.Replica.InvalidatePos()
 			if err := db.Replica.Sync(t.Context()); err != nil {
 				t.Fatal(err)
 			}
 			if got, want := db.Replica.Pos().TXID, dpos.TXID; got != want {
 				t.Fatalf("replica pos=%s, want %s", got, want)
+			}
+			if len(afterSyncPos) != 1 || afterSyncPos[0].TXID != dpos.TXID {
+				t.Fatalf("afterSyncPos=%v, want single callback at %s", afterSyncPos, dpos.TXID)
 			}
 			if got, want := client.snapshotTXIDs, []ltx.TXID{dpos.TXID}; !slices.Equal(got, want) {
 				t.Fatalf("snapshot TXIDs=%v, want %v", got, want)

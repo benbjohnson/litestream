@@ -95,7 +95,7 @@ The restore planner chooses a chain of LTX files that reaches the requested posi
 
 ## Compaction and Retention
 
-L0 contains raw changes. The default compaction intervals are 30 seconds for L1, five minutes for L2, and one hour for L3. L9 contains full database snapshots, with a default interval and retention of 24 hours each. `Store.CompactDB` checks whether a level is due and has new data, then calls `DB.Compact` for ordinary levels or `DB.Snapshot` for L9. See [`compaction_level.go`](../compaction_level.go), [`store.go`](../store.go), and [`db.go`](../db.go).
+L0 contains raw changes. The default compaction intervals are 30 seconds for L1, five minutes for L2, and one hour for L3. L9 contains full database snapshots, with a default interval and retention of 24 hours each. `Store.CompactDB` checks whether a level is due and has new data, then calls `DB.Compact` for ordinary levels or `DB.Snapshot` for L9. Routine compactions and scheduled snapshots do not invoke `Replica.AfterSync` (which fires on L0 uploads and gap-repair snapshots during sync). See [`compaction_level.go`](../compaction_level.go), [`store.go`](../store.go), and [`db.go`](../db.go).
 
 `Compactor.Compact` enumerates source files beyond the destination level's latest TXID. It prefers a local copy if available and falls back to a resumable remote reader if the local file is missing. It streams the merged LTX to storage and caches the returned metadata. Storage clients preserve the timestamp in the merged LTX header. See [`compactor.go`](../compactor.go) and [Replica client guide](REPLICA_CLIENT_GUIDE.md#file-timestamps).
 
@@ -117,6 +117,7 @@ The control socket is disabled by default. Its default path is `/var/run/litestr
 | `GET` | `/txid?path=` | Get the current local TXID for a database |
 | `GET` | `/list` | List managed databases |
 | `GET` | `/info` | Get version, process, uptime, and database count |
+| `GET` | `/monitor` | Stream real-time replication status events (NDJSON) |
 | `GET` | `/debug/sync-status` | Get per-database sync diagnostics |
 | `GET` | `/debug/pprof/` | Access Go profiling endpoints |
 
