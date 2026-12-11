@@ -3,13 +3,10 @@
 package litestream
 
 import (
-	"bufio"
 	"context"
 	"crypto/rand"
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash"
 	"hash/fnv"
 	"io"
 	"log/slog"
@@ -667,12 +664,12 @@ type VFSFile struct {
 
 // Hydrator handles background hydration of the database to a local file.
 type Hydrator struct {
-	path       string         // Full path to hydration file
-	persistent bool           // True when file should survive across restarts
-	file       *os.File       // Local database file
-	complete   atomic.Bool    // True when restore completes
-	tainted    atomic.Bool    // True once an applied LTX file failed verification; never persisted
-	txid       ltx.TXID       // TXID the hydrated file is at
+	path       string      // Full path to hydration file
+	persistent bool        // True when file should survive across restarts
+	file       *os.File    // Local database file
+	complete   atomic.Bool // True when restore completes
+	tainted    atomic.Bool // True once an applied LTX file failed verification; never persisted
+	txid       ltx.TXID    // TXID the hydrated file is at
 	applyMu    sync.RWMutex
 	mu         sync.Mutex     // Protects hydration file writes
 	err        error          // Stores fatal hydration error
@@ -716,24 +713,6 @@ func (r *hydrationCountingReader) Read(p []byte) (int, error) {
 	n, err := r.r.Read(p)
 	r.n += int64(n)
 	return n, err
-}
-
-type hydrationHashingByteReader struct {
-	r io.ByteReader
-	h hash.Hash64
-	n int64
-	b [1]byte
-}
-
-func (r *hydrationHashingByteReader) ReadByte() (byte, error) {
-	b, err := r.r.ReadByte()
-	if err != nil {
-		return 0, err
-	}
-	r.b[0] = b
-	_, _ = r.h.Write(r.b[:])
-	r.n++
-	return b, nil
 }
 
 // NewHydrator creates a new Hydrator instance.
@@ -1071,6 +1050,12 @@ func (h *Hydrator) readSnapshotAt(p []byte, off int64) (int, error) {
 	return n, nil
 }
 
+func (h *Hydrator) hasSnapshot() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.snapshotPages != nil
+}
+
 func (h *Hydrator) beginSnapshot(pageN uint32) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -1119,7 +1104,6 @@ func (h *Hydrator) preserveSnapshotPage(pgno uint32) error {
 	h.snapshotPages[pgno] = struct{}{}
 	return nil
 }
-
 
 // ApplyUpdates fetches updated pages and writes them to the hydration file.
 func (h *Hydrator) ApplyUpdates(ctx context.Context, updates map[uint32]ltx.PageIndexElem) error {
@@ -1177,16 +1161,17 @@ func (h *Hydrator) applyUpdates(ctx context.Context, updates map[uint32]ltx.Page
 	return nil
 }
 
-func (h *Hydrator) applyWholeLTX(ctx context.Context, key hydrationLTXKey, group *hydrationUpdateGroup, updates map[uint32]ltx.PageIndexElem) error {
+func (h *Hydrator) applyWholeLTX(ctx context.Context, key hydrationLTXKey, group *hydrationUpdateGroup, updates map[uint32]ltx.PageIndexElem) (err error) {
 	info := group.info
 	rc, err := h.client.OpenLTXFile(ctx, info.Level, info.MinTXID, info.MaxTXID, 0, 0)
 	if err != nil {
 		return fmt.Errorf("open ltx file: %w", err)
 	}
-	defer rc.Close()
+	defer func() { err = errors.Join(err, rc.Close()) }()
 
 	r := &hydrationCountingReader{r: rc}
 	dec := ltx.NewDecoder(r)
+	dec.SetRetainPageIndex(false) // pages are streamed; the index is validated, not kept
 	if err := dec.DecodeHeader(); err != nil {
 		return fmt.Errorf("decode header: %w", err)
 	}
@@ -1198,19 +1183,6 @@ func (h *Hydrator) applyWholeLTX(ctx context.Context, key hydrationLTXKey, group
 		return fmt.Errorf("ltx page size %d does not match hydration page size %d", hdr.PageSize, h.pageSize)
 	}
 
-	fileHash := ltx.NewHasher()
-	headerData, err := hdr.MarshalBinary()
-	if err != nil {
-		return fmt.Errorf("marshal ltx header: %w", err)
-	}
-	_, _ = fileHash.Write(headerData)
-
-	var postApplyChecksum ltx.Checksum
-	pageHash := ltx.NewHasher()
-	if hdr.IsSnapshot() && !hdr.NoChecksum() {
-		postApplyChecksum = ltx.ChecksumFlag
-	}
-
 	batchPageN := hydrationWriteBatchSize / int(h.pageSize)
 	if batchPageN == 0 {
 		batchPageN = 1
@@ -1218,29 +1190,23 @@ func (h *Hydrator) applyWholeLTX(ctx context.Context, key hydrationLTXKey, group
 	batch := make([]hydrationPage, 0, batchPageN)
 	data := make([]byte, h.pageSize)
 	matchedPageN := 0
-	var prevPgno uint32
+	wroteAny := false
 
 	for {
+		if err := ctx.Err(); err != nil {
+			if wroteAny {
+				h.tainted.Store(true)
+			}
+			return err
+		}
 		var pageHdr ltx.PageHeader
 		if err := dec.DecodePage(&pageHdr, data); err == io.EOF {
 			break
 		} else if err != nil {
+			if wroteAny {
+				h.tainted.Store(true)
+			}
 			return fmt.Errorf("decode page: %w", err)
-		}
-
-		if pageHdr.Pgno <= prevPgno {
-			return fmt.Errorf("out-of-order ltx page numbers: %d,%d", prevPgno, pageHdr.Pgno)
-		}
-		prevPgno = pageHdr.Pgno
-
-		pageHeaderData, err := pageHdr.MarshalBinary()
-		if err != nil {
-			return fmt.Errorf("marshal ltx page header: %w", err)
-		}
-		_, _ = fileHash.Write(pageHeaderData)
-		_, _ = fileHash.Write(data)
-		if hdr.IsSnapshot() && !hdr.NoChecksum() && pageHdr.Pgno != hdr.LockPgno() {
-			postApplyChecksum = ltx.ChecksumFlag | (postApplyChecksum ^ ltx.ChecksumPageWithHasher(pageHash, pageHdr.Pgno, data))
 		}
 
 		elem, ok := updates[pageHdr.Pgno]
@@ -1254,88 +1220,50 @@ func (h *Hydrator) applyWholeLTX(ctx context.Context, key hydrationLTXKey, group
 
 		if len(batch) == cap(batch) {
 			if err := h.writePages(batch); err != nil {
+				h.tainted.Store(true)
 				return err
 			}
+			wroteAny = true
 			batch = batch[:0]
 		}
 	}
 
-	zeroPageHeader, err := (&ltx.PageHeader{}).MarshalBinary()
-	if err != nil {
-		return fmt.Errorf("marshal ltx page block terminator: %w", err)
+	// Read the page index and trailer so the file checksum and post-apply checksum are verified.
+	if err := dec.Close(); err != nil {
+		if wroteAny {
+			h.tainted.Store(true)
+		}
+		return fmt.Errorf("verify ltx file: %w", err)
 	}
-	_, _ = fileHash.Write(zeroPageHeader)
-
-	if err := validateHydrationLTXTail(r, info.Size, hdr, fileHash, postApplyChecksum); err != nil {
-		return fmt.Errorf("validate ltx tail: %w", err)
+	var extra [1]byte
+	if _, err := io.ReadFull(r, extra[:]); err == nil {
+		if wroteAny {
+			h.tainted.Store(true)
+		}
+		return fmt.Errorf("unexpected data after ltx trailer")
+	} else if err != io.EOF {
+		if wroteAny {
+			h.tainted.Store(true)
+		}
+		return fmt.Errorf("read after ltx trailer: %w", err)
+	}
+	if r.n != info.Size {
+		if wroteAny {
+			h.tainted.Store(true)
+		}
+		return fmt.Errorf("ltx stream size=%d, want %d", r.n, info.Size)
 	}
 	if matchedPageN != group.pageN {
+		if wroteAny {
+			h.tainted.Store(true)
+		}
 		return fmt.Errorf("ltx file missing %d hydration pages", group.pageN-matchedPageN)
 	}
 	if err := h.writePages(batch); err != nil {
+		h.tainted.Store(true)
 		return err
 	}
 
-	return nil
-}
-
-func validateHydrationLTXTail(r *hydrationCountingReader, fileSize int64, hdr ltx.Header, fileHash hash.Hash64, postApplyChecksum ltx.Checksum) error {
-	br := bufio.NewReader(r)
-	indexReader := &hydrationHashingByteReader{r: br, h: fileHash}
-	for {
-		pgno, err := binary.ReadUvarint(indexReader)
-		if err != nil {
-			return fmt.Errorf("read page index pgno: %w", err)
-		}
-		if pgno == 0 {
-			break
-		}
-		if _, err := binary.ReadUvarint(indexReader); err != nil {
-			return fmt.Errorf("read page index offset: %w", err)
-		}
-		if _, err := binary.ReadUvarint(indexReader); err != nil {
-			return fmt.Errorf("read page index size: %w", err)
-		}
-	}
-
-	var pageIndexSizeData [8]byte
-	if _, err := io.ReadFull(br, pageIndexSizeData[:]); err != nil {
-		return fmt.Errorf("read page index byte size: %w", err)
-	}
-	_, _ = fileHash.Write(pageIndexSizeData[:])
-	if got, want := binary.BigEndian.Uint64(pageIndexSizeData[:]), uint64(indexReader.n); got != want {
-		return fmt.Errorf("page index size=%d, want %d", got, want)
-	}
-
-	var trailerData [ltx.TrailerSize]byte
-	if _, err := io.ReadFull(br, trailerData[:]); err != nil {
-		return fmt.Errorf("read ltx trailer: %w", err)
-	}
-	_, _ = fileHash.Write(trailerData[:ltx.TrailerChecksumOffset])
-
-	var trailer ltx.Trailer
-	if err := trailer.UnmarshalBinary(trailerData[:]); err != nil {
-		return fmt.Errorf("unmarshal ltx trailer: %w", err)
-	}
-	if err := trailer.Validate(hdr); err != nil {
-		return fmt.Errorf("validate ltx trailer: %w", err)
-	}
-	if got, want := ltx.ChecksumFlag|ltx.Checksum(fileHash.Sum64()), trailer.FileChecksum; got != want {
-		return ltx.ErrChecksumMismatch
-	}
-	if hdr.IsSnapshot() && !hdr.NoChecksum() && trailer.PostApplyChecksum != postApplyChecksum {
-		return fmt.Errorf("post-apply checksum in trailer (%s) does not match calculated checksum (%s)", trailer.PostApplyChecksum, postApplyChecksum)
-	}
-
-	var extra [1]byte
-	if _, err := io.ReadFull(br, extra[:]); err == nil {
-		return fmt.Errorf("unexpected data after ltx trailer")
-	} else if err != io.EOF {
-		return fmt.Errorf("read after ltx trailer: %w", err)
-	}
-	if r.n != fileSize {
-		return fmt.Errorf("ltx stream size=%d, want %d", r.n, fileSize)
-	}
 	return nil
 }
 
@@ -2029,12 +1957,21 @@ func (f *VFSFile) ReadAt(p []byte, off int64) (n int, err error) {
 		}
 	}
 	hydrator := f.hydrator
-	hydrationReadLocked := len(f.pending) == 0 && !f.pendingReplace &&
-		hydrator != nil && hydrator.Complete() && hydrator.applyMu.TryRLock()
+	var useHydrator, releaseApplyRLock bool
+	if hydrator != nil && hydrator.Complete() {
+		if f.lockType >= sqlite3vfs.LockShared {
+			useHydrator = hydrator.hasSnapshot()
+		} else if len(f.pending) == 0 && !f.pendingReplace && hydrator.applyMu.TryRLock() {
+			useHydrator = true
+			releaseApplyRLock = true
+		}
+	}
 	f.mu.Unlock()
 
-	if hydrationReadLocked {
-		defer hydrator.applyMu.RUnlock()
+	if useHydrator {
+		if releaseApplyRLock {
+			defer hydrator.applyMu.RUnlock()
+		}
 		return hydrator.ReadAt(p, off)
 	}
 
@@ -2818,7 +2755,10 @@ func (f *VFSFile) Lock(elock sqlite3vfs.LockType) error {
 	}
 
 	if f.lockType == sqlite3vfs.LockNone && elock >= sqlite3vfs.LockShared && f.hydrator != nil && f.hydrator.Complete() {
-		f.hydrator.beginSnapshot(f.commit)
+		if f.hydrator.applyMu.TryRLock() {
+			f.hydrator.beginSnapshot(f.commit)
+			f.hydrator.applyMu.RUnlock()
+		}
 	}
 	f.lockType = elock
 	return nil
@@ -3298,30 +3238,33 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 	f.mu.Unlock()
 
 	if applyHydration {
-		defer hydrator.applyMu.Unlock()
 		infos := make([]*ltx.FileInfo, 0, len(level0.infos)+len(level1.infos)+1)
 		if snapshotInfo != nil {
 			infos = append(infos, snapshotInfo)
 		}
 		infos = append(infos, level0.infos...)
 		infos = append(infos, level1.infos...)
-		if err := hydrator.applyUpdates(ctx, applied, infos); err != nil {
-			hydrator.SetErr(err)
+		applyErr := hydrator.applyUpdates(ctx, applied, infos)
+		var truncateErr error
+		if applyErr == nil && truncateSize > 0 {
+			truncateErr = hydrator.truncate(truncateSize)
+		}
+		hydrator.applyMu.Unlock()
+		if applyErr != nil {
+			hydrator.SetErr(applyErr)
 			hydrator.Disable()
 			f.mu.Lock()
 			f.hydrationReady = false
 			f.mu.Unlock()
-			return fmt.Errorf("apply hydration updates: %w", err)
+			return fmt.Errorf("apply hydration updates: %w", applyErr)
 		}
-		if truncateSize > 0 {
-			if err := hydrator.truncate(truncateSize); err != nil {
-				hydrator.SetErr(err)
-				hydrator.Disable()
-				f.mu.Lock()
-				f.hydrationReady = false
-				f.mu.Unlock()
-				return fmt.Errorf("truncate hydration file: %w", err)
-			}
+		if truncateErr != nil {
+			hydrator.SetErr(truncateErr)
+			hydrator.Disable()
+			f.mu.Lock()
+			f.hydrationReady = false
+			f.mu.Unlock()
+			return fmt.Errorf("truncate hydration file: %w", truncateErr)
 		}
 	}
 
