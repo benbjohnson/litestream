@@ -2237,6 +2237,23 @@ func TestDB_LocalLTXStats(t *testing.T) {
 		t.Fatalf("litestream_local_ltx_bytes=(%v, %v), want (%v, true)", got, ok, float64(stats.TotalBytes))
 	}
 
+	// Non-canonical level directories (e.g., "00") must be ignored so TotalFiles
+	// and ByLevel stay consistent.
+	nonCanonDir := filepath.Join(db.LTXDir(), "00")
+	if err := os.MkdirAll(nonCanonDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nonCanonDir, ltx.FormatFilename(1, 1)), []byte("dummy"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	statsAfterNonCanon, err := db.LocalLTXStats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if statsAfterNonCanon.TotalFiles != stats.TotalFiles || statsAfterNonCanon.TotalBytes != stats.TotalBytes {
+		t.Fatalf("non-canonical dir affected stats: got %+v, want %+v", statsAfterNonCanon, stats)
+	}
+
 	// Closing the DB must delete the per-DB local LTX metric series.
 	if err := db.Close(t.Context()); err != nil {
 		t.Fatal(err)

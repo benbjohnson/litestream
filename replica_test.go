@@ -4407,6 +4407,319 @@ func TestReplica_LTXStats(t *testing.T) {
 	}
 }
 
+type metricsInterceptClient struct {
+	litestream.ReplicaClient
+	onLTXFiles func(ctx context.Context, level int) error
+}
+
+func (c *metricsInterceptClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+	if c.onLTXFiles != nil {
+		if err := c.onLTXFiles(ctx, level); err != nil {
+			return nil, err
+		}
+	}
+	return c.ReplicaClient.LTXFiles(ctx, level, seek, useMetadata)
+}
+
+// TestReplica_Monitor_BlockedMetricsLISTDoesNotStallSync verifies that a slow or
+// blocked remote LIST during metrics collection never stalls WAL uploads or
+// heartbeat sync health updates, and cancels cleanly on Stop.
+func TestReplica_Monitor_BlockedMetricsLISTDoesNotStallSync(t *testing.T) {
+	db, sqldb := testingutil.MustOpenDBs(t)
+	defer testingutil.MustCloseDBs(t, db, sqldb)
+
+	if _, err := sqldb.Exec(`CREATE TABLE t (x TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqldb.Exec(`INSERT INTO t (x) VALUES ('tx1')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	level4Entered := make(chan struct{}, 1)
+	releaseLevel4 := make(chan struct{})
+	level4Canceled := make(chan struct{}, 1)
+
+	client := &metricsInterceptClient{
+		ReplicaClient: file.NewReplicaClient(t.TempDir()),
+		onLTXFiles: func(ctx context.Context, level int) error {
+			if level != 4 {
+				return nil
+			}
+			select {
+			case level4Entered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseLevel4:
+				return nil
+			case <-ctx.Done():
+				select {
+				case level4Canceled <- struct{}{}:
+				default:
+				}
+				return ctx.Err()
+			}
+		},
+	}
+
+	r := litestream.NewReplicaWithClient(db, client)
+	r.MonitorEnabled = true
+	r.SyncInterval = 20 * time.Millisecond
+	r.LTXMetricsInterval = 20 * time.Millisecond
+	r.LTXMetricsTimeout = 30 * time.Second
+
+	if err := r.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	stopped := false
+	defer func() {
+		if !stopped {
+			close(releaseLevel4)
+			_ = r.Stop(false)
+		}
+	}()
+
+	// Wait for TXID 1 to upload and for the background metrics worker to block on level 4 LIST.
+	deadline := time.Now().Add(5 * time.Second)
+	for r.Pos().TXID < 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for TXID 1 upload; pos=%s", r.Pos())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	select {
+	case <-level4Entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for background metrics worker to start level 4 LIST")
+	}
+
+	prevSyncAt := db.LastSuccessfulSyncAt()
+
+	// Write TXID 2 and sync locally while level 4 LIST remains blocked.
+	if _, err := sqldb.Exec(`INSERT INTO t (x) VALUES ('tx2')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify TXID 2 still uploads and sync health timestamp still advances while LIST is blocked.
+	deadline = time.Now().Add(5 * time.Second)
+	for r.Pos().TXID < 2 || !db.LastSuccessfulSyncAt().After(prevSyncAt) {
+		if time.Now().After(deadline) {
+			t.Fatalf("replication stalled while metrics LIST was blocked: pos=%s, prevSyncAt=%v, lastSyncAt=%v",
+				r.Pos(), prevSyncAt, db.LastSuccessfulSyncAt())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Stop must cancel the blocked metrics worker and return promptly without unblocking releaseLevel4.
+	stopDone := make(chan error, 1)
+	go func() {
+		stopDone <- r.Stop(false)
+	}()
+	select {
+	case err := <-stopDone:
+		stopped = true
+		if err != nil {
+			t.Fatalf("Stop returned error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop hung waiting for blocked metrics worker")
+	}
+	select {
+	case <-level4Canceled:
+	case <-time.After(time.Second):
+		t.Fatal("expected blocked level 4 LIST context to be canceled on Stop")
+	}
+}
+
+// TestReplica_Monitor_LTXMetricsIntervalAndThrottling verifies that LTXMetricsInterval=0
+// disables background collection and a large interval throttles refreshes to one run.
+func TestReplica_Monitor_LTXMetricsIntervalAndThrottling(t *testing.T) {
+	t.Run("IntervalZeroDisablesCollection", func(t *testing.T) {
+		db, sqldb := testingutil.MustOpenDBs(t)
+		defer testingutil.MustCloseDBs(t, db, sqldb)
+
+		if _, err := sqldb.Exec(`CREATE TABLE t (x TEXT)`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		var higherLevelLists atomic.Int64
+		client := &metricsInterceptClient{
+			ReplicaClient: file.NewReplicaClient(t.TempDir()),
+			onLTXFiles: func(_ context.Context, level int) error {
+				if level >= 2 {
+					higherLevelLists.Add(1)
+				}
+				return nil
+			},
+		}
+
+		r := litestream.NewReplicaWithClient(db, client)
+		r.MonitorEnabled = true
+		r.SyncInterval = 15 * time.Millisecond
+		r.LTXMetricsInterval = 0
+
+		if err := r.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = r.Stop(false) }()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for r.Pos().TXID < 1 {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for TXID 1 upload; pos=%s", r.Pos())
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(60 * time.Millisecond)
+
+		if got := higherLevelLists.Load(); got != 0 {
+			t.Fatalf("expected 0 higher-level LIST calls when LTXMetricsInterval=0, got %d", got)
+		}
+	})
+
+	t.Run("ThrottlingLimitsRefreshes", func(t *testing.T) {
+		db, sqldb := testingutil.MustOpenDBs(t)
+		defer testingutil.MustCloseDBs(t, db, sqldb)
+
+		if _, err := sqldb.Exec(`CREATE TABLE t (x TEXT)`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		var level4Lists atomic.Int64
+		client := &metricsInterceptClient{
+			ReplicaClient: file.NewReplicaClient(t.TempDir()),
+			onLTXFiles: func(_ context.Context, level int) error {
+				if level == 4 {
+					level4Lists.Add(1)
+				}
+				return nil
+			},
+		}
+
+		r := litestream.NewReplicaWithClient(db, client)
+		r.MonitorEnabled = true
+		r.SyncInterval = 15 * time.Millisecond
+		r.LTXMetricsInterval = time.Hour
+
+		if err := r.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = r.Stop(false) }()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for level4Lists.Load() < 1 {
+			if time.Now().After(deadline) {
+				t.Fatal("timed out waiting for initial metrics refresh")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		if _, err := sqldb.Exec(`INSERT INTO t (x) VALUES ('tx2')`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		deadline = time.Now().Add(5 * time.Second)
+		for r.Pos().TXID < 2 {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for TXID 2 upload; pos=%s", r.Pos())
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(60 * time.Millisecond)
+
+		if got := level4Lists.Load(); got != 1 {
+			t.Fatalf("expected exactly 1 throttled metrics refresh, got %d", got)
+		}
+	})
+}
+
+// TestReplica_UpdateLTXMetrics_LateRefreshAfterCloseDoesNotRecreateSeries verifies
+// that an in-flight UpdateLTXMetrics finishing after db.Close cannot recreate
+// Prometheus series deleted during shutdown.
+func TestReplica_UpdateLTXMetrics_LateRefreshAfterCloseDoesNotRecreateSeries(t *testing.T) {
+	db, sqldb := testingutil.MustOpenDBs(t)
+	defer testingutil.MustCloseSQLDB(t, sqldb)
+
+	if _, err := sqldb.Exec(`CREATE TABLE t (x TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	snapEntered := make(chan struct{}, 1)
+	releaseSnap := make(chan struct{})
+	client := &metricsInterceptClient{
+		ReplicaClient: file.NewReplicaClient(t.TempDir()),
+		onLTXFiles: func(_ context.Context, level int) error {
+			if level == litestream.SnapshotLevel {
+				select {
+				case snapEntered <- struct{}{}:
+				default:
+				}
+				<-releaseSnap
+			}
+			return nil
+		},
+	}
+
+	r := litestream.NewReplicaWithClient(db, client)
+	if err := r.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	refreshDone := make(chan struct{})
+	go func() {
+		defer close(refreshDone)
+		r.UpdateLTXMetrics(context.Background())
+	}()
+
+	select {
+	case <-snapEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for UpdateLTXMetrics to reach snapshot level")
+	}
+
+	// Close the DB and delete its Prometheus series before letting UpdateLTXMetrics finish.
+	if err := db.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	close(releaseSnap)
+	<-refreshDone
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fam := range families {
+		if fam.GetName() != "litestream_replica_ltx_files" && fam.GetName() != "litestream_replica_ltx_bytes" {
+			continue
+		}
+		for _, m := range fam.GetMetric() {
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == "db" && lp.GetValue() == db.Path() {
+					t.Fatalf("late UpdateLTXMetrics recreated deleted series %s for %s", fam.GetName(), db.Path())
+				}
+			}
+		}
+	}
+}
+
 func TestReplica_Restore_CancelledOpenClosesBodies(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

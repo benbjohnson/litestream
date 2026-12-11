@@ -35,6 +35,7 @@ const (
 	DefaultSyncInterval       = 1 * time.Second
 	DefaultMaxSyncLTXFiles    = 256
 	DefaultLTXMetricsInterval = 1 * time.Minute
+	DefaultLTXMetricsTimeout  = 30 * time.Second
 )
 
 var errReplicaWaitForData = errors.New("no position, waiting for data")
@@ -58,8 +59,9 @@ type Replica struct {
 	muf sync.Mutex
 	f   *os.File // long-running file descriptor to avoid non-OFD lock issues
 
-	wg     sync.WaitGroup
-	cancel func()
+	wg            sync.WaitGroup
+	cancel        func()
+	metricsNotify chan struct{}
 
 	// Client used to connect to the remote replica.
 	Client ReplicaClient
@@ -70,6 +72,10 @@ type Replica struct {
 	// Minimum time between replica LTX file metric refreshes during monitoring.
 	// Set to zero to disable periodic replica LTX metric collection.
 	LTXMetricsInterval time.Duration
+
+	// Maximum time allowed for a single periodic replica LTX metrics refresh.
+	// Set to zero for no per-refresh timeout beyond context cancellation.
+	LTXMetricsTimeout time.Duration
 
 	// Maximum L0 files to upload in a single monitor sync batch.
 	// Set to zero to process all pending L0 files in one batch.
@@ -88,12 +94,14 @@ type Replica struct {
 
 func NewReplica(db *DB) *Replica {
 	r := &Replica{
-		db:      db,
-		syncSem: semaphore.NewWeighted(1),
-		cancel:  func() {},
+		db:            db,
+		syncSem:       semaphore.NewWeighted(1),
+		cancel:        func() {},
+		metricsNotify: make(chan struct{}, 1),
 
 		SyncInterval:       DefaultSyncInterval,
 		LTXMetricsInterval: DefaultLTXMetricsInterval,
+		LTXMetricsTimeout:  DefaultLTXMetricsTimeout,
 		MaxSyncLTXFiles:    DefaultMaxSyncLTXFiles,
 		MonitorEnabled:     true,
 	}
@@ -129,11 +137,25 @@ func (r *Replica) Start(ctx context.Context) error {
 	// Stop previous replication.
 	r.Stop(false)
 
+	// Drain any stale metrics signal from a prior lifecycle before restarting.
+	if r.metricsNotify != nil {
+		select {
+		case <-r.metricsNotify:
+		default:
+		}
+	}
+
 	// Wrap context with cancelation.
 	ctx, r.cancel = context.WithCancel(ctx)
 
 	// Start goroutine to replicate data.
 	r.wg.Go(func() { r.monitor(ctx) })
+
+	// Start background goroutine to refresh replica LTX metrics without
+	// blocking WAL uploads or heartbeat updates.
+	if r.LTXMetricsInterval > 0 {
+		r.wg.Go(func() { r.monitorLTXMetrics(ctx) })
+	}
 
 	return nil
 }
@@ -485,22 +507,63 @@ func (r *Replica) UpdateLTXMetrics(ctx context.Context) {
 	dbPath := r.db.Path()
 	replicaType := r.Client.Type()
 
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.db.publishMetrics(func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
 
-	for level := range SnapshotLevel + 1 {
-		levelStats, ok := stats.ByLevel[level]
-		if ok && levelStats.Files > 0 {
-			levelStr := strconv.Itoa(level)
-			replicaLTXFilesGaugeVec.WithLabelValues(dbPath, replicaType, levelStr).Set(float64(levelStats.Files))
-			replicaLTXBytesGaugeVec.WithLabelValues(dbPath, replicaType, levelStr).Set(float64(levelStats.Bytes))
-			r.ltxMetricLevels[level] = true
-		} else if r.ltxMetricLevels[level] {
-			levelStr := strconv.Itoa(level)
-			replicaLTXFilesGaugeVec.WithLabelValues(dbPath, replicaType, levelStr).Set(0)
-			replicaLTXBytesGaugeVec.WithLabelValues(dbPath, replicaType, levelStr).Set(0)
+		for level := range SnapshotLevel + 1 {
+			levelStats, ok := stats.ByLevel[level]
+			if ok && levelStats.Files > 0 {
+				levelStr := strconv.Itoa(level)
+				replicaLTXFilesGaugeVec.WithLabelValues(dbPath, replicaType, levelStr).Set(float64(levelStats.Files))
+				replicaLTXBytesGaugeVec.WithLabelValues(dbPath, replicaType, levelStr).Set(float64(levelStats.Bytes))
+				r.ltxMetricLevels[level] = true
+			} else if r.ltxMetricLevels[level] {
+				levelStr := strconv.Itoa(level)
+				replicaLTXFilesGaugeVec.WithLabelValues(dbPath, replicaType, levelStr).Set(0)
+				replicaLTXBytesGaugeVec.WithLabelValues(dbPath, replicaType, levelStr).Set(0)
+			}
 		}
+	})
+}
+
+func (r *Replica) triggerLTXMetrics() {
+	if r.LTXMetricsInterval <= 0 || r.metricsNotify == nil {
+		return
 	}
+	select {
+	case r.metricsNotify <- struct{}{}:
+	default: // refresh already queued or in progress; skip overlapping trigger
+	}
+}
+
+func (r *Replica) monitorLTXMetrics(ctx context.Context) {
+	var lastUpdate time.Time
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-r.metricsNotify:
+		}
+
+		if !lastUpdate.IsZero() && time.Since(lastUpdate) < r.LTXMetricsInterval {
+			continue
+		}
+
+		r.refreshLTXMetrics(ctx)
+		lastUpdate = time.Now()
+	}
+}
+
+func (r *Replica) refreshLTXMetrics(ctx context.Context) {
+	refreshCtx := ctx
+	if r.LTXMetricsTimeout > 0 {
+		var cancel context.CancelFunc
+		refreshCtx, cancel = context.WithTimeout(ctx, r.LTXMetricsTimeout)
+		defer cancel()
+	}
+	r.UpdateLTXMetrics(refreshCtx)
 }
 
 // Pos returns the current replicated position.
@@ -602,7 +665,6 @@ func (r *Replica) monitor(ctx context.Context) {
 
 	var backoff time.Duration
 	var lastLogTime time.Time
-	var lastMetricsUpdate time.Time
 	var consecutiveErrs int
 
 	for initial := true; ; initial = false {
@@ -718,12 +780,9 @@ func (r *Replica) monitor(ctx context.Context) {
 		backoff = 0
 		consecutiveErrs = 0
 
-		// Periodically refresh replica LTX file metrics without holding syncSem
-		// or issuing remote LIST calls on every sync tick.
-		if r.LTXMetricsInterval > 0 && (lastMetricsUpdate.IsZero() || time.Since(lastMetricsUpdate) >= r.LTXMetricsInterval) {
-			r.UpdateLTXMetrics(ctx)
-			lastMetricsUpdate = time.Now()
-		}
+		// Signal background worker to refresh replica LTX metrics without
+		// blocking uploads or heartbeat updates.
+		r.triggerLTXMetrics()
 	}
 }
 

@@ -40,6 +40,9 @@ const (
 	DefaultShutdownSyncTimeout  = 30 * time.Second
 	DefaultShutdownSyncInterval = 500 * time.Millisecond
 
+	// Minimum interval between idle local LTX directory scans for metrics.
+	defaultLocalLTXMetricsInterval = 15 * time.Second
+
 	// Sync error backoff configuration.
 	// When sync errors occur repeatedly (e.g., disk full), backoff doubles each time.
 	DefaultSyncBackoffMax = 5 * time.Minute  // Maximum backoff between retries
@@ -131,6 +134,8 @@ type DB struct {
 	diskFullGauge               prometheus.Gauge
 	localLTXFilesGauge          prometheus.Gauge
 	localLTXBytesGauge          prometheus.Gauge
+	localLTXMetricsMu           sync.Mutex
+	lastLocalLTXMetricsAt       time.Time
 	checkpointNCounterVec       *prometheus.CounterVec
 	checkpointErrorNCounterVec  *prometheus.CounterVec
 	checkpointSecondsCounterVec *prometheus.CounterVec
@@ -469,6 +474,18 @@ func (db *DB) deleteMetrics() {
 	replicaLTXBytesGaugeVec.DeletePartialMatch(labels)
 }
 
+// publishMetrics runs fn while holding dbMetricOwners if this DB's metrics are
+// still registered, preventing a late refresh from recreating series after Close.
+func (db *DB) publishMetrics(fn func()) bool {
+	dbMetricOwners.Lock()
+	defer dbMetricOwners.Unlock()
+	if !db.metricsRegistered {
+		return false
+	}
+	fn()
+	return true
+}
+
 // SetLogger updates the database logger and propagates to subsystems.
 func (db *DB) SetLogger(logger *slog.Logger) {
 	if logger == nil {
@@ -719,9 +736,9 @@ func (db *DB) LocalLTXStats() (LTXStats, error) {
 			continue
 		}
 
-		// Skip non-numeric directories.
+		// Skip non-numeric or non-canonical directories (e.g., "00", "-1").
 		level, err := strconv.Atoi(entry.Name())
-		if err != nil {
+		if err != nil || level < 0 || strconv.Itoa(level) != entry.Name() {
 			continue
 		}
 
@@ -771,8 +788,26 @@ func (db *DB) updateLocalLTXMetrics() {
 		return
 	}
 
-	db.localLTXFilesGauge.Set(float64(stats.TotalFiles))
-	db.localLTXBytesGauge.Set(float64(stats.TotalBytes))
+	db.publishMetrics(func() {
+		db.localLTXFilesGauge.Set(float64(stats.TotalFiles))
+		db.localLTXBytesGauge.Set(float64(stats.TotalBytes))
+	})
+}
+
+// maybeUpdateLocalLTXMetrics refreshes local LTX metrics outside execSem.
+// When synced is true it updates immediately; idle ticks are throttled.
+func (db *DB) maybeUpdateLocalLTXMetrics(synced bool) {
+	if !db.localLTXMetricsMu.TryLock() {
+		return
+	}
+	defer db.localLTXMetricsMu.Unlock()
+
+	if !synced && !db.lastLocalLTXMetricsAt.IsZero() && time.Since(db.lastLocalLTXMetricsAt) < defaultLocalLTXMetricsInterval {
+		return
+	}
+
+	db.updateLocalLTXMetrics()
+	db.lastLocalLTXMetricsAt = time.Now()
 }
 
 // MaxLTX returns the last LTX file written to level 0.
@@ -1476,12 +1511,17 @@ func (db *DB) Sync(ctx context.Context) error {
 }
 
 func (db *DB) syncOnce(ctx context.Context, maxSyncWALBytes int64) (syncResult, error) {
-	if err := db.lockExec(ctx); err != nil {
-		return syncResult{}, err
+	result, err := func() (syncResult, error) {
+		if err := db.lockExec(ctx); err != nil {
+			return syncResult{}, err
+		}
+		defer db.execSem.Release(1)
+		return db.syncLocked(ctx, maxSyncWALBytes)
+	}()
+	if err == nil && !result.limited {
+		db.maybeUpdateLocalLTXMetrics(result.synced)
 	}
-	defer db.execSem.Release(1)
-
-	return db.syncLocked(ctx, maxSyncWALBytes)
+	return result, err
 }
 
 func (db *DB) lockExec(ctx context.Context) error {
@@ -1589,9 +1629,6 @@ func (db *DB) syncLocked(ctx context.Context, maxSyncWALBytes int64) (result syn
 		db.dbSizeGauge.Set(float64(fi.Size()))
 	}
 	db.walSizeGauge.Set(float64(exec.state.lastSyncedWALOffset))
-
-	// Update local LTX file metrics.
-	db.updateLocalLTXMetrics()
 
 	return result, nil
 }
