@@ -517,6 +517,46 @@ func TestRestoreCommand_RunIfReplicaExists(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	timestamp := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, tt := range []struct {
+		name            string
+		ifReplicaExists bool
+		hasBackup       bool
+		wantErr         string
+	}{
+		{name: "EmptyReplicaWithTimestamp", ifReplicaExists: true},
+		{name: "EmptyReplicaWithTimestampWithoutFlag", wantErr: "no backups found"},
+		{name: "TimestampOutsideBackupRange", ifReplicaExists: true, hasBackup: true, wantErr: "timestamp does not exist"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			replicaPath := t.TempDir()
+			outputPath := filepath.Join(t.TempDir(), "restore.db")
+			if tt.hasBackup {
+				client := file.NewReplicaClient(replicaPath)
+				data := createLTXCommandTestData(1, 1, timestamp.Add(time.Hour), nil)
+				if _, err := client.WriteLTXFile(t.Context(), litestream.SnapshotLevel, 1, 1, bytes.NewReader(data)); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			args := []string{"-timestamp", timestamp.Format(time.RFC3339), "-o", outputPath}
+			if tt.ifReplicaExists {
+				args = append(args, "-if-replica-exists")
+			}
+			err := (&RestoreCommand{}).Run(t.Context(), append(args, "file://"+replicaPath))
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Errorf("restore: %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("restore error = %v, want %q", err, tt.wantErr)
+			}
+			if _, err := os.Stat(outputPath); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("output file stat error = %v, want %v", err, os.ErrNotExist)
+			}
+		})
+	}
 }
 
 func TestRestoreCommand_RestoreReportsAdvancedTXID(t *testing.T) {
