@@ -31,6 +31,8 @@ func (c *MCPCommand) Run(ctx context.Context, args []string) error {
 	authToken := fs.String("auth-token", "", "Bearer token required for HTTP requests (HTTP mode only)")
 	allowUnauthRemote := fs.Bool("allow-unauthenticated-remote", false, "Allow non-loopback HTTP bind without -auth-token (trusted proxy only)")
 	allowOfflineReset := fs.Bool("allow-offline-reset", false, "Allow litestream_reset in standalone mode when no daemon owns the database")
+	socketPath := fs.String("socket", "", "Pinned Unix control socket path for daemon control tools")
+	allowDaemonMutations := fs.Bool("allow-daemon-mutations", false, "Allow mutating daemon control tools (sync, start, stop, register, unregister)")
 	fs.Usage = c.Usage
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -64,6 +66,19 @@ func (c *MCPCommand) Run(ctx context.Context, args []string) error {
 		opts.AllowedRestoreDir = cfg.MCPAllowedRestoreDir
 	}
 
+	// Unified daemon control option resolution across both stdio and HTTP:
+	// explicit CLI flags take precedence over YAML config.
+	if setFlags["socket"] {
+		opts.SocketPath = *socketPath
+	} else if cfgErr == nil && cfg.Socket.Enabled {
+		opts.SocketPath = cfg.Socket.Path
+	}
+	if setFlags["allow-daemon-mutations"] {
+		opts.AllowDaemonMutations = *allowDaemonMutations
+	} else if cfgErr == nil {
+		opts.AllowDaemonMutations = cfg.MCPAllowDaemonMutations
+	}
+
 	if *addr == "" {
 		if setFlags["auth-token"] || setFlags["allow-unauthenticated-remote"] {
 			return errors.New("-auth-token and -allow-unauthenticated-remote are only valid with -addr (HTTP mode)")
@@ -75,7 +90,6 @@ func (c *MCPCommand) Run(ctx context.Context, args []string) error {
 		return c.runStdioMode(ctx, server)
 	}
 
-	// HTTP mode: apply flags with explicit presence precedence over config file.
 	if setFlags["auth-token"] {
 		if err := validateMCPAuthToken(*authToken); err != nil {
 			return fmt.Errorf("invalid -auth-token: %w", err)
@@ -181,6 +195,13 @@ Arguments:
 	-allow-offline-reset
 	    Allow litestream_reset in standalone mode (disabled by default to avoid
 	    mutating local state owned by a separate running daemon).
+
+	-socket PATH
+	    Pin a Unix control socket path to enable daemon control MCP tools.
+
+	-allow-daemon-mutations
+	    Enable mutating daemon control tools (sync, start, stop, register,
+	    unregister). Defaults to read-only list and daemon_info only.
 
 `[1:], DefaultConfigPath())
 }

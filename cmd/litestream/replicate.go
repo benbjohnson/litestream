@@ -421,12 +421,18 @@ func (c *ReplicateCommand) Run(ctx context.Context) (err error) {
 	// Start MCP server after c.Store is opened so managed-DB checks never race startup.
 	if c.Config.MCPAddr != "" {
 		store := c.Store
+		socketPath := ""
+		if c.Config.Socket.Enabled {
+			socketPath = c.Config.Socket.Path
+		}
 		c.MCP, err = NewMCPWithOptions(ctx, MCPOptions{
 			ConfigPath:                 c.Config.ConfigPath,
 			AuthToken:                  c.Config.MCPAuthToken,
 			AllowUnauthenticatedRemote: c.Config.MCPAllowUnauthenticatedRemote,
 			AllowedRestoreDir:          c.Config.MCPAllowedRestoreDir,
 			PinConfig:                  c.Config.MCPAuthToken != "" || c.Config.MCPAllowUnauthenticatedRemote || !isLoopbackAddr(c.Config.MCPAddr),
+			SocketPath:                 socketPath,
+			AllowDaemonMutations:       c.Config.MCPAllowDaemonMutations,
 			ManagedDBPaths: func() []string {
 				dbs := store.DBs()
 				paths := make([]string, 0, len(dbs))
