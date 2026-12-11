@@ -3713,6 +3713,10 @@ type RestoreOptions struct {
 	// IntegrityCheck specifies the level of integrity checking after restore.
 	// Zero value (IntegrityCheckNone) skips the check for backward compatibility.
 	IntegrityCheck IntegrityCheckMode
+
+	// OnRestored runs once before entering follow mode. It is called for both
+	// full restore and crash-recovery resume paths.
+	OnRestored func() error
 }
 
 // NewRestoreOptions returns a new instance of RestoreOptions with defaults.
