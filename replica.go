@@ -703,7 +703,7 @@ func (r *Replica) CalcRestoreTarget(ctx context.Context, opt RestoreOptions) (up
 	// Skip if it does not contain timestamp.
 	if !opt.Timestamp.IsZero() {
 		if createdAt.IsZero() && updatedAt.IsZero() {
-			return time.Time{}, fmt.Errorf("no backups found")
+			return time.Time{}, fmt.Errorf("no backups found: %w", ErrTxNotAvailable)
 		}
 		if opt.Timestamp.Before(createdAt) || opt.Timestamp.After(updatedAt) {
 			return time.Time{}, fmt.Errorf("timestamp does not exist")

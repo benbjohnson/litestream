@@ -107,6 +107,9 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 		if r, err = c.loadFromURL(ctx, fs.Arg(0), *ifDBNotExists, &opt); errors.Is(err, errSkipDBExists) {
 			slog.Info("database already exists, skipping")
 			return nil
+		} else if *ifReplicaExists && !*dryRun && errors.Is(err, litestream.ErrTxNotAvailable) {
+			slog.Info("no matching backups found")
+			return nil
 		} else if err != nil {
 			return err
 		}
