@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/pierrec/lz4/v4"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/superfly/ltx"
 
 	"github.com/benbjohnson/litestream"
@@ -4267,59 +4268,142 @@ func verifyRestoredDB(t *testing.T, path string) {
 	}
 }
 
-// TestReplica_LTXStats verifies that LTXStats returns correct file counts and sizes from replica.
+// TestReplica_LTXStats verifies that LTXStats returns correct file counts, sizes,
+// and errors from a replica, and that UpdateLTXMetrics resets emptied levels and
+// cleans up series on db.Close.
 func TestReplica_LTXStats(t *testing.T) {
 	db, sqldb := testingutil.MustOpenDBs(t)
-	defer testingutil.MustCloseDBs(t, db, sqldb)
+	defer testingutil.MustCloseSQLDB(t, sqldb)
 
-	// Create table and insert data
+	// Nil client must return an error rather than panic.
+	if _, err := litestream.NewReplica(db).LTXStats(t.Context()); err == nil {
+		t.Fatal("expected error for nil replica client")
+	}
+
+	// Client errors must be propagated.
+	wantErr := errors.New("backend list error")
+	errReplica := litestream.NewReplicaWithClient(db, &mock.ReplicaClient{
+		LTXFilesFunc: func(context.Context, int, ltx.TXID, bool) (ltx.FileIterator, error) {
+			return nil, wantErr
+		},
+	})
+	if _, err := errReplica.LTXStats(t.Context()); !errors.Is(err, wantErr) {
+		t.Fatalf("LTXStats err=%v, want %v", err, wantErr)
+	}
+
+	// Create table and insert data.
 	if _, err := sqldb.Exec(`CREATE TABLE t (x TEXT)`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := sqldb.Exec(`INSERT INTO t (x) VALUES ('test data for replica ltx stats')`); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Sync(context.Background()); err != nil {
+	if err := db.Sync(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 
-	// Create replica with file client
+	// Create replica with file client.
 	c := file.NewReplicaClient(t.TempDir())
 	r := litestream.NewReplicaWithClient(db, c)
 
-	// Initially, replica should have no files
-	stats, err := r.LTXStats(context.Background())
+	// Initially, replica should have no files.
+	stats, err := r.LTXStats(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(stats.ByLevel) != 0 {
-		t.Fatalf("expected 0 levels in replica initially, got %d", len(stats.ByLevel))
+	if stats.TotalFiles != 0 || stats.TotalBytes != 0 || len(stats.ByLevel) != 0 {
+		t.Fatalf("expected empty replica stats initially, got %+v", stats)
 	}
 
-	// Sync to replica
-	if err := r.Sync(context.Background()); err != nil {
+	// Sync to replica.
+	if err := r.Sync(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 
-	// Now replica should have files
-	stats, err = r.LTXStats(context.Background())
+	// Now replica should have files in both totals and ByLevel[0].
+	stats, err = r.LTXStats(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(stats.ByLevel) == 0 {
-		t.Fatal("expected at least 1 level with LTX files in replica after sync")
-	}
-
-	// Verify level 0 has files
 	level0Stats, ok := stats.ByLevel[0]
 	if !ok {
 		t.Fatal("expected level 0 stats to exist in replica")
 	}
-	if level0Stats.Files == 0 {
-		t.Fatal("expected at least 1 file in replica level 0")
+	if level0Stats.Files == 0 || level0Stats.Bytes == 0 {
+		t.Fatalf("expected non-zero level 0 stats, got %+v", level0Stats)
 	}
-	if level0Stats.Bytes == 0 {
-		t.Fatal("expected non-zero bytes in replica level 0")
+	if stats.TotalFiles != level0Stats.Files || stats.TotalBytes != level0Stats.Bytes {
+		t.Fatalf("totals (%d files, %d bytes) did not match level 0 %+v", stats.TotalFiles, stats.TotalBytes, level0Stats)
+	}
+
+	findReplicaGauge := func(metricName, dbPath, replicaType, level string) (float64, bool) {
+		families, err := prometheus.DefaultGatherer.Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, fam := range families {
+			if fam.GetName() != metricName {
+				continue
+			}
+			for _, m := range fam.GetMetric() {
+				matched := 0
+				for _, lp := range m.GetLabel() {
+					switch lp.GetName() {
+					case "db":
+						if lp.GetValue() == dbPath {
+							matched++
+						}
+					case "replica_type":
+						if lp.GetValue() == replicaType {
+							matched++
+						}
+					case "level":
+						if lp.GetValue() == level {
+							matched++
+						}
+					}
+				}
+				if matched == 3 {
+					return m.GetGauge().GetValue(), true
+				}
+			}
+		}
+		return 0, false
+	}
+
+	// UpdateLTXMetrics should publish level 0 gauges and not emit unused levels.
+	r.UpdateLTXMetrics(t.Context())
+	if got, ok := findReplicaGauge("litestream_replica_ltx_files", db.Path(), "file", "0"); !ok || got != float64(level0Stats.Files) {
+		t.Fatalf("litestream_replica_ltx_files=(%v, %v), want (%v, true)", got, ok, float64(level0Stats.Files))
+	}
+	if got, ok := findReplicaGauge("litestream_replica_ltx_bytes", db.Path(), "file", "0"); !ok || got != float64(level0Stats.Bytes) {
+		t.Fatalf("litestream_replica_ltx_bytes=(%v, %v), want (%v, true)", got, ok, float64(level0Stats.Bytes))
+	}
+	if _, ok := findReplicaGauge("litestream_replica_ltx_files", db.Path(), "file", "5"); ok {
+		t.Fatal("expected unused level 5 not to emit a metric series")
+	}
+
+	// Deleting all files in the replica and refreshing metrics must reset level 0 to 0.
+	if err := c.DeleteAll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	r.UpdateLTXMetrics(t.Context())
+	if got, ok := findReplicaGauge("litestream_replica_ltx_files", db.Path(), "file", "0"); !ok || got != 0 {
+		t.Fatalf("after DeleteAll litestream_replica_ltx_files=(%v, %v), want (0, true)", got, ok)
+	}
+	if got, ok := findReplicaGauge("litestream_replica_ltx_bytes", db.Path(), "file", "0"); !ok || got != 0 {
+		t.Fatalf("after DeleteAll litestream_replica_ltx_bytes=(%v, %v), want (0, true)", got, ok)
+	}
+
+	// Closing the DB must delete replica LTX metric series for this DB.
+	if err := db.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := findReplicaGauge("litestream_replica_ltx_files", db.Path(), "file", "0"); ok {
+		t.Fatal("expected litestream_replica_ltx_files series to be deleted on db.Close")
+	}
+	if _, ok := findReplicaGauge("litestream_replica_ltx_bytes", db.Path(), "file", "0"); ok {
+		t.Fatal("expected litestream_replica_ltx_bytes series to be deleted on db.Close")
 	}
 }
 

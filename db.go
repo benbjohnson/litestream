@@ -129,6 +129,8 @@ type DB struct {
 	syncErrorNCounter           prometheus.Counter
 	syncSecondsCounter          prometheus.Counter
 	diskFullGauge               prometheus.Gauge
+	localLTXFilesGauge          prometheus.Gauge
+	localLTXBytesGauge          prometheus.Gauge
 	checkpointNCounterVec       *prometheus.CounterVec
 	checkpointErrorNCounterVec  *prometheus.CounterVec
 	checkpointSecondsCounterVec *prometheus.CounterVec
@@ -417,6 +419,8 @@ func (db *DB) initMetrics() {
 	db.syncErrorNCounter = syncErrorNCounterVec.WithLabelValues(db.path)
 	db.syncSecondsCounter = syncSecondsCounterVec.WithLabelValues(db.path)
 	db.diskFullGauge = diskFullGaugeVec.WithLabelValues(db.path)
+	db.localLTXFilesGauge = localLTXFilesGaugeVec.WithLabelValues(db.path)
+	db.localLTXBytesGauge = localLTXBytesGaugeVec.WithLabelValues(db.path)
 	db.checkpointNCounterVec = checkpointNCounterVec.MustCurryWith(prometheus.Labels{"db": db.path})
 	db.checkpointErrorNCounterVec = checkpointErrorNCounterVec.MustCurryWith(prometheus.Labels{"db": db.path})
 	db.checkpointSecondsCounterVec = checkpointSecondsCounterVec.MustCurryWith(prometheus.Labels{"db": db.path})
@@ -459,6 +463,10 @@ func (db *DB) deleteMetrics() {
 	checkpointNCounterVec.DeletePartialMatch(labels)
 	checkpointErrorNCounterVec.DeletePartialMatch(labels)
 	checkpointSecondsCounterVec.DeletePartialMatch(labels)
+	localLTXFilesGaugeVec.DeletePartialMatch(labels)
+	localLTXBytesGaugeVec.DeletePartialMatch(labels)
+	replicaLTXFilesGaugeVec.DeletePartialMatch(labels)
+	replicaLTXBytesGaugeVec.DeletePartialMatch(labels)
 }
 
 // SetLogger updates the database logger and propagates to subsystems.
@@ -694,13 +702,13 @@ type LTXLevelStats struct {
 }
 
 // LocalLTXStats returns statistics about local LTX files in the metadata directory.
-// Scans the LTX directory and aggregates file counts and sizes.
+// Scans the LTX directory and aggregates file counts and sizes across all levels.
 func (db *DB) LocalLTXStats() (LTXStats, error) {
-	var stats LTXStats
+	stats := LTXStats{ByLevel: make(map[int]LTXLevelStats)}
 
 	ltxDir := db.LTXDir()
 	entries, err := os.ReadDir(ltxDir)
-	if os.IsNotExist(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		return stats, nil
 	} else if err != nil {
 		return stats, fmt.Errorf("read ltx dir: %w", err)
@@ -711,17 +719,21 @@ func (db *DB) LocalLTXStats() (LTXStats, error) {
 			continue
 		}
 
-		// Skip non-numeric directories
-		if _, err := strconv.Atoi(entry.Name()); err != nil {
+		// Skip non-numeric directories.
+		level, err := strconv.Atoi(entry.Name())
+		if err != nil {
 			continue
 		}
 
 		subdir := filepath.Join(ltxDir, entry.Name())
 		files, err := os.ReadDir(subdir)
-		if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
 			continue
+		} else if err != nil {
+			return stats, fmt.Errorf("read ltx level dir %d: %w", level, err)
 		}
 
+		var levelStats LTXLevelStats
 		for _, file := range files {
 			if file.IsDir() {
 				continue
@@ -731,12 +743,20 @@ func (db *DB) LocalLTXStats() (LTXStats, error) {
 			}
 
 			info, err := file.Info()
-			if err != nil {
-				continue
+			if errors.Is(err, os.ErrNotExist) {
+				continue // file removed concurrently by retention
+			} else if err != nil {
+				return stats, fmt.Errorf("stat ltx file %s: %w", file.Name(), err)
 			}
 
-			stats.TotalFiles++
-			stats.TotalBytes += info.Size()
+			levelStats.Files++
+			levelStats.Bytes += info.Size()
+		}
+
+		if levelStats.Files > 0 {
+			stats.ByLevel[level] = levelStats
+			stats.TotalFiles += levelStats.Files
+			stats.TotalBytes += levelStats.Bytes
 		}
 	}
 
@@ -751,8 +771,8 @@ func (db *DB) updateLocalLTXMetrics() {
 		return
 	}
 
-	localLTXFilesGaugeVec.WithLabelValues(db.path).Set(float64(stats.TotalFiles))
-	localLTXBytesGaugeVec.WithLabelValues(db.path).Set(float64(stats.TotalBytes))
+	db.localLTXFilesGauge.Set(float64(stats.TotalFiles))
+	db.localLTXBytesGauge.Set(float64(stats.TotalBytes))
 }
 
 // MaxLTX returns the last LTX file written to level 0.
@@ -3882,17 +3902,6 @@ var (
 		Name: "litestream_local_ltx_bytes",
 		Help: "Total size of LTX files in local metadata directory",
 	}, []string{"db"})
-
-	// Replica LTX file metrics
-	replicaLTXFilesGaugeVec = promauto.NewGaugeVec(prometheus.GaugeOpts{
-		Name: "litestream_replica_ltx_files",
-		Help: "Number of LTX files by compaction level (replica)",
-	}, []string{"db", "replica_type", "level"})
-
-	replicaLTXBytesGaugeVec = promauto.NewGaugeVec(prometheus.GaugeOpts{
-		Name: "litestream_replica_ltx_bytes",
-		Help: "Size of LTX files by compaction level (replica)",
-	}, []string{"db", "replica_type", "level"})
 )
 
 func (db *DB) newEncoder(w io.Writer) (*ltx.Encoder, error) {

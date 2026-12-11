@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/superfly/ltx"
 
 	"github.com/benbjohnson/litestream"
@@ -2158,12 +2159,13 @@ func TestDB_Monitor_LogsContextErrorFromReplicaClient(t *testing.T) {
 	}
 }
 
-// TestDB_LocalLTXStats verifies that LocalLTXStats returns correct file counts and sizes.
+// TestDB_LocalLTXStats verifies that LocalLTXStats returns correct file counts and sizes
+// and updates/cleans up the local LTX Prometheus metrics.
 func TestDB_LocalLTXStats(t *testing.T) {
 	db, sqldb := testingutil.MustOpenDBs(t)
-	defer testingutil.MustCloseDBs(t, db, sqldb)
+	defer testingutil.MustCloseSQLDB(t, sqldb)
 
-	// Initially, no LTX files should exist
+	// Initially, no LTX files should exist.
 	stats, err := db.LocalLTXStats()
 	if err != nil {
 		t.Fatal(err)
@@ -2174,8 +2176,11 @@ func TestDB_LocalLTXStats(t *testing.T) {
 	if stats.TotalBytes != 0 {
 		t.Fatalf("expected 0 bytes initially, got %d", stats.TotalBytes)
 	}
+	if len(stats.ByLevel) != 0 {
+		t.Fatalf("expected 0 levels initially, got %d", len(stats.ByLevel))
+	}
 
-	// Create table and insert data to generate LTX files
+	// Create table and insert data to generate LTX files.
 	if _, err := sqldb.Exec(`CREATE TABLE t (x TEXT)`); err != nil {
 		t.Fatal(err)
 	}
@@ -2186,7 +2191,7 @@ func TestDB_LocalLTXStats(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Now we should have LTX files
+	// Now we should have LTX files in both totals and ByLevel.
 	stats, err = db.LocalLTXStats()
 	if err != nil {
 		t.Fatal(err)
@@ -2196,5 +2201,50 @@ func TestDB_LocalLTXStats(t *testing.T) {
 	}
 	if stats.TotalBytes == 0 {
 		t.Fatal("expected non-zero bytes after sync")
+	}
+	level0Stats, ok := stats.ByLevel[0]
+	if !ok {
+		t.Fatal("expected level 0 stats to exist locally")
+	}
+	if level0Stats.Files != stats.TotalFiles || level0Stats.Bytes != stats.TotalBytes {
+		t.Fatalf("level 0 stats %+v did not match totals (%d files, %d bytes)", level0Stats, stats.TotalFiles, stats.TotalBytes)
+	}
+
+	findGauge := func(metricName, dbPath string) (float64, bool) {
+		families, err := prometheus.DefaultGatherer.Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, fam := range families {
+			if fam.GetName() != metricName {
+				continue
+			}
+			for _, m := range fam.GetMetric() {
+				for _, lp := range m.GetLabel() {
+					if lp.GetName() == "db" && lp.GetValue() == dbPath {
+						return m.GetGauge().GetValue(), true
+					}
+				}
+			}
+		}
+		return 0, false
+	}
+
+	if got, ok := findGauge("litestream_local_ltx_files", db.Path()); !ok || got != float64(stats.TotalFiles) {
+		t.Fatalf("litestream_local_ltx_files=(%v, %v), want (%v, true)", got, ok, float64(stats.TotalFiles))
+	}
+	if got, ok := findGauge("litestream_local_ltx_bytes", db.Path()); !ok || got != float64(stats.TotalBytes) {
+		t.Fatalf("litestream_local_ltx_bytes=(%v, %v), want (%v, true)", got, ok, float64(stats.TotalBytes))
+	}
+
+	// Closing the DB must delete the per-DB local LTX metric series.
+	if err := db.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := findGauge("litestream_local_ltx_files", db.Path()); ok {
+		t.Fatal("expected litestream_local_ltx_files series to be deleted on db.Close")
+	}
+	if _, ok := findGauge("litestream_local_ltx_bytes", db.Path()); ok {
+		t.Fatal("expected litestream_local_ltx_bytes series to be deleted on db.Close")
 	}
 }
