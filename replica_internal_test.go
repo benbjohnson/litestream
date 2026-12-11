@@ -2206,3 +2206,64 @@ func TestReplica_CalcPosSnapshotWarnsOnce(t *testing.T) {
 		}
 	}
 }
+
+func TestReplica_CalcPosPeriodicSnapshotDoesNotSkipIncrements(t *testing.T) {
+	t.Run("EmptyL0ReturnsBaseTXID1", func(t *testing.T) {
+		client := &followTestReplicaClient{}
+		client.LTXFilesFunc = func(_ context.Context, level int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
+			if level == SnapshotLevel {
+				return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{{Level: SnapshotLevel, MinTXID: 1, MaxTXID: 5}}), nil
+			}
+			return ltx.NewFileInfoSliceIterator(nil), nil
+		}
+
+		r := NewReplicaWithClient(nil, client)
+		pos, l0Files, err := r.calcPos(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pos.TXID != 1 {
+			t.Fatalf("pos=%s, want 1 (periodic L9 snapshot must not skip increments 2..5)", pos.TXID)
+		}
+		if len(l0Files) != 0 {
+			t.Fatalf("l0Files=%v, want empty", l0Files)
+		}
+	})
+
+	t.Run("LocalTX2StillHealedDespitePeriodicL9Snapshot", func(t *testing.T) {
+		db := NewDB(filepath.Join(t.TempDir(), "test.db"))
+		if err := os.MkdirAll(db.LTXLevelDir(0), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(db.LTXPath(0, 2, 2), []byte("stub"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		client := &followTestReplicaClient{}
+		client.LTXFilesFunc = func(_ context.Context, level int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
+			switch level {
+			case 0:
+				return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{
+					{Level: 0, MinTXID: 3, MaxTXID: 3},
+					{Level: 0, MinTXID: 4, MaxTXID: 4},
+				}), nil
+			case SnapshotLevel:
+				return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{{Level: SnapshotLevel, MinTXID: 1, MaxTXID: 5}}), nil
+			default:
+				return ltx.NewFileInfoSliceIterator(nil), nil
+			}
+		}
+
+		r := NewReplicaWithClient(db, client)
+		pos, l0Files, err := r.calcPos(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pos.TXID != 1 {
+			t.Fatalf("pos=%s, want 1", pos.TXID)
+		}
+		if len(l0Files) != 2 || l0Files[0].MinTXID != 3 || l0Files[1].MinTXID != 4 {
+			t.Fatalf("l0Files=%v, want [3, 4]", l0Files)
+		}
+	})
+}
