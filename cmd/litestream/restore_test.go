@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -650,7 +652,7 @@ func TestRestoreCommand_Exec_SignalForwarding(t *testing.T) {
 	startMarker := filepath.Join(workDir, "started")
 	stopMarker := filepath.Join(workDir, "stopped")
 	scriptPath := filepath.Join(workDir, "trap.sh")
-	script := fmt.Sprintf("#!/bin/sh\ntouch %q\ntrap 'touch %q; exit 0' INT TERM\nwhile true; do\n  sleep 1\ndone\n", startMarker, stopMarker)
+	script := fmt.Sprintf("#!/bin/sh\ntrap 'touch %q; exit 0' INT TERM\ntouch %q\nwhile true; do\n  sleep 1\ndone\n", stopMarker, startMarker)
 	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -845,8 +847,9 @@ func TestRestoreCommand_Exec_SecondSignalForcesShutdown(t *testing.T) {
 	replicaURL, workDir := createRestoreExecFixture(t)
 	outputPath := filepath.Join(workDir, "follower.db")
 	startMarker := filepath.Join(workDir, "started")
+	firstSigMarker := filepath.Join(workDir, "first-signal")
 	scriptPath := filepath.Join(workDir, "ignore.sh")
-	script := fmt.Sprintf("#!/bin/sh\ntouch %q\ntrap '' INT TERM\nwhile true; do\n  sleep 1\ndone\n", startMarker)
+	script := fmt.Sprintf("#!/bin/sh\ntrap 'touch %q' INT TERM\ntouch %q\nwhile true; do\n  sleep 1\ndone\n", firstSigMarker, startMarker)
 	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -872,7 +875,22 @@ func TestRestoreCommand_Exec_SecondSignalForcesShutdown(t *testing.T) {
 	}
 
 	sigCh <- syscall.SIGINT
-	time.Sleep(50 * time.Millisecond)
+	sigDeadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(sigDeadline) {
+		if _, err := os.Stat(firstSigMarker); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Stat(firstSigMarker); err != nil {
+		t.Fatalf("child did not observe first signal: %v", err)
+	}
+	select {
+	case err := <-errCh:
+		t.Fatalf("restore command exited prematurely after first signal: %v", err)
+	default:
+	}
+
 	sigCh <- syscall.SIGINT
 
 	select {
@@ -1134,6 +1152,198 @@ func TestRestoreCommand_Exec_NotStartedOnResumeNonEmptyWAL(t *testing.T) {
 	}
 	if _, statErr := os.Stat(markerPath); !os.IsNotExist(statErr) {
 		t.Fatalf("exec command should not have started when follow validation fails, stat err=%v", statErr)
+	}
+}
+
+func TestRestoreCommand_Exec_MixedCancelAndRestoreErrors(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires shell")
+	}
+
+	tests := []struct {
+		name    string
+		makeErr func(ctxErr error) (error, error)
+	}{
+		{
+			name: "JoinedCloseError",
+			makeErr: func(ctxErr error) (error, error) {
+				closeErr := errors.New("injected iterator close failure")
+				return errors.Join(ctxErr, closeErr), closeErr
+			},
+		},
+		{
+			name: "JoinedTXIDWriteError",
+			makeErr: func(ctxErr error) (error, error) {
+				txidErr := errors.New("injected txid write failure")
+				return errors.Join(
+					fmt.Errorf("follow: apply updates: %w", ctxErr),
+					fmt.Errorf("write txid file: %w", txidErr),
+				), txidErr
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			replicaURL, workDir := createRestoreExecFixture(t)
+			outputPath := filepath.Join(workDir, "follower.db")
+			scriptPath := filepath.Join(workDir, "exit0.sh")
+			if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			var wantErr error
+			cmd := &RestoreCommand{
+				restoreFn: func(ctx context.Context, _ *litestream.Replica, opt litestream.RestoreOptions) error {
+					if err := opt.OnRestored(); err != nil {
+						return err
+					}
+					<-ctx.Done()
+					var joined error
+					joined, wantErr = tt.makeErr(ctx.Err())
+					return joined
+				},
+			}
+
+			execArg := fmt.Sprintf("sh %q", scriptPath)
+			err := cmd.Run(context.Background(), []string{"-exec", execArg, "-o", outputPath, replicaURL})
+			if !errors.Is(err, wantErr) {
+				t.Fatalf("expected %v, got %v", wantErr, err)
+			}
+		})
+	}
+}
+
+func TestRestoreCommand_Exec_UnrelatedSignalAfterInterrupt(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires shell signal handling")
+	}
+
+	replicaURL, workDir := createRestoreExecFixture(t)
+	outputPath := filepath.Join(workDir, "follower.db")
+	startMarker := filepath.Join(workDir, "started")
+	scriptPath := filepath.Join(workDir, "hup-on-term.sh")
+	script := fmt.Sprintf("#!/bin/sh\ntrap 'kill -HUP $$' TERM\ntouch %q\nwhile true; do\n  sleep 1\ndone\n", startMarker)
+	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sigCh := make(chan os.Signal, 1)
+	cmd := &RestoreCommand{
+		signalChanFn: func() <-chan os.Signal { return sigCh },
+	}
+	execArg := fmt.Sprintf("sh %q", scriptPath)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- cmd.Run(context.Background(), []string{"-exec", execArg, "-o", outputPath, replicaURL})
+	}()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(startMarker); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Stat(startMarker); err != nil {
+		t.Fatalf("exec command did not start: %v", err)
+	}
+
+	sigCh <- syscall.SIGTERM
+
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("expected error for unrelated SIGHUP termination after SIGTERM")
+		}
+		if !strings.Contains(err.Error(), "hangup") {
+			t.Fatalf("expected hangup signal error, got %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("restore command did not exit after child SIGHUP")
+	}
+}
+
+func TestRestoreCommand_Exec_InterruptDuringURLDiscovery(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires unix signals")
+	}
+
+	reqStarted := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case reqStarted <- struct{}{}:
+		default:
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	t.Setenv("AWS_ACCESS_KEY_ID", "test")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
+	t.Setenv("AWS_REGION", "us-east-1")
+
+	outputPath := filepath.Join(t.TempDir(), "follower.db")
+	sigCh := make(chan os.Signal, 1)
+	cmd := &RestoreCommand{
+		signalChanFn: func() <-chan os.Signal { return sigCh },
+	}
+
+	replicaURL := fmt.Sprintf("s3://test-bucket/prefix?endpoint=%s&forcePathStyle=true&region=us-east-1", srv.URL)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- cmd.Run(context.Background(), []string{"-exec", "true", "-o", outputPath, replicaURL})
+	}()
+
+	select {
+	case <-reqStarted:
+	case err := <-errCh:
+		t.Fatalf("restore command exited before S3 discovery request: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for S3 discovery request")
+	}
+
+	sigCh <- syscall.SIGTERM
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("expected nil error on interrupt during URL discovery, got %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("restore command did not exit after SIGTERM during URL discovery")
+	}
+}
+
+func TestRestoreCommand_Exec_JSONOutputValid(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires shell")
+	}
+
+	replicaURL, workDir := createRestoreExecFixture(t)
+	outputPath := filepath.Join(workDir, "follower.db")
+	scriptPath := filepath.Join(workDir, "echo.sh")
+	if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\necho hello\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	output := captureLTXCommandStdout(t, func() {
+		cmd := &RestoreCommand{}
+		execArg := fmt.Sprintf("sh %q", scriptPath)
+		if err := cmd.Run(context.Background(), []string{"-json", "-exec", execArg, "-o", outputPath, replicaURL}); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	var got RestoreResult
+	if err := json.Unmarshal([]byte(output), &got); err != nil {
+		t.Fatalf("stdout is not valid JSON: %v\nstdout=%q", err, output)
+	}
+	if got.DBPath != outputPath {
+		t.Fatalf("DBPath=%q, want %q", got.DBPath, outputPath)
+	}
+	if got.Replica != "file" {
+		t.Fatalf("Replica=%q, want %q", got.Replica, "file")
 	}
 }
 

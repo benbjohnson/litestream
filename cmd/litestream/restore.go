@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"strings"
 	"sync"
 	"text/tabwriter"
 	"time"
@@ -112,12 +111,14 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 	}
 
 	var (
-		cancel   context.CancelFunc
-		waitDone chan struct{}
-		execErr  error
-		cmd      *exec.Cmd
-		signaled bool
-		mu       sync.Mutex
+		cancel           context.CancelFunc
+		waitDone         chan struct{}
+		execErr          error
+		cmd              *exec.Cmd
+		signaled         bool
+		forwardedSignals []os.Signal
+		forcedShutdown   bool
+		mu               sync.Mutex
 	)
 
 	if opt.Follow {
@@ -141,7 +142,13 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 					mu.Lock()
 					signaled = true
 					c := cmd
+					if c != nil && c.Process != nil {
+						forwardedSignals = append(forwardedSignals, sig)
+					}
 					if c == nil || signalCount > 1 {
+						if c != nil {
+							forcedShutdown = true
+						}
 						cancel()
 					}
 					mu.Unlock()
@@ -167,7 +174,7 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 			}
 			c := exec.CommandContext(ctx, execArgs[0], execArgs[1:]...)
 			c.Env = os.Environ()
-			c.Stdout = os.Stdout
+			c.Stdout = logOutput
 			c.Stderr = os.Stderr
 			if err := c.Start(); err != nil {
 				mu.Unlock()
@@ -201,6 +208,12 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 			slog.Info("database already exists, skipping")
 			return nil
 		} else if err != nil {
+			mu.Lock()
+			s := signaled
+			mu.Unlock()
+			if s && isOnlyCanceledError(err) {
+				return nil
+			}
 			return err
 		}
 	} else {
@@ -266,25 +279,36 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 		mu.Lock()
 		e := execErr
 		s := signaled
+		forwarded := append([]os.Signal(nil), forwardedSignals...)
+		forced := forcedShutdown
 		mu.Unlock()
 
-		if err != nil && !errors.Is(err, context.Canceled) {
+		onlyCanceled := isOnlyCanceledError(err)
+		if err != nil && !onlyCanceled {
 			return err
 		}
 
 		if e != nil {
-			if s && isSignalExitError(e) {
+			if isExpectedExecSignalExit(e, forwarded, forced) {
 				return nil
 			}
 			return e
 		}
 
-		if errors.Is(err, context.Canceled) && (s || ch != nil) {
+		if onlyCanceled && (s || ch != nil) {
 			return nil
 		}
 	}
 
 	if err != nil {
+		if opt.Follow {
+			mu.Lock()
+			s := signaled
+			mu.Unlock()
+			if s && isOnlyCanceledError(err) {
+				return nil
+			}
+		}
 		return err
 	}
 	if *jsonOutput {
@@ -449,15 +473,38 @@ func (c *RestoreCommand) prepareOutputPath(path string, force bool) error {
 	return nil
 }
 
-func isSignalExitError(err error) bool {
-	if err == nil {
+func isExpectedExecSignalExit(err error, forwarded []os.Signal, forced bool) bool {
+	exitErr, ok := errors.AsType[*exec.ExitError](err)
+	if !ok {
 		return false
 	}
-	if strings.HasPrefix(err.Error(), "signal:") {
-		return true
+	return matchesExpectedExecSignal(exitErr, forwarded, forced)
+}
+
+// isOnlyCanceledError reports whether every leaf in err matches context.Canceled.
+// Unlike errors.Is, this does not match when cancellation is joined with a real
+// cleanup, unlock, or TXID-write failure.
+func isOnlyCanceledError(err error) bool {
+	for err != nil {
+		switch wrapped := err.(type) {
+		case interface{ Unwrap() []error }:
+			causes := wrapped.Unwrap()
+			if len(causes) == 0 {
+				return false
+			}
+			for _, cause := range causes {
+				if !isOnlyCanceledError(cause) {
+					return false
+				}
+			}
+			return true
+		case interface{ Unwrap() error }:
+			err = wrapped.Unwrap()
+		default:
+			return errors.Is(err, context.Canceled)
+		}
 	}
-	exitErr, ok := errors.AsType[*exec.ExitError](err)
-	return ok && exitErr.ExitCode() == -1
+	return false
 }
 
 // loadFromURL creates a replica & updates the restore options from a replica URL.
