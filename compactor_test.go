@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -519,6 +520,245 @@ func TestCompactor_Compact(t *testing.T) {
 			t.Fatalf("TXID range=%d-%d, want 1-9", info.MinTXID, info.MaxTXID)
 		}
 	})
+}
+
+// A backlog larger than the replica's handle limit must drain in one Compact call (#1467).
+func TestCompactor_Compact_MaxSourceFiles(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		sourceMax  int
+		skipTXID   int
+		maxSources *int
+		local      bool
+		growEach   int // sources added after each destination write, up to TXID 100
+		wantRanges [][2]int
+		wantPeak   int
+		sources    [][2]int // explicit source ranges; overrides sourceMax
+	}{
+		{name: "Default", sourceMax: 300, wantRanges: [][2]int{{1, 128}, {129, 256}, {257, 300}}, wantPeak: 128},
+		{name: "ExactlyCap", sourceMax: 4, maxSources: new(4), wantRanges: [][2]int{{1, 4}}, wantPeak: 4},
+		{name: "OneOverCap", sourceMax: 5, maxSources: new(4), wantRanges: [][2]int{{1, 4}, {5, 5}}, wantPeak: 4},
+		{name: "NoLimit", sourceMax: 10, maxSources: new(0), wantRanges: [][2]int{{1, 10}}, wantPeak: 10},
+		{name: "LocalOpener", sourceMax: 10, maxSources: new(4), local: true, wantRanges: [][2]int{{1, 4}, {5, 8}, {9, 10}}, wantPeak: 4},
+		{name: "GapAfterCap", sourceMax: 8, skipTXID: 6, maxSources: new(4), wantRanges: [][2]int{{1, 4}, {5, 5}}, wantPeak: 4},
+		{name: "OverlapAtCap", sources: [][2]int{{1, 5}, {3, 7}, {8, 9}}, maxSources: new(1), wantRanges: [][2]int{{1, 7}, {8, 9}}, wantPeak: 2},
+		{name: "GapAtCap", sources: [][2]int{{1, 1}, {2, 2}, {4, 4}}, maxSources: new(2), wantRanges: [][2]int{{1, 2}}, wantPeak: 2},
+		{name: "SourcesArriveDuringCompact", sourceMax: 10, maxSources: new(4), growEach: 5, wantRanges: [][2]int{{1, 4}, {5, 8}, {9, 12}, {13, 16}}, wantPeak: 4},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			client := &handleLimitedClient{ReplicaClient: file.NewReplicaClient(t.TempDir()), limit: 200}
+			c := litestream.NewCompactor(client, slog.Default())
+			dstLevel := 2
+			if tt.local {
+				dstLevel = 1
+				c = litestream.NewCompactor(client.ReplicaClient, slog.Default())
+				c.LocalFileOpener = func(level int, minTXID, maxTXID ltx.TXID) (io.ReadCloser, error) {
+					return client.OpenLTXFile(ctx, level, minTXID, maxTXID, 0, 0)
+				}
+			}
+			if tt.maxSources != nil {
+				c.MaxSourceFiles = *tt.maxSources
+			}
+			for _, r := range tt.sources {
+				createTestLTXFile(t, client, dstLevel-1, ltx.TXID(r[0]), ltx.TXID(r[1]))
+			}
+			for i := 1; i <= tt.sourceMax; i++ {
+				if i == tt.skipTXID {
+					continue
+				}
+				createTestLTXFile(t, client, dstLevel-1, ltx.TXID(i), ltx.TXID(i))
+			}
+
+			if tt.growEach > 0 {
+				next := ltx.TXID(tt.sourceMax + 1)
+				client.onWrite = func() {
+					for i := 0; i < tt.growEach && next <= 100; i++ {
+						createTestLTXFile(t, client.ReplicaClient, dstLevel-1, next, next)
+						next++
+					}
+				}
+			}
+
+			info, err := c.Compact(ctx, dstLevel)
+			if err != nil {
+				t.Fatal(err)
+			}
+			itr, err := client.LTXFiles(ctx, dstLevel, 0, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ranges [][2]int
+			for itr.Next() {
+				item := itr.Item()
+				ranges = append(ranges, [2]int{int(item.MinTXID), int(item.MaxTXID)})
+			}
+			if err := itr.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(ranges, tt.wantRanges) {
+				t.Fatalf("L%d ranges = %v, want %v", dstLevel, ranges, tt.wantRanges)
+			}
+			if want := tt.wantRanges[len(tt.wantRanges)-1]; info == nil || info.Level != dstLevel || int(info.MinTXID) != want[0] || int(info.MaxTXID) != want[1] {
+				t.Errorf("returned file = %+v, want L%d %v", info, dstLevel, want)
+			}
+			if client.peak != tt.wantPeak || client.open != 0 {
+				t.Errorf("peak = %d, open after Compact = %d, want %d and 0", client.peak, client.open, tt.wantPeak)
+			}
+		})
+	}
+}
+
+type handleLimitedClient struct {
+	litestream.ReplicaClient
+	limit   int
+	open    int
+	peak    int
+	onWrite func()
+}
+
+func (c *handleLimitedClient) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+	if c.open >= c.limit {
+		return nil, fmt.Errorf("open handle limit of %d reached", c.limit)
+	}
+	r, err := c.ReplicaClient.OpenLTXFile(ctx, level, minTXID, maxTXID, offset, size)
+	if err != nil {
+		return nil, err
+	}
+	c.open++
+	c.peak = max(c.peak, c.open)
+	return &countedLTXReader{ReadCloser: r, client: c}, nil
+}
+
+func (c *handleLimitedClient) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+	info, err := c.ReplicaClient.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
+	if err == nil && c.onWrite != nil {
+		c.onWrite()
+	}
+	return info, err
+}
+
+type countedLTXReader struct {
+	io.ReadCloser
+	client *handleLimitedClient
+}
+
+func (r *countedLTXReader) Close() error {
+	r.client.open--
+	return r.ReadCloser.Close()
+}
+
+func TestCompactor_Compact_MaxSourceFiles_PartialFailure(t *testing.T) {
+	openErr := errors.New("injected second-batch open failure")
+	writeErr := errors.New("injected second-batch write failure")
+	closeErr := errors.New("injected input close failure")
+
+	for _, tt := range []struct {
+		name       string
+		failOpenAt ltx.TXID
+		failWrite  ltx.TXID
+		failClose  ltx.TXID
+		wantErr    error
+		wantInfo   [2]int
+		wantRanges [][2]int
+	}{
+		{
+			name:       "SecondBatchOpenError",
+			failOpenAt: 5,
+			wantErr:    openErr,
+			wantInfo:   [2]int{1, 4},
+			wantRanges: [][2]int{{1, 4}},
+		},
+		{
+			name:       "SecondBatchWriteError",
+			failWrite:  5,
+			wantErr:    writeErr,
+			wantInfo:   [2]int{1, 4},
+			wantRanges: [][2]int{{1, 4}},
+		},
+		{
+			name:       "FirstBatchCloseError",
+			failClose:  4,
+			wantErr:    closeErr,
+			wantInfo:   [2]int{1, 4},
+			wantRanges: [][2]int{{1, 4}},
+		},
+		{
+			name:       "SecondBatchCloseError",
+			failClose:  8,
+			wantErr:    closeErr,
+			wantInfo:   [2]int{5, 8},
+			wantRanges: [][2]int{{1, 4}, {5, 8}},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			base := file.NewReplicaClient(t.TempDir())
+			for i := ltx.TXID(1); i <= 10; i++ {
+				createTestLTXFile(t, base, 0, i, i)
+			}
+
+			client := &mock.ReplicaClient{
+				LTXFilesFunc: base.LTXFiles,
+				OpenLTXFileFunc: func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+					if tt.failOpenAt != 0 && level == 0 && minTXID == tt.failOpenAt {
+						return nil, openErr
+					}
+					r, err := base.OpenLTXFile(ctx, level, minTXID, maxTXID, offset, size)
+					if err != nil {
+						return nil, err
+					}
+					if tt.failClose != 0 && level == 0 && minTXID == tt.failClose {
+						return &failingCloseReader{ReadCloser: r, err: closeErr}, nil
+					}
+					return r, nil
+				},
+				WriteLTXFileFunc: func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+					if tt.failWrite != 0 && level == 1 && minTXID == tt.failWrite {
+						return nil, writeErr
+					}
+					return base.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
+				},
+			}
+
+			c := litestream.NewCompactor(client, slog.Default())
+			c.MaxSourceFiles = 4
+
+			info, err := c.Compact(ctx, 1)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("Compact() error = %v, want %v", err, tt.wantErr)
+			}
+			if info == nil || info.Level != 1 || int(info.MinTXID) != tt.wantInfo[0] || int(info.MaxTXID) != tt.wantInfo[1] {
+				t.Fatalf("Compact() info = %+v, want L1 %v", info, tt.wantInfo)
+			}
+
+			itr, err := base.LTXFiles(ctx, 1, 0, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ranges [][2]int
+			for itr.Next() {
+				item := itr.Item()
+				ranges = append(ranges, [2]int{int(item.MinTXID), int(item.MaxTXID)})
+			}
+			if err := itr.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(ranges, tt.wantRanges) {
+				t.Fatalf("L1 ranges = %v, want %v", ranges, tt.wantRanges)
+			}
+		})
+	}
+}
+
+type failingCloseReader struct {
+	io.ReadCloser
+	err error
+}
+
+func (r *failingCloseReader) Close() error {
+	_ = r.ReadCloser.Close()
+	return r.err
 }
 
 func TestCompactor_CompactChecksumModes(t *testing.T) {
@@ -1410,7 +1650,7 @@ func (s *leakCheckStream) isClosed() bool {
 func countCompactorPipeWriters() int {
 	buf := make([]byte, 2<<20)
 	n := runtime.Stack(buf, true)
-	return strings.Count(string(buf[:n]), "github.com/benbjohnson/litestream.(*Compactor).Compact.func")
+	return strings.Count(string(buf[:n]), "github.com/benbjohnson/litestream.(*Compactor).compactBatch.func")
 }
 
 func TestCompactor_CompactJoinsProducerOnWriteError(t *testing.T) {

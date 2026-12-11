@@ -364,6 +364,7 @@ type ReplicaClient interface {
 ```go
 type Compactor struct {
     client           ReplicaClient
+    MaxSourceFiles   int   // Default: 128. Target sources per output file (soft for overlapping L1+ inputs); Compact writes several files for a larger backlog
     VerifyCompaction bool  // Post-compaction TXID consistency check
     RetentionEnabled bool  // Default: true. Controls active file deletion
 
