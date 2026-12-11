@@ -470,8 +470,6 @@ func (db *DB) deleteMetrics() {
 	checkpointSecondsCounterVec.DeletePartialMatch(labels)
 	localLTXFilesGaugeVec.DeletePartialMatch(labels)
 	localLTXBytesGaugeVec.DeletePartialMatch(labels)
-	replicaLTXFilesGaugeVec.DeletePartialMatch(labels)
-	replicaLTXBytesGaugeVec.DeletePartialMatch(labels)
 }
 
 // publishMetrics runs fn while holding dbMetricOwners if this DB's metrics are
@@ -3931,12 +3929,12 @@ var (
 	}, []string{"db"})
 	// Local LTX file metrics
 	localLTXFilesGaugeVec = promauto.NewGaugeVec(prometheus.GaugeOpts{
-		Name: "litestream_local_ltx_files",
+		Name: "litestream_ltx_files",
 		Help: "Total number of LTX files in local metadata directory",
 	}, []string{"db"})
 
 	localLTXBytesGaugeVec = promauto.NewGaugeVec(prometheus.GaugeOpts{
-		Name: "litestream_local_ltx_bytes",
+		Name: "litestream_ltx_bytes",
 		Help: "Total size of LTX files in local metadata directory",
 	}, []string{"db"})
 )

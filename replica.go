@@ -16,14 +16,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/superfly/ltx"
 	"golang.org/x/sync/semaphore"
 
@@ -32,10 +29,8 @@ import (
 
 // Default replica settings.
 const (
-	DefaultSyncInterval       = 1 * time.Second
-	DefaultMaxSyncLTXFiles    = 256
-	DefaultLTXMetricsInterval = 1 * time.Minute
-	DefaultLTXMetricsTimeout  = 30 * time.Second
+	DefaultSyncInterval    = 1 * time.Second
+	DefaultMaxSyncLTXFiles = 256
 )
 
 var errReplicaWaitForData = errors.New("no position, waiting for data")
@@ -47,9 +42,8 @@ type Replica struct {
 	db                  *DB
 	snapshotTransitions snapshotTransitionLog
 
-	mu              sync.RWMutex
-	pos             ltx.Pos                 // current replicated position
-	ltxMetricLevels [SnapshotLevel + 1]bool // levels that have emitted replica LTX metrics
+	mu  sync.RWMutex
+	pos ltx.Pos // current replicated position
 
 	syncSem       *semaphore.Weighted
 	syncWaiters   atomic.Int64   // diagnostic instrumentation: goroutines queued on syncSem
@@ -59,23 +53,14 @@ type Replica struct {
 	muf sync.Mutex
 	f   *os.File // long-running file descriptor to avoid non-OFD lock issues
 
-	wg            sync.WaitGroup
-	cancel        func()
-	metricsNotify chan struct{}
+	wg     sync.WaitGroup
+	cancel func()
 
 	// Client used to connect to the remote replica.
 	Client ReplicaClient
 
 	// Time between syncs with the shadow WAL.
 	SyncInterval time.Duration
-
-	// Minimum time between replica LTX file metric refreshes during monitoring.
-	// Set to zero to disable periodic replica LTX metric collection.
-	LTXMetricsInterval time.Duration
-
-	// Maximum time allowed for a single periodic replica LTX metrics refresh.
-	// Set to zero for no per-refresh timeout beyond context cancellation.
-	LTXMetricsTimeout time.Duration
 
 	// Maximum L0 files to upload in a single monitor sync batch.
 	// Set to zero to process all pending L0 files in one batch.
@@ -94,16 +79,13 @@ type Replica struct {
 
 func NewReplica(db *DB) *Replica {
 	r := &Replica{
-		db:            db,
-		syncSem:       semaphore.NewWeighted(1),
-		cancel:        func() {},
-		metricsNotify: make(chan struct{}, 1),
+		db:      db,
+		syncSem: semaphore.NewWeighted(1),
+		cancel:  func() {},
 
-		SyncInterval:       DefaultSyncInterval,
-		LTXMetricsInterval: DefaultLTXMetricsInterval,
-		LTXMetricsTimeout:  DefaultLTXMetricsTimeout,
-		MaxSyncLTXFiles:    DefaultMaxSyncLTXFiles,
-		MonitorEnabled:     true,
+		SyncInterval:    DefaultSyncInterval,
+		MaxSyncLTXFiles: DefaultMaxSyncLTXFiles,
+		MonitorEnabled:  true,
 	}
 
 	return r
@@ -137,25 +119,11 @@ func (r *Replica) Start(ctx context.Context) error {
 	// Stop previous replication.
 	r.Stop(false)
 
-	// Drain any stale metrics signal from a prior lifecycle before restarting.
-	if r.metricsNotify != nil {
-		select {
-		case <-r.metricsNotify:
-		default:
-		}
-	}
-
 	// Wrap context with cancelation.
 	ctx, r.cancel = context.WithCancel(ctx)
 
 	// Start goroutine to replicate data.
 	r.wg.Go(func() { r.monitor(ctx) })
-
-	// Start background goroutine to refresh replica LTX metrics without
-	// blocking WAL uploads or heartbeat updates.
-	if r.LTXMetricsInterval > 0 {
-		r.wg.Go(func() { r.monitorLTXMetrics(ctx) })
-	}
 
 	return nil
 }
@@ -450,122 +418,6 @@ func (r *Replica) MaxLTXFileInfo(ctx context.Context, level int) (info ltx.FileI
 	return info, errors.Join(itr.Err(), itr.Close())
 }
 
-// LTXStats returns statistics about LTX files in the replica.
-// Iterates through all compaction levels (0 through SnapshotLevel) and aggregates
-// file counts and sizes using the existing LTXFiles iterator.
-func (r *Replica) LTXStats(ctx context.Context) (LTXStats, error) {
-	stats := LTXStats{ByLevel: make(map[int]LTXLevelStats)}
-	if r.Client == nil {
-		return stats, fmt.Errorf("replica client required")
-	}
-
-	// Iterate through all possible levels including snapshot level.
-	for level := range SnapshotLevel + 1 {
-		if err := ctx.Err(); err != nil {
-			return stats, context.Cause(ctx)
-		}
-
-		itr, err := r.Client.LTXFiles(ctx, level, 0, false)
-		if err != nil {
-			return stats, fmt.Errorf("list ltx files for level %d: %w", level, err)
-		}
-
-		var levelStats LTXLevelStats
-		for itr.Next() {
-			item := itr.Item()
-			levelStats.Files++
-			levelStats.Bytes += item.Size
-		}
-		if err := errors.Join(itr.Err(), itr.Close()); err != nil {
-			return stats, fmt.Errorf("iterate ltx files for level %d: %w", level, err)
-		}
-
-		if levelStats.Files > 0 {
-			stats.ByLevel[level] = levelStats
-			stats.TotalFiles += levelStats.Files
-			stats.TotalBytes += levelStats.Bytes
-		}
-	}
-
-	return stats, nil
-}
-
-// UpdateLTXMetrics updates Prometheus metrics for replica LTX files.
-func (r *Replica) UpdateLTXMetrics(ctx context.Context) {
-	if r.db == nil || r.Client == nil {
-		return
-	}
-
-	stats, err := r.LTXStats(ctx)
-	if err != nil {
-		if !isShutdownError(ctx, err) {
-			r.Logger().Debug("failed to collect replica LTX stats", "error", err)
-		}
-		return
-	}
-
-	dbPath := r.db.Path()
-	replicaType := r.Client.Type()
-
-	r.db.publishMetrics(func() {
-		r.mu.Lock()
-		defer r.mu.Unlock()
-
-		for level := range SnapshotLevel + 1 {
-			levelStats, ok := stats.ByLevel[level]
-			if ok && levelStats.Files > 0 {
-				levelStr := strconv.Itoa(level)
-				replicaLTXFilesGaugeVec.WithLabelValues(dbPath, replicaType, levelStr).Set(float64(levelStats.Files))
-				replicaLTXBytesGaugeVec.WithLabelValues(dbPath, replicaType, levelStr).Set(float64(levelStats.Bytes))
-				r.ltxMetricLevels[level] = true
-			} else if r.ltxMetricLevels[level] {
-				levelStr := strconv.Itoa(level)
-				replicaLTXFilesGaugeVec.WithLabelValues(dbPath, replicaType, levelStr).Set(0)
-				replicaLTXBytesGaugeVec.WithLabelValues(dbPath, replicaType, levelStr).Set(0)
-			}
-		}
-	})
-}
-
-func (r *Replica) triggerLTXMetrics() {
-	if r.LTXMetricsInterval <= 0 || r.metricsNotify == nil {
-		return
-	}
-	select {
-	case r.metricsNotify <- struct{}{}:
-	default: // refresh already queued or in progress; skip overlapping trigger
-	}
-}
-
-func (r *Replica) monitorLTXMetrics(ctx context.Context) {
-	var lastUpdate time.Time
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-r.metricsNotify:
-		}
-
-		if !lastUpdate.IsZero() && time.Since(lastUpdate) < r.LTXMetricsInterval {
-			continue
-		}
-
-		r.refreshLTXMetrics(ctx)
-		lastUpdate = time.Now()
-	}
-}
-
-func (r *Replica) refreshLTXMetrics(ctx context.Context) {
-	refreshCtx := ctx
-	if r.LTXMetricsTimeout > 0 {
-		var cancel context.CancelFunc
-		refreshCtx, cancel = context.WithTimeout(ctx, r.LTXMetricsTimeout)
-		defer cancel()
-	}
-	r.UpdateLTXMetrics(refreshCtx)
-}
-
 // Pos returns the current replicated position.
 // Returns a zero value if the current position cannot be determined.
 func (r *Replica) Pos() ltx.Pos {
@@ -779,10 +631,6 @@ func (r *Replica) monitor(ctx context.Context) {
 		}
 		backoff = 0
 		consecutiveErrs = 0
-
-		// Signal background worker to refresh replica LTX metrics without
-		// blocking uploads or heartbeat updates.
-		r.triggerLTXMetrics()
 	}
 }
 
@@ -2613,16 +2461,3 @@ func (r *Replica) ValidateLevel(ctx context.Context, level int) ([]ValidationErr
 
 	return errors, nil
 }
-
-// Replica LTX file metrics.
-var (
-	replicaLTXFilesGaugeVec = promauto.NewGaugeVec(prometheus.GaugeOpts{
-		Name: "litestream_replica_ltx_files",
-		Help: "Number of LTX files by compaction level (replica)",
-	}, []string{"db", "replica_type", "level"})
-
-	replicaLTXBytesGaugeVec = promauto.NewGaugeVec(prometheus.GaugeOpts{
-		Name: "litestream_replica_ltx_bytes",
-		Help: "Size of LTX files by compaction level (replica)",
-	}, []string{"db", "replica_type", "level"})
-)

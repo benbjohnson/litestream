@@ -2230,11 +2230,11 @@ func TestDB_LocalLTXStats(t *testing.T) {
 		return 0, false
 	}
 
-	if got, ok := findGauge("litestream_local_ltx_files", db.Path()); !ok || got != float64(stats.TotalFiles) {
-		t.Fatalf("litestream_local_ltx_files=(%v, %v), want (%v, true)", got, ok, float64(stats.TotalFiles))
+	if got, ok := findGauge("litestream_ltx_files", db.Path()); !ok || got != float64(stats.TotalFiles) {
+		t.Fatalf("litestream_ltx_files=(%v, %v), want (%v, true)", got, ok, float64(stats.TotalFiles))
 	}
-	if got, ok := findGauge("litestream_local_ltx_bytes", db.Path()); !ok || got != float64(stats.TotalBytes) {
-		t.Fatalf("litestream_local_ltx_bytes=(%v, %v), want (%v, true)", got, ok, float64(stats.TotalBytes))
+	if got, ok := findGauge("litestream_ltx_bytes", db.Path()); !ok || got != float64(stats.TotalBytes) {
+		t.Fatalf("litestream_ltx_bytes=(%v, %v), want (%v, true)", got, ok, float64(stats.TotalBytes))
 	}
 
 	// Non-canonical level directories (e.g., "00") must be ignored so TotalFiles
@@ -2258,10 +2258,10 @@ func TestDB_LocalLTXStats(t *testing.T) {
 	if err := db.Close(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := findGauge("litestream_local_ltx_files", db.Path()); ok {
-		t.Fatal("expected litestream_local_ltx_files series to be deleted on db.Close")
+	if _, ok := findGauge("litestream_ltx_files", db.Path()); ok {
+		t.Fatal("expected litestream_ltx_files series to be deleted on db.Close")
 	}
-	if _, ok := findGauge("litestream_local_ltx_bytes", db.Path()); ok {
-		t.Fatal("expected litestream_local_ltx_bytes series to be deleted on db.Close")
+	if _, ok := findGauge("litestream_ltx_bytes", db.Path()); ok {
+		t.Fatal("expected litestream_ltx_bytes series to be deleted on db.Close")
 	}
 }
