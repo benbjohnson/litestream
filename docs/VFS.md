@@ -97,7 +97,7 @@ The extension accepts per-database URI options `replica_url`, `write_enabled`, `
 
 ### Hydration
 
-When enabled, hydration builds a local SQLite file in the background. Reads continue through the remote page index and cache until the local copy catches up. After cutover, reads use the local file and polling applies new replica transactions. A configured hydration path supports reuse after reopening. `PRAGMA litestream_hydration_progress` and `PRAGMA litestream_hydration_file` report progress and path. See [`vfs.go`](../vfs.go).
+When enabled, hydration builds a local SQLite file in the background. Reads continue through the remote page index and cache until the local copy catches up. After cutover, reads use the local file and polling applies new replica transactions (locks acquired while a poll is actively applying updates to the local file fall back to the remote page index for that transaction so readers never observe half-applied pages). A configured hydration path supports reuse after reopening. `PRAGMA litestream_hydration_progress` and `PRAGMA litestream_hydration_file` report progress and path. See [`vfs.go`](../vfs.go).
 
 ### Replica URL Format
 
