@@ -3,6 +3,7 @@ package litestream
 import (
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/superfly/ltx"
@@ -13,6 +14,7 @@ type StatusMonitor struct {
 	store *Store
 
 	mu          sync.Mutex
+	seq         uint64
 	subscribers map[*StatusSubscriber]struct{}
 }
 
@@ -53,12 +55,22 @@ func (m *StatusMonitor) closeSubscriber(sub *StatusSubscriber) {
 
 // GetFullStatus returns a snapshot of all database statuses.
 func (m *StatusMonitor) GetFullStatus() []DatabaseStatus {
+	statuses, _ := m.getFullStatusWithBounds()
+	return statuses
+}
+
+// getFullStatusWithBounds returns a snapshot of all database statuses along with
+// the per-database sequence boundary already reflected in each snapshot.
+func (m *StatusMonitor) getFullStatusWithBounds() ([]DatabaseStatus, map[string]uint64) {
 	dbs := m.store.DBs()
 	statuses := make([]DatabaseStatus, 0, len(dbs))
+	bounds := make(map[string]uint64, len(dbs))
 	for _, db := range dbs {
-		statuses = append(statuses, getDatabaseStatus(db))
+		status, boundarySeq := m.getDatabaseStatus(db)
+		statuses = append(statuses, status)
+		bounds[status.Path] = boundarySeq
 	}
-	return statuses
+	return statuses, bounds
 }
 
 // NotifySync broadcasts a sync event to all subscribers.
@@ -69,6 +81,7 @@ func (m *StatusMonitor) NotifySync(db *DB, pos ltx.Pos) {
 		Timestamp: time.Now(),
 		Database: &DatabaseStatus{
 			Path:        db.Path(),
+			Enabled:     true,
 			ReplicaTXID: pos.TXID.String(),
 			Status:      "ok",
 		},
@@ -77,23 +90,28 @@ func (m *StatusMonitor) NotifySync(db *DB, pos ltx.Pos) {
 }
 
 // broadcast sends an event to all subscribers.
-// Slow subscribers are closed and removed to avoid blocking.
+// Slow subscribers are marked overflowed, closed, and removed to avoid blocking.
 func (m *StatusMonitor) broadcast(event *StatusEvent) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	m.seq++
+	event.seq = m.seq
 
 	for sub := range m.subscribers {
 		select {
 		case sub.C <- event:
 		default:
-			// Subscriber is slow, close and remove it
+			// Subscriber is slow; mark overflowed, close and remove it.
+			sub.overflowed.Store(true)
 			m.closeSubscriber(sub)
 		}
 	}
 }
 
-// getDatabaseStatus gathers status information for a single database.
-func getDatabaseStatus(db *DB) DatabaseStatus {
+// getDatabaseStatus gathers status information for a single database and returns
+// the sequence boundary already reflected in the sampled replica position.
+func (m *StatusMonitor) getDatabaseStatus(db *DB) (DatabaseStatus, uint64) {
 	status := DatabaseStatus{
 		Path:   db.Path(),
 		Status: "unknown",
@@ -101,12 +119,33 @@ func getDatabaseStatus(db *DB) DatabaseStatus {
 
 	status.Enabled = db.IsOpen()
 	if !status.Enabled {
+		m.mu.Lock()
+		boundarySeq := m.seq
+		m.mu.Unlock()
 		status.Status = "disabled"
-		return status
+		return status, boundarySeq
 	}
 
-	// Get local TXID from L0 directory
+	// Capture the sequence boundary and replica position together under m.mu
+	// so queued sync events up to boundarySeq are already reflected in replicaPos,
+	// while later events (including after a reset) have seq > boundarySeq.
+	m.mu.Lock()
+	boundarySeq := m.seq
+	var replicaPos ltx.Pos
+	if db.Replica != nil {
+		replicaPos = db.Replica.Pos()
+	}
+	m.mu.Unlock()
+
+	// Get local TXID from L0 directory.
 	_, maxTXID, err := db.MaxLTX()
+	if err == nil && !replicaPos.IsZero() && maxTXID < replicaPos.TXID {
+		// Recheck local position if replica appears ahead due to concurrent writes/uploads.
+		if _, recheckMax, recheckErr := db.MaxLTX(); recheckErr == nil && recheckMax > maxTXID {
+			maxTXID = recheckMax
+		}
+	}
+
 	if err == nil && maxTXID > 0 {
 		status.LocalTXID = maxTXID.String()
 		status.Status = "ok"
@@ -118,15 +157,16 @@ func getDatabaseStatus(db *DB) DatabaseStatus {
 
 	// Get replica info
 	if db.Replica != nil {
-		replicaPos := db.Replica.Pos()
 		if !replicaPos.IsZero() {
 			status.ReplicaTXID = replicaPos.TXID.String()
 		}
-		status.ReplicaType = db.Replica.Client.Type()
+		if db.Replica.Client != nil {
+			status.ReplicaType = db.Replica.Client.Type()
+		}
 
-		// Calculate sync lag (local - replica)
-		if maxTXID > 0 && !replicaPos.IsZero() {
-			status.SyncLag = int64(maxTXID) - int64(replicaPos.TXID)
+		// Calculate sync lag (local - replica).
+		if !replicaPos.IsZero() && maxTXID > replicaPos.TXID {
+			status.SyncLag = int64(maxTXID - replicaPos.TXID)
 		}
 	}
 
@@ -141,20 +181,30 @@ func getDatabaseStatus(db *DB) DatabaseStatus {
 		status.WALSize = fi.Size()
 	}
 
-	return status
+	return status, boundarySeq
 }
 
 // StatusSubscriber represents a client subscribed to status events.
 type StatusSubscriber struct {
 	// C is the channel for receiving status events.
 	C chan *StatusEvent
+
+	overflowed atomic.Bool
+}
+
+// Overflowed reports whether this subscriber was closed because its queue overflowed.
+func (s *StatusSubscriber) Overflowed() bool {
+	return s.overflowed.Load()
 }
 
 // StatusEvent represents a single NDJSON event sent to monitoring clients.
 type StatusEvent struct {
-	Type      string          `json:"type"` // "full" or "sync"
+	Type      string          `json:"type"` // "full", "sync", or "overflow"
 	Timestamp time.Time       `json:"timestamp"`
 	Database  *DatabaseStatus `json:"database,omitempty"`
+	Error     string          `json:"error,omitempty"`
+
+	seq uint64
 }
 
 // DatabaseStatus represents the replication status of a single database.
@@ -163,8 +213,8 @@ type DatabaseStatus struct {
 	Enabled     bool      `json:"enabled"`
 	LocalTXID   string    `json:"local_txid,omitempty"`
 	ReplicaTXID string    `json:"replica_txid,omitempty"`
-	LastSyncAt  time.Time `json:"last_sync_at,omitempty"`
-	Status      string    `json:"status"` // "ok", "syncing", "disabled", "error", "initializing"
+	LastSyncAt  time.Time `json:"last_sync_at,omitzero"`
+	Status      string    `json:"status"` // "ok", "disabled", "error", "initializing"
 	SyncLag     int64     `json:"sync_lag,omitempty"`
 	ReplicaType string    `json:"replica_type,omitempty"`
 	DBSize      int64     `json:"db_size_bytes,omitempty"`

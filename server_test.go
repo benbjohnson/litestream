@@ -2,7 +2,9 @@ package litestream_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -848,25 +851,21 @@ func TestServer_HandleMonitor(t *testing.T) {
 		store := litestream.NewStore([]*litestream.DB{db}, levels)
 		store.CompactionMonitorEnabled = false
 
+		// Create server and wire AfterSync before Store.Open (matches daemon startup).
+		socketPath := shortSocketPath(t)
+		server := litestream.NewServer(store)
+		server.SocketPath = socketPath
+		server.AttachDB(db)
+
 		if err := store.Open(t.Context()); err != nil {
 			t.Fatalf("open store: %v", err)
 		}
 		defer store.Close(t.Context())
 
-		// Create server with socket (use short path to avoid Unix socket length limits)
-		socketPath := shortSocketPath(t)
-		server := litestream.NewServer(store)
-		server.SocketPath = socketPath
-
 		if err := server.Start(); err != nil {
 			t.Fatalf("start server: %v", err)
 		}
 		defer server.Close()
-
-		// Wire up AfterSync callback
-		db.Replica.AfterSync = func(pos ltx.Pos) {
-			server.StatusMonitor.NotifySync(db, pos)
-		}
 
 		// Connect via Unix socket
 		client := &http.Client{
@@ -917,8 +916,13 @@ func TestServer_HandleMonitor(t *testing.T) {
 			t.Fatal("expected to read sync event")
 		}
 
+		rawLine := scanner.Text()
+		if strings.Contains(rawLine, "last_sync_at") {
+			t.Errorf("expected zero last_sync_at to be omitted in sync event, got %s", rawLine)
+		}
+
 		var event litestream.StatusEvent
-		if err := json.Unmarshal(scanner.Bytes(), &event); err != nil {
+		if err := json.Unmarshal([]byte(rawLine), &event); err != nil {
 			t.Fatalf("unmarshal event: %v", err)
 		}
 
@@ -928,8 +932,355 @@ func TestServer_HandleMonitor(t *testing.T) {
 		if event.Database == nil {
 			t.Fatal("expected non-nil database in sync event")
 		}
+		if !event.Database.Enabled {
+			t.Error("expected enabled=true in sync event")
+		}
 		if event.Database.ReplicaTXID == "" {
 			t.Error("expected non-empty replica_txid in sync event")
+		}
+	})
+
+	t.Run("ServerShutdownExitsPromptly", func(t *testing.T) {
+		levels := litestream.CompactionLevels{{Level: 0}}
+		store := litestream.NewStore(nil, levels)
+
+		socketPath := shortSocketPath(t)
+		server := litestream.NewServer(store)
+		server.SocketPath = socketPath
+
+		if err := server.Start(); err != nil {
+			t.Fatalf("start server: %v", err)
+		}
+
+		client := &http.Client{
+			Transport: &http.Transport{
+				DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+					return net.Dial("unix", socketPath)
+				},
+			},
+		}
+
+		req, err := http.NewRequestWithContext(t.Context(), "GET", "http://localhost/monitor", nil)
+		if err != nil {
+			t.Fatalf("create request: %v", err)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("request failed: %v", err)
+		}
+		defer resp.Body.Close()
+
+		start := time.Now()
+		if err := server.Close(); err != nil {
+			t.Fatalf("close server: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("server.Close() took %v with idle monitor connected, want < 1s", elapsed)
+		}
+	})
+
+	t.Run("DynamicallyRegisteredDBEmitsSync", func(t *testing.T) {
+		levels := litestream.CompactionLevels{{Level: 0}}
+		store := litestream.NewStore(nil, levels)
+		store.CompactionMonitorEnabled = false
+		if err := store.Open(t.Context()); err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		defer store.Close(t.Context())
+
+		socketPath := shortSocketPath(t)
+		server := litestream.NewServer(store)
+		server.SocketPath = socketPath
+		if err := server.Start(); err != nil {
+			t.Fatalf("start server: %v", err)
+		}
+		defer server.Close()
+
+		client := &http.Client{
+			Transport: &http.Transport{
+				DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+					return net.Dial("unix", socketPath)
+				},
+			},
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		monReq, err := http.NewRequestWithContext(ctx, "GET", "http://localhost/monitor", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		monResp, err := client.Do(monReq)
+		if err != nil {
+			t.Fatalf("monitor request: %v", err)
+		}
+		defer monResp.Body.Close()
+
+		// Create a SQLite database on disk and register it dynamically.
+		dbPath := filepath.Join(t.TempDir(), "dyn.db")
+		replicaDir := filepath.Join(t.TempDir(), "replica")
+		sqldb, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sqldb.Close()
+		if _, err := sqldb.ExecContext(ctx, `PRAGMA journal_mode = wal; CREATE TABLE t (id INT);`); err != nil {
+			t.Fatal(err)
+		}
+
+		regBody, _ := json.Marshal(litestream.RegisterDatabaseRequest{
+			Path:       dbPath,
+			ReplicaURL: "file://" + replicaDir,
+		})
+		regResp, err := client.Post("http://localhost/register", "application/json", bytes.NewReader(regBody))
+		if err != nil {
+			t.Fatalf("register: %v", err)
+		}
+		regResp.Body.Close()
+		if regResp.StatusCode != http.StatusOK {
+			t.Fatalf("register status = %d, want 200", regResp.StatusCode)
+		}
+
+		syncBody, _ := json.Marshal(litestream.SyncRequest{Path: dbPath, Wait: true, Timeout: 5})
+		syncResp, err := client.Post("http://localhost/sync", "application/json", bytes.NewReader(syncBody))
+		if err != nil {
+			t.Fatalf("sync: %v", err)
+		}
+		syncResp.Body.Close()
+		if syncResp.StatusCode != http.StatusOK {
+			t.Fatalf("sync status = %d, want 200", syncResp.StatusCode)
+		}
+
+		scanner := bufio.NewScanner(monResp.Body)
+		if !scanner.Scan() {
+			t.Fatalf("expected sync event for dynamically registered DB, err=%v", scanner.Err())
+		}
+		var event litestream.StatusEvent
+		if err := json.Unmarshal(scanner.Bytes(), &event); err != nil {
+			t.Fatalf("unmarshal event: %v", err)
+		}
+		if event.Type != "sync" || event.Database == nil || event.Database.Path != dbPath || !event.Database.Enabled {
+			t.Fatalf("unexpected event: %+v", event)
+		}
+	})
+
+	t.Run("SnapshotSuppressesCoveredUpdatesWithoutMaskingReset", func(t *testing.T) {
+		db1, sqldb1 := testingutil.MustOpenDBs(t)
+		defer testingutil.MustCloseDBs(t, db1, sqldb1)
+		db2, sqldb2 := testingutil.MustOpenDBs(t)
+		defer testingutil.MustCloseDBs(t, db2, sqldb2)
+
+		enteredType := make(chan struct{})
+		releaseType := make(chan struct{})
+		gate := &blockingTypeClient{
+			ReplicaClient: db1.Replica.Client,
+			entered:       enteredType,
+			release:       releaseType,
+		}
+		db1.Replica.Client = gate
+
+		levels := litestream.CompactionLevels{{Level: 0}}
+		store := litestream.NewStore([]*litestream.DB{db1, db2}, levels)
+		store.CompactionMonitorEnabled = false
+
+		socketPath := shortSocketPath(t)
+		server := litestream.NewServer(store)
+		server.SocketPath = socketPath
+		server.AttachDB(db1)
+		server.AttachDB(db2)
+
+		if err := store.Open(t.Context()); err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		defer store.Close(t.Context())
+		if err := server.Start(); err != nil {
+			t.Fatalf("start server: %v", err)
+		}
+		defer server.Close()
+
+		client := &http.Client{
+			Transport: &http.Transport{
+				DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+					return net.Dial("unix", socketPath)
+				},
+			},
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		gate.armed.Store(true)
+		respCh := make(chan *http.Response, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			req, err := http.NewRequestWithContext(ctx, "GET", "http://localhost/monitor", nil)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			respCh <- resp
+		}()
+
+		// Wait until handleMonitor is paused collecting db1's snapshot.
+		<-enteredType
+
+		// Complete two real uploads on db2 while db1's snapshot is in progress.
+		if _, err := sqldb2.ExecContext(ctx, `CREATE TABLE t (id INT)`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db2.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := db2.Replica.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sqldb2.ExecContext(ctx, `INSERT INTO t VALUES (1)`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db2.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := db2.Replica.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		db2Pos := db2.Replica.Pos()
+
+		// Release db1 so handleMonitor snapshots db2 at db2Pos and starts streaming.
+		close(releaseType)
+
+		var resp *http.Response
+		select {
+		case err := <-errCh:
+			t.Fatalf("monitor request: %v", err)
+		case resp = <-respCh:
+		}
+		defer resp.Body.Close()
+
+		scanner := bufio.NewScanner(resp.Body)
+		var events []litestream.StatusEvent
+		for range 2 {
+			if !scanner.Scan() {
+				t.Fatalf("expected full event, err=%v", scanner.Err())
+			}
+			var ev litestream.StatusEvent
+			if err := json.Unmarshal(scanner.Bytes(), &ev); err != nil {
+				t.Fatal(err)
+			}
+			events = append(events, ev)
+		}
+		if events[1].Type != "full" || events[1].Database.Path != db2.Path() || events[1].Database.ReplicaTXID != db2Pos.TXID.String() {
+			t.Fatalf("unexpected db2 full event: %+v (want txid %s)", events[1], db2Pos.TXID)
+		}
+
+		// Simulate a post-snapshot reset on db2 (TXID 1 < db2Pos.TXID); it must NOT be masked.
+		server.StatusMonitor.NotifySync(db2, ltx.Pos{TXID: 1})
+
+		if !scanner.Scan() {
+			t.Fatalf("expected post-reset sync event, err=%v", scanner.Err())
+		}
+		var nextEv litestream.StatusEvent
+		if err := json.Unmarshal(scanner.Bytes(), &nextEv); err != nil {
+			t.Fatal(err)
+		}
+		if nextEv.Type != "sync" || nextEv.Database.Path != db2.Path() || nextEv.Database.ReplicaTXID != ltx.TXID(1).String() {
+			t.Fatalf("expected post-reset sync TXID 1 (with earlier queued syncs suppressed), got %+v", nextEv)
+		}
+	})
+
+	t.Run("OverflowEmitsTerminalEvent", func(t *testing.T) {
+		db, sqldb := testingutil.MustOpenDBs(t)
+		defer testingutil.MustCloseDBs(t, db, sqldb)
+
+		enteredType := make(chan struct{})
+		releaseType := make(chan struct{})
+		gate := &blockingTypeClient{
+			ReplicaClient: db.Replica.Client,
+			entered:       enteredType,
+			release:       releaseType,
+		}
+		db.Replica.Client = gate
+
+		levels := litestream.CompactionLevels{{Level: 0}}
+		store := litestream.NewStore([]*litestream.DB{db}, levels)
+		store.CompactionMonitorEnabled = false
+
+		socketPath := shortSocketPath(t)
+		server := litestream.NewServer(store)
+		server.SocketPath = socketPath
+		if err := store.Open(t.Context()); err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		defer store.Close(t.Context())
+		if err := server.Start(); err != nil {
+			t.Fatalf("start server: %v", err)
+		}
+		defer server.Close()
+
+		client := &http.Client{
+			Transport: &http.Transport{
+				DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+					return net.Dial("unix", socketPath)
+				},
+			},
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		gate.armed.Store(true)
+		respCh := make(chan *http.Response, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			req, err := http.NewRequestWithContext(ctx, "GET", "http://localhost/monitor", nil)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			respCh <- resp
+		}()
+
+		<-enteredType
+		// Overflow the 64-item subscriber buffer before handleMonitor starts draining.
+		for i := range 65 {
+			server.StatusMonitor.NotifySync(db, ltx.Pos{TXID: ltx.TXID(i + 1)})
+		}
+		close(releaseType)
+
+		var resp *http.Response
+		select {
+		case err := <-errCh:
+			t.Fatalf("monitor request: %v", err)
+		case resp = <-respCh:
+		}
+		defer resp.Body.Close()
+
+		scanner := bufio.NewScanner(resp.Body)
+		sawOverflow := false
+		for scanner.Scan() {
+			var ev litestream.StatusEvent
+			if err := json.Unmarshal(scanner.Bytes(), &ev); err != nil {
+				t.Fatal(err)
+			}
+			if ev.Type == "overflow" {
+				if ev.Error == "" {
+					t.Error("expected non-empty error on overflow event")
+				}
+				sawOverflow = true
+			}
+		}
+		if !sawOverflow {
+			t.Fatal("expected terminal overflow event before EOF")
 		}
 	})
 
@@ -988,4 +1339,20 @@ func TestServer_SocketPermissions(t *testing.T) {
 	if perm != 0600 {
 		t.Errorf("expected socket permissions 0600, got %o", perm)
 	}
+}
+
+type blockingTypeClient struct {
+	litestream.ReplicaClient
+	entered chan struct{}
+	release chan struct{}
+	armed   atomic.Bool
+	once    atomic.Bool
+}
+
+func (c *blockingTypeClient) Type() string {
+	if c.armed.Load() && c.once.CompareAndSwap(false, true) {
+		close(c.entered)
+		<-c.release
+	}
+	return c.ReplicaClient.Type()
 }
