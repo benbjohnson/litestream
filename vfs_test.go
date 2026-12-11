@@ -394,6 +394,165 @@ func TestVFSFile_PendingIndexReplacementRemovesStalePages(t *testing.T) {
 	}
 }
 
+func TestVFSFile_MixedLevelShrinkExcludesStaleL1TailPages(t *testing.T) {
+	cases := []struct {
+		name     string
+		pending  bool
+		hydrate  bool
+		regrowth bool
+	}{
+		{name: "immediate_remote", pending: false, hydrate: false, regrowth: false},
+		{name: "pending_remote", pending: true, hydrate: false, regrowth: false},
+		{name: "immediate_hydrated", pending: false, hydrate: true, regrowth: false},
+		{name: "pending_hydrated", pending: true, hydrate: true, regrowth: false},
+		{name: "immediate_remote_regrowth", pending: false, hydrate: false, regrowth: true},
+		{name: "pending_remote_regrowth", pending: true, hydrate: false, regrowth: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newMockReplicaClient()
+			client.addFixture(t, buildLTXFixtureWithPages(t, 1, 4096, []uint32{1, 2, 3, 4}, 'a'))
+
+			f := NewVFSFile(client, "mixed-level-shrink.db", slog.Default())
+			f.PollInterval = time.Hour
+			if tc.hydrate {
+				f.hydrationPath = filepath.Join(t.TempDir(), "hydrated.db")
+			}
+			if err := f.Open(); err != nil {
+				t.Fatalf("open vfs file: %v", err)
+			}
+			t.Cleanup(func() {
+				if err := f.Close(); err != nil {
+					t.Errorf("close: %v", err)
+				}
+			})
+			if tc.hydrate {
+				waitForHydration(t, f)
+			}
+
+			if tc.pending {
+				if err := f.Lock(sqlite3vfs.LockShared); err != nil {
+					t.Fatalf("lock shared: %v", err)
+				}
+			}
+
+			// L0 TXID 2 writes 4 pages, L0 TXID 3 shrinks to 2 pages (leaving page 2 unchanged from TXID 2),
+			// and an older L1 covers TXIDs 1-2 with all 4 pages.
+			client.addFixture(t, buildLTXFixtureWithPages(t, 2, 4096, []uint32{1, 2, 3, 4}, 'b'))
+			fx3 := buildLTXFixtureWithPages(t, 3, 4096, []uint32{1, 2}, 'c')
+			// Overwrite fx3 with only page 1 modified while Commit=2 so page 2 is an unchanged survivor.
+			{
+				var buf bytes.Buffer
+				enc, err := ltx.NewEncoder(&buf)
+				if err != nil {
+					t.Fatalf("new encoder: %v", err)
+				}
+				hdr := ltx.Header{
+					Version:   ltx.Version,
+					PageSize:  4096,
+					Commit:    2,
+					MinTXID:   3,
+					MaxTXID:   3,
+					Timestamp: time.Now().UnixMilli(),
+					Flags:     ltx.HeaderFlagNoChecksum,
+				}
+				if err := enc.EncodeHeader(hdr); err != nil {
+					t.Fatalf("encode header: %v", err)
+				}
+				if err := enc.EncodePage(ltx.PageHeader{Pgno: 1}, bytes.Repeat([]byte{'c'}, 4096)); err != nil {
+					t.Fatalf("encode page 1: %v", err)
+				}
+				if err := enc.Close(); err != nil {
+					t.Fatalf("close encoder: %v", err)
+				}
+				fx3 = &ltxFixture{
+					info: &ltx.FileInfo{
+						Level:     0,
+						MinTXID:   3,
+						MaxTXID:   3,
+						Size:      int64(buf.Len()),
+						CreatedAt: time.Now().UTC(),
+					},
+					data: buf.Bytes(),
+				}
+			}
+			client.addFixture(t, fx3)
+			if tc.regrowth {
+				client.addFixture(t, buildLTXFixtureWithPages(t, 4, 4096, []uint32{3}, 'd'))
+			}
+			l1 := buildLTXFixtureRangeWithPages(t, 1, 2, 4096, []uint32{1, 2, 3, 4}, 'b')
+			l1.info.Level = 1
+			client.addFixture(t, l1)
+
+			if err := f.pollReplicaClient(t.Context()); err != nil {
+				t.Fatalf("poll replica: %v", err)
+			}
+
+			if tc.pending {
+				if err := f.Unlock(sqlite3vfs.LockNone); err != nil {
+					t.Fatalf("unlock: %v", err)
+				}
+			}
+
+			wantPages := int64(2)
+			if tc.regrowth {
+				wantPages = 3
+			}
+			wantSize := wantPages * 4096
+			size, err := f.FileSize()
+			if err != nil {
+				t.Fatalf("file size: %v", err)
+			}
+			if size != wantSize {
+				t.Fatalf("file size=%d, want %d", size, wantSize)
+			}
+
+			buf := make([]byte, 4096)
+			if _, err := f.ReadAt(buf, 0); err != nil {
+				t.Fatalf("read page 1: %v", err)
+			}
+			if buf[0] != 'c' {
+				t.Fatalf("page 1=%q, want 'c'", buf[0])
+			}
+			if _, err := f.ReadAt(buf, 4096); err != nil {
+				t.Fatalf("read surviving page 2: %v", err)
+			}
+			if buf[0] != 'b' {
+				t.Fatalf("page 2=%q, want 'b'", buf[0])
+			}
+			if tc.regrowth {
+				if _, err := f.ReadAt(buf, 2*4096); err != nil {
+					t.Fatalf("read regrown page 3: %v", err)
+				}
+				if buf[0] != 'd' {
+					t.Fatalf("page 3=%q, want 'd'", buf[0])
+				}
+			}
+
+			if tc.hydrate {
+				fi, err := os.Stat(f.hydrationPath)
+				if err != nil {
+					t.Fatalf("stat hydrated file: %v", err)
+				}
+				if fi.Size() != wantSize {
+					t.Fatalf("hydrated file size=%d, want %d", fi.Size(), wantSize)
+				}
+				// Verify the remote index also dropped page 4 (not just the local file).
+				f.hydrator.Disable()
+			}
+			if _, err := f.ReadAt(buf, 3*4096); err == nil || !strings.Contains(err.Error(), "page not found") {
+				t.Fatalf("expected page 4 beyond final commit to return page not found, got %v", err)
+			}
+			if !tc.regrowth {
+				if _, err := f.ReadAt(buf, 2*4096); err == nil || !strings.Contains(err.Error(), "page not found") {
+					t.Fatalf("expected page 3 beyond final commit to return page not found, got %v", err)
+				}
+			}
+		})
+	}
+}
+
 func TestVFSFile_CorruptedPageIndexRecovery(t *testing.T) {
 	client := newMockReplicaClient()
 	client.addFixture(t, &ltxFixture{info: &ltx.FileInfo{Level: 0, MinTXID: 1, MaxTXID: 1, Size: 0}, data: []byte("bad-index")})

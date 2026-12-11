@@ -3196,9 +3196,14 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 		combined = make(map[uint32]ltx.PageIndexElem)
 		mergePageIndexes(combined, nil, level1.index, nil)
 	} else if !replaceIndex || level1.maxTXID >= level0.maxTXID {
-		if level1.shrinkCommit > 0 && level1.maxTXID >= level0.maxTXID {
-			prunePageIndex(combined, level1.shrinkCommit)
-			shrinkCommit = minNonZeroCommit(shrinkCommit, level1.shrinkCommit)
+		if len(level1.shrinks) > 0 {
+			pruneInvalidatedByShrinks(combined, level1.shrinks)
+			if level1.maxTXID >= level0.maxTXID {
+				shrinkCommit = minNonZeroCommit(shrinkCommit, level1.shrinkCommit)
+			}
+		}
+		if len(level0.shrinks) > 0 {
+			pruneInvalidatedByShrinks(level1.index, level0.shrinks)
 		}
 		mergePageIndexes(combined, nil, level1.index, nil)
 		if level1.maxTXID >= level0.maxTXID && (level1.shrinkCommit > 0 || level1.commit > newCommit) {
@@ -3367,6 +3372,11 @@ func (e *pollGapError) Error() string {
 	return fmt.Sprintf("non-contiguous ltx file: level=%d, current=%s, next=%s-%s", e.level, e.current, e.next.MinTXID, e.next.MaxTXID)
 }
 
+type commitShrink struct {
+	txid   ltx.TXID
+	commit uint32
+}
+
 type pollLevelResult struct {
 	maxTXID      ltx.TXID
 	index        map[uint32]ltx.PageIndexElem
@@ -3374,10 +3384,22 @@ type pollLevelResult struct {
 	commit       uint32
 	replaceIndex bool
 	shrinkCommit uint32
+	shrinks      []commitShrink
 	anchored     bool
 	coveredTXID  ltx.TXID
 	// createdAt is the CreatedAt of the newest LTX file applied; zero if none.
 	createdAt time.Time
+}
+
+func pruneInvalidatedByShrinks(index map[uint32]ltx.PageIndexElem, shrinks []commitShrink) {
+	for pgno, elem := range index {
+		for _, s := range shrinks {
+			if pgno > s.commit && elem.MaxTXID <= s.txid {
+				delete(index, pgno)
+				break
+			}
+		}
+	}
 }
 
 func prunePageIndex(index map[uint32]ltx.PageIndexElem, maxPgno uint32) {
@@ -3476,10 +3498,12 @@ func (f *VFSFile) pollLevel(ctx context.Context, level int, prevMaxTXID ltx.TXID
 			if hdr.IsSnapshot() {
 				result.replaceIndex = true
 				result.shrinkCommit = 0
+				result.shrinks = nil
 				result.index = make(map[uint32]ltx.PageIndexElem)
 				result.infos = nil
 			} else if hdr.Commit < lastCommit {
 				prunePageIndex(result.index, hdr.Commit)
+				result.shrinks = append(result.shrinks, commitShrink{txid: info.MaxTXID, commit: hdr.Commit})
 				if !result.replaceIndex {
 					result.shrinkCommit = minNonZeroCommit(result.shrinkCommit, hdr.Commit)
 				}
