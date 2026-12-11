@@ -430,8 +430,8 @@ func (s *Server) handleMonitor(w http.ResponseWriter, r *http.Request) {
 				}
 				return
 			}
-			if event.Database != nil {
-				if bound, exists := bounds[event.Database.Path]; exists && event.seq <= bound {
+			if event.db != nil {
+				if bound, exists := bounds[event.db]; exists && event.seq <= bound.seq && event.txid <= bound.txid {
 					continue
 				}
 			}

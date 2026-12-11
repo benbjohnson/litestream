@@ -1130,7 +1130,7 @@ func TestServer_HandleMonitor(t *testing.T) {
 		// Wait until handleMonitor is paused collecting db1's snapshot.
 		<-enteredType
 
-		// Complete two real uploads on db2 while db1's snapshot is in progress.
+		// Complete three real uploads on db2 while db1's snapshot is in progress.
 		if _, err := sqldb2.ExecContext(ctx, `CREATE TABLE t (id INT)`); err != nil {
 			t.Fatal(err)
 		}
@@ -1149,7 +1149,19 @@ func TestServer_HandleMonitor(t *testing.T) {
 		if err := db2.Replica.Sync(ctx); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := sqldb2.ExecContext(ctx, `INSERT INTO t VALUES (2)`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db2.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := db2.Replica.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
 		db2Pos := db2.Replica.Pos()
+		if db2Pos.TXID < 3 {
+			t.Fatalf("expected db2 TXID >= 3, got %s", db2Pos.TXID)
+		}
 
 		// Release db1 so handleMonitor snapshots db2 at db2Pos and starts streaming.
 		close(releaseType)
@@ -1178,18 +1190,293 @@ func TestServer_HandleMonitor(t *testing.T) {
 			t.Fatalf("unexpected db2 full event: %+v (want txid %s)", events[1], db2Pos.TXID)
 		}
 
-		// Simulate a post-snapshot reset on db2 (TXID 1 < db2Pos.TXID); it must NOT be masked.
-		server.StatusMonitor.NotifySync(db2, ltx.Pos{TXID: 1})
+		// Simulate a post-snapshot reset on db2 (TXID 2 < db2Pos.TXID) followed
+		// by a distinct marker on db1. All earlier queued syncs (1..3) must be
+		// suppressed while both post-snapshot events are delivered in order.
+		server.StatusMonitor.NotifySync(db2, ltx.Pos{TXID: 2})
+		server.StatusMonitor.NotifySync(db1, ltx.Pos{TXID: 99})
 
-		if !scanner.Scan() {
-			t.Fatalf("expected post-reset sync event, err=%v", scanner.Err())
+		var postEvents []litestream.StatusEvent
+		for range 2 {
+			if !scanner.Scan() {
+				t.Fatalf("expected post-snapshot sync event, err=%v", scanner.Err())
+			}
+			var ev litestream.StatusEvent
+			if err := json.Unmarshal(scanner.Bytes(), &ev); err != nil {
+				t.Fatal(err)
+			}
+			postEvents = append(postEvents, ev)
 		}
-		var nextEv litestream.StatusEvent
-		if err := json.Unmarshal(scanner.Bytes(), &nextEv); err != nil {
+		if postEvents[0].Type != "sync" || postEvents[0].Database.Path != db2.Path() || postEvents[0].Database.ReplicaTXID != ltx.TXID(2).String() {
+			t.Fatalf("expected first post-snapshot event to be reset sync TXID 2, got %+v", postEvents[0])
+		}
+		if postEvents[1].Type != "sync" || postEvents[1].Database.Path != db1.Path() || postEvents[1].Database.ReplicaTXID != ltx.TXID(99).String() {
+			t.Fatalf("expected second post-snapshot event to be marker TXID 99 (no stale syncs), got %+v", postEvents[1])
+		}
+	})
+
+	t.Run("SnapshotPreservesReplacementRegistrationSync", func(t *testing.T) {
+		db1, sqldb1 := testingutil.MustOpenDBs(t)
+		defer testingutil.MustCloseDBs(t, db1, sqldb1)
+		db2, sqldb2 := testingutil.MustOpenDBs(t)
+		defer testingutil.MustCloseDBs(t, db2, sqldb2)
+
+		enteredType := make(chan struct{})
+		releaseType := make(chan struct{})
+		gate := &blockingTypeClient{
+			ReplicaClient: db1.Replica.Client,
+			entered:       enteredType,
+			release:       releaseType,
+		}
+		db1.Replica.Client = gate
+
+		levels := litestream.CompactionLevels{{Level: 0}}
+		store := litestream.NewStore([]*litestream.DB{db1, db2}, levels)
+		store.CompactionMonitorEnabled = false
+
+		socketPath := shortSocketPath(t)
+		server := litestream.NewServer(store)
+		server.SocketPath = socketPath
+		server.AttachDB(db1)
+		server.AttachDB(db2)
+
+		if err := store.Open(t.Context()); err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		defer store.Close(t.Context())
+		if err := server.Start(); err != nil {
+			t.Fatalf("start server: %v", err)
+		}
+		defer server.Close()
+
+		client := &http.Client{
+			Transport: &http.Transport{
+				DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+					return net.Dial("unix", socketPath)
+				},
+			},
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		gate.armed.Store(true)
+		respCh := make(chan *http.Response, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			req, err := http.NewRequestWithContext(ctx, "GET", "http://localhost/monitor", nil)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			respCh <- resp
+		}()
+
+		<-enteredType
+
+		// Replace db2 at the same path while db1's snapshot is paused.
+		db2Path := db2.Path()
+		unregBody, _ := json.Marshal(litestream.UnregisterDatabaseRequest{Path: db2Path, Timeout: 5})
+		unregResp, err := client.Post("http://localhost/unregister", "application/json", bytes.NewReader(unregBody))
+		if err != nil {
+			t.Fatalf("unregister: %v", err)
+		}
+		unregResp.Body.Close()
+		if unregResp.StatusCode != http.StatusOK {
+			t.Fatalf("unregister status = %d, want 200", unregResp.StatusCode)
+		}
+
+		if _, err := sqldb2.ExecContext(ctx, `CREATE TABLE t (id INT)`); err != nil {
 			t.Fatal(err)
 		}
-		if nextEv.Type != "sync" || nextEv.Database.Path != db2.Path() || nextEv.Database.ReplicaTXID != ltx.TXID(1).String() {
-			t.Fatalf("expected post-reset sync TXID 1 (with earlier queued syncs suppressed), got %+v", nextEv)
+
+		replicaDir := filepath.Join(t.TempDir(), "replica")
+		regBody, _ := json.Marshal(litestream.RegisterDatabaseRequest{
+			Path:       db2Path,
+			ReplicaURL: "file://" + replicaDir,
+		})
+		regResp, err := client.Post("http://localhost/register", "application/json", bytes.NewReader(regBody))
+		if err != nil {
+			t.Fatalf("register: %v", err)
+		}
+		regResp.Body.Close()
+		if regResp.StatusCode != http.StatusOK {
+			t.Fatalf("register status = %d, want 200", regResp.StatusCode)
+		}
+
+		syncBody, _ := json.Marshal(litestream.SyncRequest{Path: db2Path, Wait: true, Timeout: 5})
+		syncResp, err := client.Post("http://localhost/sync", "application/json", bytes.NewReader(syncBody))
+		if err != nil {
+			t.Fatalf("sync: %v", err)
+		}
+		syncResp.Body.Close()
+		if syncResp.StatusCode != http.StatusOK {
+			t.Fatalf("sync status = %d, want 200", syncResp.StatusCode)
+		}
+
+		close(releaseType)
+
+		var resp *http.Response
+		select {
+		case err := <-errCh:
+			t.Fatalf("monitor request: %v", err)
+		case resp = <-respCh:
+		}
+		defer resp.Body.Close()
+
+		scanner := bufio.NewScanner(resp.Body)
+		for range 2 {
+			if !scanner.Scan() {
+				t.Fatalf("expected full event, err=%v", scanner.Err())
+			}
+		}
+
+		server.StatusMonitor.NotifySync(db1, ltx.Pos{TXID: 99})
+
+		if !scanner.Scan() {
+			t.Fatalf("expected replacement DB sync event, err=%v", scanner.Err())
+		}
+		var ev litestream.StatusEvent
+		if err := json.Unmarshal(scanner.Bytes(), &ev); err != nil {
+			t.Fatal(err)
+		}
+		if ev.Type != "sync" || ev.Database == nil || ev.Database.Path != db2Path || !ev.Database.Enabled {
+			t.Fatalf("expected replacement registration sync for %s, got %+v", db2Path, ev)
+		}
+	})
+
+	t.Run("SnapshotPreservesUploadAfterPartialFailure", func(t *testing.T) {
+		db1, sqldb1 := testingutil.MustOpenDBs(t)
+		defer testingutil.MustCloseDBs(t, db1, sqldb1)
+		db2, sqldb2 := testingutil.MustOpenDBs(t)
+		defer testingutil.MustCloseDBs(t, db2, sqldb2)
+
+		enteredType := make(chan struct{})
+		releaseType := make(chan struct{})
+		gate := &blockingTypeClient{
+			ReplicaClient: db1.Replica.Client,
+			entered:       enteredType,
+			release:       releaseType,
+		}
+		db1.Replica.Client = gate
+
+		failClient := &failOnTXIDClient{
+			ReplicaClient: db2.Replica.Client,
+			failTXID:      2,
+		}
+		db2.Replica.Client = failClient
+
+		levels := litestream.CompactionLevels{{Level: 0}}
+		store := litestream.NewStore([]*litestream.DB{db1, db2}, levels)
+		store.CompactionMonitorEnabled = false
+
+		socketPath := shortSocketPath(t)
+		server := litestream.NewServer(store)
+		server.SocketPath = socketPath
+		server.AttachDB(db1)
+		server.AttachDB(db2)
+
+		if err := store.Open(t.Context()); err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		defer store.Close(t.Context())
+		if err := server.Start(); err != nil {
+			t.Fatalf("start server: %v", err)
+		}
+		defer server.Close()
+
+		client := &http.Client{
+			Transport: &http.Transport{
+				DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+					return net.Dial("unix", socketPath)
+				},
+			},
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		gate.armed.Store(true)
+		respCh := make(chan *http.Response, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			req, err := http.NewRequestWithContext(ctx, "GET", "http://localhost/monitor", nil)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			respCh <- resp
+		}()
+
+		<-enteredType
+
+		// Produce two local L0 transactions: TXID 1 uploads, TXID 2 fails and invalidates Pos().
+		if _, err := sqldb2.ExecContext(ctx, `CREATE TABLE t (id INT)`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db2.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sqldb2.ExecContext(ctx, `INSERT INTO t VALUES (1)`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db2.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := db2.Replica.Sync(ctx); err == nil {
+			t.Fatal("expected partial sync failure on TXID 2")
+		}
+		if !db2.Replica.Pos().IsZero() {
+			t.Fatalf("expected replica pos to be cleared after failure, got %s", db2.Replica.Pos())
+		}
+
+		close(releaseType)
+
+		var resp *http.Response
+		select {
+		case err := <-errCh:
+			t.Fatalf("monitor request: %v", err)
+		case resp = <-respCh:
+		}
+		defer resp.Body.Close()
+
+		scanner := bufio.NewScanner(resp.Body)
+		var fullEvents []litestream.StatusEvent
+		for range 2 {
+			if !scanner.Scan() {
+				t.Fatalf("expected full event, err=%v", scanner.Err())
+			}
+			var ev litestream.StatusEvent
+			if err := json.Unmarshal(scanner.Bytes(), &ev); err != nil {
+				t.Fatal(err)
+			}
+			fullEvents = append(fullEvents, ev)
+		}
+		if fullEvents[1].Database.ReplicaTXID != "" {
+			t.Fatalf("expected empty replica_txid in full snapshot after partial failure, got %q", fullEvents[1].Database.ReplicaTXID)
+		}
+
+		server.StatusMonitor.NotifySync(db1, ltx.Pos{TXID: 99})
+
+		if !scanner.Scan() {
+			t.Fatalf("expected preserved TXID 1 sync event, err=%v", scanner.Err())
+		}
+		var ev litestream.StatusEvent
+		if err := json.Unmarshal(scanner.Bytes(), &ev); err != nil {
+			t.Fatal(err)
+		}
+		if ev.Type != "sync" || ev.Database == nil || ev.Database.Path != db2.Path() || ev.Database.ReplicaTXID != ltx.TXID(1).String() {
+			t.Fatalf("expected preserved sync TXID 1 for %s, got %+v", db2.Path(), ev)
 		}
 	})
 
@@ -1355,4 +1642,16 @@ func (c *blockingTypeClient) Type() string {
 		<-c.release
 	}
 	return c.ReplicaClient.Type()
+}
+
+type failOnTXIDClient struct {
+	litestream.ReplicaClient
+	failTXID ltx.TXID
+}
+
+func (c *failOnTXIDClient) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+	if level == 0 && maxTXID == c.failTXID {
+		return nil, fmt.Errorf("injected write failure for txid %s", maxTXID)
+	}
+	return c.ReplicaClient.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
 }
