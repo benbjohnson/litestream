@@ -916,6 +916,17 @@ func (r *Replica) restore(ctx context.Context, opt RestoreOptions, restoredTXID 
 		return err
 	}
 
+	if opt.IntegrityCheck != IntegrityCheckNone {
+		if err := checkIntegrity(ctx, tmpOutputPath, opt.IntegrityCheck); err != nil {
+			_ = os.Remove(tmpOutputPath + "-shm")
+			_ = os.Remove(tmpOutputPath + "-wal")
+			return fmt.Errorf("post-restore integrity check: %w", err)
+		}
+		_ = os.Remove(tmpOutputPath + "-shm")
+		_ = os.Remove(tmpOutputPath + "-wal")
+		r.Logger().Info("post-restore integrity check passed")
+	}
+
 	// Copy file to final location.
 	r.Logger().Debug("renaming database from temporary location")
 	if err := os.Rename(tmpOutputPath, opt.OutputPath); err != nil {
@@ -923,18 +934,6 @@ func (r *Replica) restore(ctx context.Context, opt RestoreOptions, restoredTXID 
 	}
 	if err := internal.FsyncDir(filepath.Dir(opt.OutputPath)); err != nil {
 		return fmt.Errorf("sync restore output dir: %w", err)
-	}
-
-	if opt.IntegrityCheck != IntegrityCheckNone {
-		if err := checkIntegrity(ctx, opt.OutputPath, opt.IntegrityCheck); err != nil {
-			if ctx.Err() == nil {
-				_ = os.Remove(opt.OutputPath)
-				_ = os.Remove(opt.OutputPath + "-shm")
-				_ = os.Remove(opt.OutputPath + "-wal")
-			}
-			return fmt.Errorf("post-restore integrity check: %w", err)
-		}
-		r.Logger().Info("post-restore integrity check passed")
 	}
 
 	// Enter follow mode if enabled, continuously applying new LTX files.
@@ -1613,24 +1612,23 @@ func (r *Replica) RestoreV3(ctx context.Context, opt RestoreOptions) error {
 		return fmt.Errorf("apply WAL segments: %w", err)
 	}
 
+	if opt.IntegrityCheck != IntegrityCheckNone {
+		if err := checkIntegrity(ctx, tmpPath, opt.IntegrityCheck); err != nil {
+			_ = os.Remove(tmpPath + "-shm")
+			_ = os.Remove(tmpPath + "-wal")
+			return fmt.Errorf("post-restore integrity check: %w", err)
+		}
+		_ = os.Remove(tmpPath + "-shm")
+		_ = os.Remove(tmpPath + "-wal")
+		r.Logger().Info("post-restore integrity check passed")
+	}
+
 	// Rename to final path.
 	if err := os.Rename(tmpPath, opt.OutputPath); err != nil {
 		return fmt.Errorf("rename to output path: %w", err)
 	}
 	if err := internal.FsyncDir(filepath.Dir(opt.OutputPath)); err != nil {
 		return fmt.Errorf("sync restore output dir: %w", err)
-	}
-
-	if opt.IntegrityCheck != IntegrityCheckNone {
-		if err := checkIntegrity(ctx, opt.OutputPath, opt.IntegrityCheck); err != nil {
-			if ctx.Err() == nil {
-				_ = os.Remove(opt.OutputPath)
-				_ = os.Remove(opt.OutputPath + "-shm")
-				_ = os.Remove(opt.OutputPath + "-wal")
-			}
-			return fmt.Errorf("post-restore integrity check: %w", err)
-		}
-		r.Logger().Info("post-restore integrity check passed")
 	}
 
 	return nil
