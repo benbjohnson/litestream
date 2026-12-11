@@ -2079,6 +2079,87 @@ func TestDB_SyncStatus(t *testing.T) {
 			t.Fatalf("expected remote position error, got: %v", err)
 		}
 	})
+
+	t.Run("InteriorL0GapReportsNotInSync", func(t *testing.T) {
+		ctx := t.Context()
+		db, sqldb := testingutil.MustOpenDBs(t)
+		defer testingutil.MustCloseDBs(t, db, sqldb)
+
+		if _, err := sqldb.ExecContext(ctx, `CREATE TABLE t (id INT);`); err != nil {
+			t.Fatal(err)
+		} else if err := db.SyncAndWait(ctx); err != nil { // TXID 1 -> L9
+			t.Fatal(err)
+		}
+		for id := 1; id <= 3; id++ {
+			if _, err := sqldb.ExecContext(ctx, `INSERT INTO t (id) VALUES (?);`, id); err != nil {
+				t.Fatal(err)
+			} else if err := db.SyncAndWait(ctx); err != nil { // TXID 2, 3, 4 -> L0
+				t.Fatal(err)
+			}
+		}
+
+		if err := db.Replica.Client.DeleteLTXFiles(ctx, []*ltx.FileInfo{{Level: 0, MinTXID: 3, MaxTXID: 3}}); err != nil {
+			t.Fatal(err)
+		}
+
+		status, err := db.SyncStatus(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status.InSync || status.LocalTXID != 4 || status.RemoteTXID != 2 {
+			t.Fatalf("SyncStatus with interior L0 gap = %+v, want {LocalTXID:4 RemoteTXID:2 InSync:false}", status)
+		}
+
+		db.Replica.InvalidatePos()
+		if err := db.Replica.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		status, err = db.SyncStatus(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !status.InSync || status.LocalTXID != 4 || status.RemoteTXID != 4 {
+			t.Fatalf("SyncStatus after repair = %+v, want {LocalTXID:4 RemoteTXID:4 InSync:true}", status)
+		}
+	})
+
+	t.Run("L1AheadWithExpiredL0ReportsInSync", func(t *testing.T) {
+		ctx := t.Context()
+		db, sqldb := testingutil.MustOpenDBs(t)
+		defer testingutil.MustCloseDBs(t, db, sqldb)
+
+		if _, err := sqldb.ExecContext(ctx, `CREATE TABLE t (id INT);`); err != nil {
+			t.Fatal(err)
+		} else if err := db.SyncAndWait(ctx); err != nil { // TXID 1 -> L9
+			t.Fatal(err)
+		}
+		for id := 1; id <= 2; id++ {
+			if _, err := sqldb.ExecContext(ctx, `INSERT INTO t (id) VALUES (?);`, id); err != nil {
+				t.Fatal(err)
+			} else if err := db.SyncAndWait(ctx); err != nil { // TXID 2, 3 -> L0
+				t.Fatal(err)
+			}
+		}
+		if _, err := db.Compact(ctx, 1); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate cloud lifecycle expiring all L0 files while L1 holds TXID 2-3.
+		if err := db.Replica.Client.DeleteLTXFiles(ctx, []*ltx.FileInfo{
+			{Level: 0, MinTXID: 2, MaxTXID: 2},
+			{Level: 0, MinTXID: 3, MaxTXID: 3},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		status, err := db.SyncStatus(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !status.InSync || status.LocalTXID != 3 || status.RemoteTXID != 3 {
+			t.Fatalf("SyncStatus with L1 ahead and L0 empty = %+v, want {LocalTXID:3 RemoteTXID:3 InSync:true}", status)
+		}
+	})
 }
 
 func TestDB_SyncAndWait(t *testing.T) {

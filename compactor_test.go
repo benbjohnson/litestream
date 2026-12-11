@@ -530,13 +530,13 @@ func TestCompactor_Compact_PreservesSnapshotCoveredHistory(t *testing.T) {
 		client := file.NewReplicaClient(t.TempDir())
 		compactor := litestream.NewCompactor(client, slog.Default())
 
-		if _, err := compactor.Compact(context.Background(), 1); err != litestream.ErrNoCompaction {
+		if _, err := compactor.Compact(t.Context(), 1); !errors.Is(err, litestream.ErrNoCompaction) {
 			t.Fatalf("err=%v, want ErrNoCompaction before snapshot exists", err)
 		}
 
 		createTestLTXFile(t, client, litestream.SnapshotLevel, 1, 1)
 		createTestLTXFile(t, client, 0, 2, 2)
-		info, err := compactor.Compact(context.Background(), 1)
+		info, err := compactor.Compact(t.Context(), 1)
 		if err != nil {
 			t.Fatal(err)
 		}

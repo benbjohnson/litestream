@@ -709,7 +709,7 @@ func (db *DB) openLevel0Anchor(maxTXID ltx.TXID) (f *os.File, minTXID ltx.TXID, 
 	minTXID = maxTXID
 	path := db.LTXPath(0, minTXID, maxTXID)
 	f, err = os.Open(path)
-	if os.IsNotExist(err) && maxTXID > 1 {
+	if errors.Is(err, os.ErrNotExist) && maxTXID > 1 {
 		minTXID = 1
 		path = db.LTXPath(0, minTXID, maxTXID)
 		f, err = os.Open(path)
@@ -780,7 +780,7 @@ func (db *DB) currentSnapshotMaxTXID() (ltx.TXID, error) {
 
 func (db *DB) reconcileLocalSnapshots(remoteTXID ltx.TXID) error {
 	entries, err := os.ReadDir(db.LTXLevelDir(0))
-	if os.IsNotExist(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
@@ -791,7 +791,7 @@ func (db *DB) reconcileLocalSnapshots(remoteTXID ltx.TXID) error {
 		if err != nil || minTXID != 1 || maxTXID >= remoteTXID {
 			continue
 		}
-		if err := os.Remove(filepath.Join(db.LTXLevelDir(0), entry.Name())); err != nil && !os.IsNotExist(err) {
+		if err := os.Remove(filepath.Join(db.LTXLevelDir(0), entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
@@ -818,8 +818,11 @@ func (db *DB) deleteSupersededLocalSnapshot(prevTXID, curMinTXID, curMaxTXID ltx
 	if stalePath == db.LTXPath(0, curMinTXID, curMaxTXID) {
 		return // we just (re)uploaded this exact file; it is still the live anchor
 	}
-	if err := os.Remove(stalePath); err != nil && !os.IsNotExist(err) {
-		db.Logger.Warn("failed to remove superseded local snapshot file", "path", stalePath, "error", err)
+	// Best-effort local disk reclamation: the newer LTX file is already durable
+	// on the replica, and reconcileLocalSnapshots cleans up any leftover local
+	// snapshots on resume.
+	if err := os.Remove(stalePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		db.Logger.Debug("failed to remove superseded local snapshot file", "path", stalePath, "error", err)
 	}
 }
 
@@ -924,9 +927,10 @@ type SyncStatus struct {
 }
 
 // SyncStatus returns the current replication status of the database, comparing
-// the local transaction position against the remote replica position. It queries
-// remote L0 files from replica storage (reusing the cached L1 max TXID when
-// populated), so this method may perform I/O.
+// the local transaction position against the remote replica's contiguous
+// position. It queries remote L0 files from replica storage (reusing the cached
+// L1 max TXID when populated, and checking L9 for the base snapshot when L1 is
+// empty), so this method may perform I/O.
 func (db *DB) SyncStatus(ctx context.Context) (SyncStatus, error) {
 	if db.Replica == nil {
 		return SyncStatus{}, fmt.Errorf("no replica configured")
@@ -937,19 +941,15 @@ func (db *DB) SyncStatus(ctx context.Context) (SyncStatus, error) {
 		return SyncStatus{}, fmt.Errorf("local position: %w", err)
 	}
 
-	// The base and legacy boundary snapshots live only at the
-	// snapshot level, so the remote position must consider L9 as well as L0 —
-	// otherwise a replica that has uploaded the base but no increments reads as
-	// out of sync. remoteHead spans both levels.
-	head, _, err := db.Replica.remoteHead(ctx)
+	remotePos, _, err := db.Replica.calcPos(ctx)
 	if err != nil {
 		return SyncStatus{}, fmt.Errorf("remote position: %w", err)
 	}
 
 	return SyncStatus{
 		LocalTXID:  localPos.TXID,
-		RemoteTXID: head.MaxTXID,
-		InSync:     localPos.TXID > 0 && localPos.TXID == head.MaxTXID,
+		RemoteTXID: remotePos.TXID,
+		InSync:     localPos.TXID > 0 && localPos.TXID == remotePos.TXID,
 	}, nil
 }
 
@@ -1902,9 +1902,10 @@ func (db *DB) ensureWALExists(ctx context.Context) (err error) {
 //
 // It does not by itself make the WAL resumable. A restored database has a fresh
 // WAL that does not line up with the anchor's recorded WAL state, so the next
-// DB.sync() re-baselines by writing a full-DB boundary snapshot at the next TXID
-// (routed to L9). That snapshot is a forward continuation of the existing
-// lineage, not a new base -- the backup is never restarted or re-downloaded.
+// DB.sync() re-baselines by writing a full-DB boundary image at the next TXID
+// ([txID, txID], routed to L0). That image is a forward continuation of the
+// existing lineage, not a new base -- the backup is never restarted or
+// re-downloaded.
 func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 	// Get database position from local L0 files
 	dbPos, err := db.Pos()
@@ -3799,7 +3800,7 @@ func (db *DB) CRC64(ctx context.Context) (uint64, ltx.Pos, error) {
 
 // recordMaxLTXFile is the single writer for the maxLTXFileInfos cache. Every
 // path that observes a new max LTX file for a level -- the sync/checkpoint L0
-// writes, the L9 snapshot writes (db.Snapshot and the sync-path base/boundary
+// writes, the L9 snapshot writes (db.Snapshot and the sync-path base/legacy
 // snapshot upload), the compactor's L1..L8 writes, and the read-through fills
 // from remote -- funnels through here so two invariants hold everywhere:
 //

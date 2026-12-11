@@ -381,6 +381,57 @@ func (r *Replica) calcPos(ctx context.Context) (pos ltx.Pos, l0Files []ltx.FileI
 	})
 
 	txID := l1Info.MaxTXID
+	var snapshotInfo ltx.FileInfo
+	var snapshotLoaded bool
+	if txID == 0 && (len(l0Files) == 0 || l0Files[0].MinTXID > 1) {
+		snapItr, err := r.Client.LTXFiles(ctx, SnapshotLevel, 0, false)
+		if err != nil {
+			return pos, nil, fmt.Errorf("max snapshot ltx file: %w", err)
+		}
+		var hasBaseSnapshot bool
+		for snapItr.Next() {
+			item := snapItr.Item()
+			if item.MinTXID == 1 && item.MaxTXID == 1 {
+				hasBaseSnapshot = true
+			}
+			if item.MaxTXID > snapshotInfo.MaxTXID {
+				snapshotInfo = *item
+			}
+		}
+		if err := errors.Join(snapItr.Err(), snapItr.Close()); err != nil {
+			return pos, nil, fmt.Errorf("max snapshot ltx file: %w", err)
+		}
+		snapshotLoaded = true
+
+		if hasBaseSnapshot {
+			// The base snapshot [1,1] lives at L9 rather than L0, so its presence
+			// establishes TXID 1 as the predecessor without assuming subsequent
+			// increments (2..snapshotInfo.MaxTXID) were uploaded.
+			txID = 1
+		} else if snapshotInfo.MaxTXID >= 1 {
+			// A wider snapshot (e.g. periodic [1,k]) exists at L9 without [1,1].
+			// If [1,1] is still staged locally, do not skip it -- otherwise pinned
+			// restores to TXID 1..k-1 lose their only possible base. If [1,1] is
+			// gone locally (e.g. expired history), fall back to TXID 1.
+			localBaseExists := false
+			if r.db != nil {
+				_, err := os.Stat(r.db.LTXPath(0, 1, 1))
+				switch {
+				case err == nil:
+					localBaseExists = true
+				case !errors.Is(err, fs.ErrNotExist):
+					return pos, nil, fmt.Errorf("stat local base snapshot: %w", err)
+				}
+			}
+			if localBaseExists {
+				if len(l0Files) > 0 {
+					return ltx.Pos{}, slices.Clone(l0Files), nil
+				}
+				return ltx.Pos{}, nil, nil
+			}
+			txID = 1
+		}
+	}
 	for i, info := range l0Files {
 		if info.MaxTXID <= txID {
 			continue // already covered by L1 or a snapshot
@@ -396,17 +447,19 @@ func (r *Replica) calcPos(ctx context.Context) (pos ltx.Pos, l0Files []ltx.FileI
 					return pos, nil, fmt.Errorf("stat local gap file: %w", err)
 				}
 			}
-			var snapshotInfo ltx.FileInfo
 			if localUnavailable {
-				snapshotInfo, err = r.MaxLTXFileInfo(ctx, SnapshotLevel)
-				if err != nil {
-					return pos, nil, fmt.Errorf("max snapshot ltx file: %w", err)
+				if !snapshotLoaded {
+					snapshotInfo, err = r.MaxLTXFileInfo(ctx, SnapshotLevel)
+					if err != nil {
+						return pos, nil, fmt.Errorf("max snapshot ltx file: %w", err)
+					}
+					snapshotLoaded = true
 				}
-			}
-			if snapshotInfo.MaxTXID >= info.MinTXID-1 {
-				r.snapshotTransitions.warn(ctx, r.Logger(), 0, SnapshotLevel, txID+1, info.MinTXID, snapshotInfo.MaxTXID, txID+1)
-				txID = max(snapshotInfo.MaxTXID, info.MaxTXID)
-				continue
+				if snapshotInfo.MaxTXID >= info.MinTXID-1 {
+					r.snapshotTransitions.warn(ctx, r.Logger(), 0, SnapshotLevel, txID+1, info.MinTXID, snapshotInfo.MaxTXID, txID+1)
+					txID = max(snapshotInfo.MaxTXID, info.MaxTXID)
+					continue
+				}
 			}
 			r.Logger().Warn("txid gap detected in remote L0 files, resuming replication before gap",
 				"ltx_level", 0,
