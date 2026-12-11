@@ -53,6 +53,14 @@ func (m *StatusMonitor) closeSubscriber(sub *StatusSubscriber) {
 	}
 }
 
+// statusSnapshotBound records the known replica position reflected in a DB's
+// initial full snapshot so only queued events already covered by that exact
+// DB registration and position are suppressed.
+type statusSnapshotBound struct {
+	seq  uint64
+	txid ltx.TXID
+}
+
 // GetFullStatus returns a snapshot of all database statuses.
 func (m *StatusMonitor) GetFullStatus() []DatabaseStatus {
 	statuses, _ := m.getFullStatusWithBounds()
@@ -60,15 +68,17 @@ func (m *StatusMonitor) GetFullStatus() []DatabaseStatus {
 }
 
 // getFullStatusWithBounds returns a snapshot of all database statuses along with
-// the per-database sequence boundary already reflected in each snapshot.
-func (m *StatusMonitor) getFullStatusWithBounds() ([]DatabaseStatus, map[string]uint64) {
+// per-DB snapshot boundaries for databases whose snapshot has a known replica position.
+func (m *StatusMonitor) getFullStatusWithBounds() ([]DatabaseStatus, map[*DB]statusSnapshotBound) {
 	dbs := m.store.DBs()
 	statuses := make([]DatabaseStatus, 0, len(dbs))
-	bounds := make(map[string]uint64, len(dbs))
+	bounds := make(map[*DB]statusSnapshotBound, len(dbs))
 	for _, db := range dbs {
-		status, boundarySeq := m.getDatabaseStatus(db)
+		status, bound, hasBound := m.getDatabaseStatus(db)
 		statuses = append(statuses, status)
-		bounds[status.Path] = boundarySeq
+		if hasBound {
+			bounds[db] = bound
+		}
 	}
 	return statuses, bounds
 }
@@ -85,6 +95,8 @@ func (m *StatusMonitor) NotifySync(db *DB, pos ltx.Pos) {
 			ReplicaTXID: pos.TXID.String(),
 			Status:      "ok",
 		},
+		db:   db,
+		txid: pos.TXID,
 	}
 	m.broadcast(event)
 }
@@ -110,8 +122,8 @@ func (m *StatusMonitor) broadcast(event *StatusEvent) {
 }
 
 // getDatabaseStatus gathers status information for a single database and returns
-// the sequence boundary already reflected in the sampled replica position.
-func (m *StatusMonitor) getDatabaseStatus(db *DB) (DatabaseStatus, uint64) {
+// the snapshot boundary when a known non-zero replica position was sampled.
+func (m *StatusMonitor) getDatabaseStatus(db *DB) (DatabaseStatus, statusSnapshotBound, bool) {
 	status := DatabaseStatus{
 		Path:   db.Path(),
 		Status: "unknown",
@@ -119,16 +131,14 @@ func (m *StatusMonitor) getDatabaseStatus(db *DB) (DatabaseStatus, uint64) {
 
 	status.Enabled = db.IsOpen()
 	if !status.Enabled {
-		m.mu.Lock()
-		boundarySeq := m.seq
-		m.mu.Unlock()
 		status.Status = "disabled"
-		return status, boundarySeq
+		return status, statusSnapshotBound{}, false
 	}
 
 	// Capture the sequence boundary and replica position together under m.mu
-	// so queued sync events up to boundarySeq are already reflected in replicaPos,
-	// while later events (including after a reset) have seq > boundarySeq.
+	// so queued sync events for this DB up to (boundarySeq, replicaPos.TXID)
+	// are already reflected in the snapshot, while later events (including
+	// resets), unknown-position snapshots, and replacement registrations are preserved.
 	m.mu.Lock()
 	boundarySeq := m.seq
 	var replicaPos ltx.Pos
@@ -156,9 +166,16 @@ func (m *StatusMonitor) getDatabaseStatus(db *DB) (DatabaseStatus, uint64) {
 	}
 
 	// Get replica info
+	var bound statusSnapshotBound
+	var hasBound bool
 	if db.Replica != nil {
 		if !replicaPos.IsZero() {
 			status.ReplicaTXID = replicaPos.TXID.String()
+			bound = statusSnapshotBound{
+				seq:  boundarySeq,
+				txid: replicaPos.TXID,
+			}
+			hasBound = true
 		}
 		if db.Replica.Client != nil {
 			status.ReplicaType = db.Replica.Client.Type()
@@ -181,7 +198,7 @@ func (m *StatusMonitor) getDatabaseStatus(db *DB) (DatabaseStatus, uint64) {
 		status.WALSize = fi.Size()
 	}
 
-	return status, boundarySeq
+	return status, bound, hasBound
 }
 
 // StatusSubscriber represents a client subscribed to status events.
@@ -204,7 +221,9 @@ type StatusEvent struct {
 	Database  *DatabaseStatus `json:"database,omitempty"`
 	Error     string          `json:"error,omitempty"`
 
-	seq uint64
+	db   *DB
+	txid ltx.TXID
+	seq  uint64
 }
 
 // DatabaseStatus represents the replication status of a single database.
