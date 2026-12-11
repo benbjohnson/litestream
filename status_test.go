@@ -1,6 +1,8 @@
 package litestream_test
 
 import (
+	"encoding/json"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -88,6 +90,16 @@ func TestStatusMonitor_NotifySync(t *testing.T) {
 			if event.Database.ReplicaTXID != "000000000000002a" {
 				t.Errorf("expected replica_txid '000000000000002a', got %q", event.Database.ReplicaTXID)
 			}
+			if !event.Database.Enabled {
+				t.Error("expected enabled=true in sync event")
+			}
+			raw, err := json.Marshal(event)
+			if err != nil {
+				t.Fatalf("marshal event: %v", err)
+			}
+			if strings.Contains(string(raw), "last_sync_at") {
+				t.Errorf("expected zero last_sync_at to be omitted, got %s", raw)
+			}
 		case <-time.After(time.Second):
 			t.Fatal("timeout waiting for event on sub1")
 		}
@@ -121,32 +133,25 @@ func TestStatusMonitor_NotifySync(t *testing.T) {
 		sub := monitor.Subscribe()
 
 		// Send more events than the buffer size (64)
-		for i := 0; i < 100; i++ {
+		for i := range 100 {
 			monitor.NotifySync(db, ltx.Pos{TXID: ltx.TXID(i)})
 		}
 
-		// Should not block - slow subscriber should be closed
-		// Verify channel is closed
-		select {
-		case _, ok := <-sub.C:
-			// Either we get events or channel is closed, both are fine
-			if !ok {
-				// Channel was closed as expected for slow subscriber
-				return
-			}
-		default:
-			// Channel is empty or closed
+		// Should not block - slow subscriber should be marked overflowed and closed.
+		if !sub.Overflowed() {
+			t.Fatal("expected slow subscriber to be marked overflowed")
 		}
 
-		// Drain any remaining events
-		for {
+		// Drain buffered events and verify the channel is actually closed.
+		closed := false
+		for !closed {
 			select {
 			case _, ok := <-sub.C:
 				if !ok {
-					return // Channel closed
+					closed = true
 				}
 			default:
-				return // No more events
+				t.Fatal("expected slow subscriber channel to be closed, but it remained open")
 			}
 		}
 	})
@@ -258,32 +263,26 @@ func TestStatusMonitor_ConcurrentAccess(t *testing.T) {
 	var wg sync.WaitGroup
 
 	// Concurrent subscribers
-	for i := 0; i < 10; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 10 {
+		wg.Go(func() {
 			sub := monitor.Subscribe()
 			time.Sleep(10 * time.Millisecond)
 			monitor.Unsubscribe(sub)
-		}()
+		})
 	}
 
 	// Concurrent notifications
-	for i := 0; i < 10; i++ {
-		wg.Add(1)
-		go func(txid int) {
-			defer wg.Done()
-			monitor.NotifySync(db, ltx.Pos{TXID: ltx.TXID(txid)})
-		}(i)
+	for i := range 10 {
+		wg.Go(func() {
+			monitor.NotifySync(db, ltx.Pos{TXID: ltx.TXID(i)})
+		})
 	}
 
 	// Concurrent status reads
-	for i := 0; i < 10; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 10 {
+		wg.Go(func() {
 			_ = monitor.GetFullStatus()
-		}()
+		})
 	}
 
 	wg.Wait()

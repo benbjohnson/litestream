@@ -76,9 +76,9 @@ type Replica struct {
 	// Disabled by default to prevent silent data loss scenarios.
 	AutoRecoverEnabled bool
 
-	// AfterSync is called after LTX files are uploaded to the replica.
-	// Only fires when actual replication occurs (TXID advances).
-	// May be nil.
+	// AfterSync is called after LTX files are uploaded to the replica during sync
+	// (including gap-repair snapshots). Routine compactions and scheduled snapshots
+	// do not invoke AfterSync. May be nil.
 	AfterSync func(pos ltx.Pos)
 }
 
@@ -270,6 +270,9 @@ func (r *Replica) syncOnce(ctx context.Context, maxSyncLTXFiles int) (result rep
 			}
 			r.SetPos(ltx.Pos{TXID: info.MaxTXID})
 			result.synced = true
+			if r.AfterSync != nil {
+				r.AfterSync(r.Pos())
+			}
 			break
 		}
 		r.SetPos(ltx.Pos{TXID: txID})

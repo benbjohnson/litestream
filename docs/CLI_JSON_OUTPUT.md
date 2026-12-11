@@ -107,7 +107,11 @@ JSON document. The stream continues until the client disconnects.
 
 `full` events are the initial snapshot. The daemon emits one `full` event per
 database when the client connects. `sync` events are incremental updates emitted
-on each replica upload.
+when L0 files or gap-repair snapshots are uploaded during replica sync (routine
+compactions and scheduled snapshots do not emit `sync` events). If a slow
+subscriber overflows its bounded queue, the daemon emits a terminal `overflow`
+event and closes the stream; the CLI exits with an error so callers can
+resubscribe.
 
 ```ndjson
 {"type":"full","timestamp":"2026-04-24T12:00:00Z","database":{"path":"/var/lib/app.db","enabled":true,"local_txid":"0000000000000004","replica_txid":"0000000000000004","last_sync_at":"2026-04-24T12:00:00Z","status":"ok"}}
@@ -116,15 +120,16 @@ on each replica upload.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `type` | string | Event type: `full` for the initial per-database snapshot, or `sync` for a replica upload. |
+| `type` | string | Event type: `full` for the initial per-database snapshot, `sync` for a replica upload, or `overflow` when the subscriber queue overflows. |
 | `timestamp` | string | Event timestamp in RFC 3339 format. |
-| `database` | object | Database status payload. |
+| `database` | object | Database status payload (present on `full` and `sync` events). |
+| `error` | string | Error message (present on `overflow` events). |
 | `database.path` | string | SQLite database path. |
 | `database.enabled` | boolean | Whether replication is enabled for the database in the daemon. |
 | `database.local_txid` | string | Latest local LTX transaction ID, when available. |
 | `database.replica_txid` | string | Latest transaction ID uploaded to the replica, when available. |
 | `database.last_sync_at` | string | Last successful replica sync time in RFC 3339 format, when available. |
-| `database.status` | string | Current database status: `ok`, `syncing`, `disabled`, `error`, or `initializing`. |
+| `database.status` | string | Current database status: `ok`, `disabled`, `error`, or `initializing`. |
 | `database.sync_lag` | number | Difference between local and replica transaction IDs, when non-zero. |
 | `database.replica_type` | string | Replica client type, when configured. |
 | `database.db_size_bytes` | number | SQLite database file size in bytes, when available. |
