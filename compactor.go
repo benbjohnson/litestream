@@ -35,6 +35,12 @@ type Compactor struct {
 	// policies handle retention instead. Local file cleanup still occurs.
 	RetentionEnabled bool
 
+	// SpillDir, when set, lets the ltx encoder spill the output page index of
+	// a very large compaction to a temp file in that directory instead of
+	// holding it in memory (ltx#96). DB sets it to the database meta
+	// directory, which is writable even in the hardened image.
+	SpillDir string
+
 	// CompactionVerifyErrorCounter is incremented when post-compaction
 	// verification fails. Optional; if nil, no metric is recorded.
 	CompactionVerifyErrorCounter prometheus.Counter
@@ -134,8 +140,10 @@ func (c *Compactor) MaxLTXFileInfo(ctx context.Context, level int) (ltx.FileInfo
 
 // Compact compacts source level files into the destination level.
 // Returns ErrNoCompaction if there are no files to compact.
-func (c *Compactor) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, error) {
+func (c *Compactor) Compact(ctx context.Context, dstLevel int) (info *ltx.FileInfo, err error) {
 	srcLevel := dstLevel - 1
+	producerCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	prevMaxInfo, err := c.MaxLTXFileInfo(ctx, dstLevel)
 	if err != nil {
@@ -150,11 +158,18 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, e
 	defer itr.Close()
 
 	var rdrs []io.Reader
+	var done chan struct{}
 	defer func() {
+		cancel()
 		for _, rd := range rdrs {
 			if closer, ok := rd.(io.Closer); ok {
-				_ = closer.Close()
+				if closeErr := closer.Close(); closeErr != nil {
+					err = errors.Join(err, fmt.Errorf("close compaction input: %w", closeErr))
+				}
 			}
+		}
+		if done != nil {
+			<-done
 		}
 	}()
 
@@ -254,11 +269,11 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, e
 			}
 		}
 
-		f, err := c.client.OpenLTXFile(ctx, info.Level, info.MinTXID, info.MaxTXID, 0, 0)
+		f, err := c.client.OpenLTXFile(producerCtx, info.Level, info.MinTXID, info.MaxTXID, 0, 0)
 		if err != nil {
 			return nil, fmt.Errorf("open ltx file: %w", err)
 		}
-		rdrs = append(rdrs, internal.NewResumableReader(ctx, c.client, info.Level, info.MinTXID, info.MaxTXID, info.Size, f, c.logger))
+		rdrs = append(rdrs, internal.NewResumableReader(producerCtx, c.client, info.Level, info.MinTXID, info.MaxTXID, info.Size, f, c.logger))
 	}
 	if err := itr.Close(); err != nil {
 		return nil, fmt.Errorf("close source iterator: %w", err)
@@ -268,11 +283,13 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, e
 	}
 
 	pr, pw := io.Pipe()
+	done = make(chan struct{})
 	go func() {
-		_ = pw.CloseWithError(compactLTX(ctx, pw, rdrs))
+		defer close(done)
+		_ = pw.CloseWithError(compactLTX(producerCtx, pw, rdrs, c.SpillDir))
 	}()
 
-	info, err := c.client.WriteLTXFile(ctx, dstLevel, minTXID, maxTXID, pr)
+	info, err = c.client.WriteLTXFile(ctx, dstLevel, minTXID, maxTXID, pr)
 	_ = pr.CloseWithError(err)
 	if err != nil {
 		return nil, fmt.Errorf("write ltx file: %w", err)
@@ -297,7 +314,7 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, e
 	return info, nil
 }
 
-func compactLTX(ctx context.Context, w io.Writer, sources []io.Reader) error {
+func compactLTX(ctx context.Context, w io.Writer, sources []io.Reader, spillDir string) error {
 	readers := make([]io.Reader, len(sources))
 	var flags uint32
 	var checksumEndpoints []int
@@ -315,11 +332,13 @@ func compactLTX(ctx context.Context, w io.Writer, sources []io.Reader) error {
 		}
 	}
 	if flags == ltx.HeaderFlagNoChecksum {
+		var wg sync.WaitGroup
+		defer wg.Wait()
 		for _, i := range checksumEndpoints {
 			r := readers[i]
 			pr, pw := io.Pipe()
 			defer func() { _ = pr.Close() }()
-			go func() { _ = pw.CloseWithError(copyLTXWithoutChecksums(pw, r)) }()
+			wg.Go(func() { _ = pw.CloseWithError(copyLTXWithoutChecksums(pw, r, spillDir)) })
 			readers[i] = pr
 		}
 	}
@@ -328,10 +347,11 @@ func compactLTX(ctx context.Context, w io.Writer, sources []io.Reader) error {
 		return fmt.Errorf("new ltx compactor: %w", err)
 	}
 	comp.HeaderFlags = flags
+	comp.SetSpillDir(spillDir)
 	return comp.Compact(ctx)
 }
 
-func copyLTXWithoutChecksums(w io.Writer, r io.Reader) (err error) {
+func copyLTXWithoutChecksums(w io.Writer, r io.Reader, spillDir string) (err error) {
 	dec := ltx.NewDecoder(r)
 	dec.SetRetainPageIndex(false)
 	if err := dec.DecodeHeader(); err != nil {
@@ -345,6 +365,7 @@ func copyLTXWithoutChecksums(w io.Writer, r io.Reader) (err error) {
 	if err != nil {
 		return err
 	}
+	enc.SetSpillDir(spillDir)
 	defer func() {
 		if cerr := enc.Cleanup(); cerr != nil {
 			err = errors.Join(err, cerr)
