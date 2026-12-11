@@ -648,6 +648,119 @@ func (r *countedLTXReader) Close() error {
 	return r.ReadCloser.Close()
 }
 
+func TestCompactor_Compact_MaxSourceFiles_PartialFailure(t *testing.T) {
+	openErr := errors.New("injected second-batch open failure")
+	writeErr := errors.New("injected second-batch write failure")
+	closeErr := errors.New("injected input close failure")
+
+	for _, tt := range []struct {
+		name       string
+		failOpenAt ltx.TXID
+		failWrite  ltx.TXID
+		failClose  ltx.TXID
+		wantErr    error
+		wantInfo   [2]int
+		wantRanges [][2]int
+	}{
+		{
+			name:       "SecondBatchOpenError",
+			failOpenAt: 5,
+			wantErr:    openErr,
+			wantInfo:   [2]int{1, 4},
+			wantRanges: [][2]int{{1, 4}},
+		},
+		{
+			name:       "SecondBatchWriteError",
+			failWrite:  5,
+			wantErr:    writeErr,
+			wantInfo:   [2]int{1, 4},
+			wantRanges: [][2]int{{1, 4}},
+		},
+		{
+			name:       "FirstBatchCloseError",
+			failClose:  4,
+			wantErr:    closeErr,
+			wantInfo:   [2]int{1, 4},
+			wantRanges: [][2]int{{1, 4}},
+		},
+		{
+			name:       "SecondBatchCloseError",
+			failClose:  8,
+			wantErr:    closeErr,
+			wantInfo:   [2]int{5, 8},
+			wantRanges: [][2]int{{1, 4}, {5, 8}},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			base := file.NewReplicaClient(t.TempDir())
+			for i := ltx.TXID(1); i <= 10; i++ {
+				createTestLTXFile(t, base, 0, i, i)
+			}
+
+			client := &mock.ReplicaClient{
+				LTXFilesFunc: base.LTXFiles,
+				OpenLTXFileFunc: func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+					if tt.failOpenAt != 0 && level == 0 && minTXID == tt.failOpenAt {
+						return nil, openErr
+					}
+					r, err := base.OpenLTXFile(ctx, level, minTXID, maxTXID, offset, size)
+					if err != nil {
+						return nil, err
+					}
+					if tt.failClose != 0 && level == 0 && minTXID == tt.failClose {
+						return &failingCloseReader{ReadCloser: r, err: closeErr}, nil
+					}
+					return r, nil
+				},
+				WriteLTXFileFunc: func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+					if tt.failWrite != 0 && level == 1 && minTXID == tt.failWrite {
+						return nil, writeErr
+					}
+					return base.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
+				},
+			}
+
+			c := litestream.NewCompactor(client, slog.Default())
+			c.MaxSourceFiles = 4
+
+			info, err := c.Compact(ctx, 1)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("Compact() error = %v, want %v", err, tt.wantErr)
+			}
+			if info == nil || info.Level != 1 || int(info.MinTXID) != tt.wantInfo[0] || int(info.MaxTXID) != tt.wantInfo[1] {
+				t.Fatalf("Compact() info = %+v, want L1 %v", info, tt.wantInfo)
+			}
+
+			itr, err := base.LTXFiles(ctx, 1, 0, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ranges [][2]int
+			for itr.Next() {
+				item := itr.Item()
+				ranges = append(ranges, [2]int{int(item.MinTXID), int(item.MaxTXID)})
+			}
+			if err := itr.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(ranges, tt.wantRanges) {
+				t.Fatalf("L1 ranges = %v, want %v", ranges, tt.wantRanges)
+			}
+		})
+	}
+}
+
+type failingCloseReader struct {
+	io.ReadCloser
+	err error
+}
+
+func (r *failingCloseReader) Close() error {
+	_ = r.ReadCloser.Close()
+	return r.err
+}
+
 func TestCompactor_CompactChecksumModes(t *testing.T) {
 	const pageSize = 512
 	for _, tc := range []struct {

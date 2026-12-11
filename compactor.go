@@ -28,9 +28,10 @@ type Compactor struct {
 	logger              *slog.Logger
 	snapshotTransitions snapshotTransitionLog
 
-	// MaxSourceFiles is the most source files merged into one destination file.
-	// When more are pending, Compact writes several destination files in sequence.
-	// Zero or less means no limit.
+	// MaxSourceFiles is the target maximum number of source files merged into one
+	// destination file; overlapping L1+ sources may join the current batch so
+	// splitting never leaves a hole. When more are pending, Compact writes several
+	// destination files in sequence. Zero or less means no limit.
 	MaxSourceFiles int
 
 	// VerifyCompaction enables post-compaction TXID consistency verification.
@@ -174,6 +175,9 @@ func (c *Compactor) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, e
 		if errors.Is(err, ErrNoCompaction) {
 			return last, nil
 		} else if err != nil {
+			if info == nil {
+				info = last
+			}
 			return info, err
 		}
 	}
