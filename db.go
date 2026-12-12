@@ -238,6 +238,7 @@ func (enc *verifyingLTXEncoder) EncodePage(hdr ltx.PageHeader, data []byte) erro
 // These fields are threaded through sync/checkpoint methods via pointer.
 type syncState struct {
 	truncatePassiveFailed bool
+	walContinuityVerified bool
 
 	// syncedSinceCheckpoint tracks whether any data has been synced since
 	// the last checkpoint. Used to prevent time-based checkpoints from
@@ -890,6 +891,7 @@ func (db *DB) Open() (err error) {
 	}
 	// Recreate context for fresh start (handles reopen after close)
 	db.ctx, db.cancel = context.WithCancel(context.Background())
+	db.syncState.walContinuityVerified = false
 	db.mu.Unlock()
 
 	// Close deletes the per-database series, so recreate them.
@@ -1873,6 +1875,7 @@ func (db *DB) verifyWithExecutor(ctx context.Context, exec *syncExecutor, proof 
 
 	if exec.pos.TXID == 0 {
 		info.offset = WALHeaderSize
+		exec.state.walContinuityVerified = true
 		return info, nil // first sync
 	}
 
@@ -1942,6 +1945,21 @@ func (db *DB) verifyWithExecutor(ctx context.Context, exec *syncExecutor, proof 
 		info.resetWAL = true
 		db.Logger.Debug("wal reset", "reason", info.reason, "proof_available", proof != nil, "continuity_proven", proven, "snapshotting", info.snapshotting)
 		return info, nil
+	} else if !exec.state.walContinuityVerified && info.offset > WALHeaderSize {
+		ok, err := db.verifyWALContinuity(ctx, uint64(exec.pos.TXID), info.offset, info.salt1, info.salt2)
+		if err != nil {
+			return info, fmt.Errorf("verify wal continuity: %w", err)
+		}
+		if !ok {
+			info.offset = WALHeaderSize
+			info.salt1, info.salt2 = salt1, salt2
+			info.snapshotting = true
+			info.reason = "wal continuity checksum mismatch or unavailable"
+			return info, nil
+		}
+		exec.state.walContinuityVerified = true
+	} else {
+		exec.state.walContinuityVerified = true
 	}
 
 	// Handle edge case where we're at WAL header (WALOffset=32, WALSize=0).
@@ -2474,6 +2492,8 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 		}
 		return result, fmt.Errorf("close ltx file: %w", err)
 	}
+	finalOffset := info.offset + sz
+	checksum1, checksum2 := rd.CommitChecksum()
 
 	// Atomically rename file to final path.
 	db.setSyncDiagPhase(diagPhaseRenameLTX, func(s *diagState) {
@@ -2493,6 +2513,9 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 		db.maxLTXFileInfos.Unlock()
 		db.invalidatePosCache()
 		return result, fmt.Errorf("sync ltx dir: %w", err)
+	}
+	if err := db.writeWALContinuityChecksum(uint64(txID), finalOffset, rd.salt1, rd.salt2, checksum1, checksum2); err != nil {
+		db.Logger.Warn("failed to persist wal continuity checksum", "error", err)
 	}
 
 	db.lastLTXPage = nil
@@ -2516,8 +2539,8 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 	// This is the WALOffset + WALSize from the LTX we just created.
 	// Using this instead of file size prevents issue #997 where stale
 	// frames with old salt values cause perpetual checkpoint triggering.
-	finalOffset := info.offset + sz
 	result.newWALSize = finalOffset
+	exec.state.walContinuityVerified = true
 
 	if walSize, err := db.walFileSize(); err == nil {
 		result.syncedToWALEnd = finalOffset == walSize
