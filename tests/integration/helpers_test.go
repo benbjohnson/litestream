@@ -4,6 +4,8 @@ package integration
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -84,5 +86,35 @@ func TestTestDB_GenerateLoadStopsAtEarlierDeadline(t *testing.T) {
 	}
 	if ctx.Err() != context.DeadlineExceeded {
 		t.Fatalf("context error=%v, want %v", ctx.Err(), context.DeadlineExceeded)
+	}
+}
+
+func TestTestDB_PreserveLitestreamLogAndTail(t *testing.T) {
+	db := SetupTestDB(t, "preserve-log")
+	logPath := filepath.Join(db.TempDir, "litestream.log")
+	original := "line 1\nline 2\n\nline 3\nError: close store: busy\n"
+	if err := os.WriteFile(logPath, []byte(original), 0600); err != nil {
+		t.Fatalf("write litestream.log: %v", err)
+	}
+
+	if got, want := db.LitestreamLogTail(2), "line 3\nError: close store: busy"; got != want {
+		t.Fatalf("LitestreamLogTail(2) = %q, want %q", got, want)
+	}
+
+	savedPath, err := db.PreserveLitestreamLog("litestream-cycle-109.log")
+	if err != nil {
+		t.Fatalf("PreserveLitestreamLog: %v", err)
+	}
+
+	if err := os.WriteFile(logPath, []byte("new run\n"), 0600); err != nil {
+		t.Fatalf("overwrite litestream.log: %v", err)
+	}
+
+	preserved, err := os.ReadFile(savedPath)
+	if err != nil {
+		t.Fatalf("read preserved log: %v", err)
+	}
+	if string(preserved) != original {
+		t.Fatalf("preserved log = %q, want %q", string(preserved), original)
 	}
 }

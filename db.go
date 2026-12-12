@@ -25,6 +25,7 @@ import (
 	"github.com/superfly/ltx"
 	"golang.org/x/sync/semaphore"
 	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 
 	"github.com/benbjohnson/litestream/internal"
 )
@@ -1194,7 +1195,7 @@ func (db *DB) Close(ctx context.Context) (err error) {
 
 	// Perform a final db sync, if initialized.
 	if db.db != nil {
-		if _, e := db.syncLocked(ctx, 0); e != nil {
+		if e := db.syncDBForShutdownWithRetry(ctx, dbShutdownSyncer{db: db}); e != nil {
 			err = e
 		}
 	}
@@ -1249,6 +1250,187 @@ func (db *DB) Close(ctx context.Context) (err error) {
 	return err
 }
 
+type shutdownSyncer interface {
+	Sync(ctx context.Context) error
+}
+
+type dbShutdownSyncer struct {
+	db *DB
+}
+
+func (s dbShutdownSyncer) Sync(ctx context.Context) error {
+	_, err := s.db.syncLocked(ctx, 0, false)
+	return err
+}
+
+var (
+	errWALBoundaryBusy       = errors.New("SQLITE_BUSY: committed WAL boundary unavailable")
+	errWALGenerationChanged  = errors.New("WAL generation changed while reading committed boundary")
+	errShutdownDBSyncTimeout = errors.New("shutdown db sync retry timeout")
+)
+
+func withDoneCancel(ctx context.Context, done <-chan struct{}) (context.Context, func()) {
+	if done == nil {
+		return ctx, func() {}
+	}
+	doneCtx, cancel := context.WithCancelCause(ctx)
+	select {
+	case <-done:
+		cancel(ErrShutdownInterrupted)
+		return doneCtx, func() {}
+	default:
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		select {
+		case <-done:
+			cancel(ErrShutdownInterrupted)
+		case <-doneCtx.Done():
+		}
+	})
+	return doneCtx, func() {
+		cancel(nil)
+		wg.Wait()
+	}
+}
+
+func isShutdownSyncRetryable(err error) bool {
+	if err == nil {
+		return false
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		hasNonNil := false
+		for _, e := range multi.Unwrap() {
+			if e == nil {
+				continue
+			}
+			hasNonNil = true
+			if !isShutdownSyncRetryable(e) {
+				return false
+			}
+		}
+		return hasNonNil
+	}
+	if wrapped := errors.Unwrap(err); wrapped != nil {
+		return isShutdownSyncRetryable(wrapped)
+	}
+	if sqliteErr, ok := errors.AsType[*sqlite.Error](err); ok {
+		return sqliteErr.Code()&0xff == sqlite3.SQLITE_BUSY
+	}
+	return errors.Is(err, errWALBoundaryBusy) || errors.Is(err, errWALGenerationChanged)
+}
+
+func shutdownCallerCancelError(ctx context.Context, lastErr error) error {
+	cause := context.Cause(ctx)
+	if cause != nil && !errors.Is(cause, ctx.Err()) {
+		return errors.Join(cause, ctx.Err(), lastErr)
+	}
+	return errors.Join(cause, lastErr)
+}
+
+func (db *DB) syncDBForShutdownWithRetry(ctx context.Context, syncer shutdownSyncer) error {
+	done := db.Done
+	startTime := time.Now()
+
+	if done != nil {
+		select {
+		case <-done:
+			db.Logger.Warn("shutdown db sync skipped, interrupted by signal",
+				"attempts", 0,
+				"duration", time.Since(startTime))
+			return fmt.Errorf("shutdown db sync after 0 attempts: %w", ErrShutdownInterrupted)
+		default:
+		}
+	}
+
+	baseCtx, cancelDone := withDoneCancel(ctx, done)
+	defer cancelDone()
+
+	attempt := 1
+	lastErr := syncer.Sync(baseCtx)
+	if lastErr == nil {
+		return nil
+	}
+	if errors.Is(context.Cause(baseCtx), ErrShutdownInterrupted) {
+		db.Logger.Warn("shutdown db sync interrupted by signal",
+			"attempts", attempt,
+			"duration", time.Since(startTime),
+			"error", lastErr)
+		return fmt.Errorf("shutdown db sync after %d attempts: %w", attempt, ErrShutdownInterrupted)
+	}
+	if ctx.Err() != nil {
+		return shutdownCallerCancelError(ctx, lastErr)
+	}
+
+	timeout := db.ShutdownSyncTimeout
+	if timeout == 0 || !isShutdownSyncRetryable(lastErr) {
+		return lastErr
+	}
+
+	interval := db.ShutdownSyncInterval
+	if interval == 0 {
+		interval = DefaultShutdownSyncInterval
+	}
+	retryInterval := min(interval, 50*time.Millisecond)
+
+	retryCtx, retryCancel := context.WithTimeoutCause(baseCtx, timeout, errShutdownDBSyncTimeout)
+	defer retryCancel()
+
+	handleRetryStop := func() error {
+		if errors.Is(context.Cause(retryCtx), ErrShutdownInterrupted) {
+			db.Logger.Warn("shutdown db sync interrupted by signal",
+				"attempts", attempt,
+				"duration", time.Since(startTime),
+				"error", lastErr)
+			return fmt.Errorf("shutdown db sync after %d attempts: %w", attempt, ErrShutdownInterrupted)
+		}
+		if ctx.Err() != nil {
+			return shutdownCallerCancelError(ctx, lastErr)
+		}
+		db.Logger.Error("shutdown db sync failed after timeout",
+			"attempts", attempt,
+			"duration", time.Since(startTime),
+			"error", lastErr)
+		return fmt.Errorf("shutdown db sync timeout after %d attempts: %w", attempt, errors.Join(retryCtx.Err(), lastErr))
+	}
+
+	for {
+		db.Logger.Debug("shutdown db sync busy, retrying",
+			"attempts", attempt,
+			"error", lastErr,
+			"retry_in", retryInterval)
+
+		timer := time.NewTimer(retryInterval)
+		select {
+		case <-retryCtx.Done():
+			timer.Stop()
+			return handleRetryStop()
+		case <-timer.C:
+		}
+
+		if retryCtx.Err() != nil {
+			return handleRetryStop()
+		}
+
+		attempt++
+		if err := syncer.Sync(retryCtx); err == nil {
+			db.Logger.Info("shutdown db sync succeeded after retry",
+				"attempts", attempt,
+				"duration", time.Since(startTime))
+			return nil
+		} else {
+			lastErr = err
+		}
+
+		if retryCtx.Err() != nil {
+			return handleRetryStop()
+		}
+		if !isShutdownSyncRetryable(lastErr) {
+			return lastErr
+		}
+	}
+}
+
 // syncReplicaWithRetry attempts to sync the replica with retry logic for shutdown.
 // It retries until success, timeout, or context cancellation. If db.Done is non-nil,
 // closing it cancels any in-flight sync attempt and exits the retry loop.
@@ -1258,48 +1440,32 @@ func (db *DB) syncReplicaWithRetry(ctx context.Context) error {
 		return nil
 	}
 
+	done := db.Done
 	timeout := db.ShutdownSyncTimeout
 	interval := db.ShutdownSyncInterval
 
-	// If timeout is zero, just try once (no retry)
 	if timeout == 0 {
 		return db.Replica.Sync(ctx)
 	}
 
-	// Use default interval if not set
 	if interval == 0 {
 		interval = DefaultShutdownSyncInterval
 	}
 
-	// Create deadline context for total retry duration.
 	deadlineCtx, deadlineCancel := context.WithTimeout(ctx, timeout)
 	defer deadlineCancel()
 
-	// If db.Done is set, derive a context that cancels when done is closed
-	// so that in-flight Replica.Sync calls are interrupted immediately.
-	syncCtx := deadlineCtx
-	if db.Done != nil {
-		var syncCancel context.CancelFunc
-		syncCtx, syncCancel = context.WithCancel(deadlineCtx)
-		go func() {
-			select {
-			case <-db.Done:
-				syncCancel()
-			case <-deadlineCtx.Done():
-				syncCancel()
-			}
-		}()
-	}
+	syncCtx, cancelDone := withDoneCancel(deadlineCtx, done)
+	defer cancelDone()
 
 	var lastErr error
 	attempt := 0
 	startTime := time.Now()
 
 	for {
-		// Check if done is already closed before attempting sync
-		if db.Done != nil {
+		if done != nil {
 			select {
-			case <-db.Done:
+			case <-done:
 				db.Logger.Warn("shutdown sync skipped, interrupted by signal",
 					"attempts", attempt,
 					"duration", time.Since(startTime))
@@ -1310,7 +1476,6 @@ func (db *DB) syncReplicaWithRetry(ctx context.Context) error {
 
 		attempt++
 
-		// Try sync
 		if err := db.Replica.Sync(syncCtx); err == nil {
 			if attempt > 1 {
 				db.Logger.Info("shutdown sync succeeded after retry",
@@ -1322,7 +1487,6 @@ func (db *DB) syncReplicaWithRetry(ctx context.Context) error {
 			lastErr = err
 		}
 
-		// Check if we should stop retrying (done signal or timeout)
 		select {
 		case <-deadlineCtx.Done():
 			db.Logger.Error("shutdown sync failed after timeout",
@@ -1330,7 +1494,7 @@ func (db *DB) syncReplicaWithRetry(ctx context.Context) error {
 				"duration", time.Since(startTime),
 				"error", lastErr)
 			return fmt.Errorf("shutdown sync timeout after %d attempts: %w", attempt, lastErr)
-		case <-db.Done:
+		case <-done:
 			db.Logger.Warn("shutdown sync interrupted by signal",
 				"attempts", attempt,
 				"duration", time.Since(startTime),
@@ -1339,8 +1503,7 @@ func (db *DB) syncReplicaWithRetry(ctx context.Context) error {
 		default:
 		}
 
-		// Log retry with hint about second signal if interruptible
-		if db.Done != nil {
+		if done != nil {
 			db.Logger.Warn("shutdown sync failed, retrying (press Ctrl+C again to skip)",
 				"attempts", attempt,
 				"error", lastErr,
@@ -1354,12 +1517,14 @@ func (db *DB) syncReplicaWithRetry(ctx context.Context) error {
 				"remaining", time.Until(startTime.Add(timeout)))
 		}
 
-		// Wait before retry, but also listen for done signal
+		timer := time.NewTimer(interval)
 		select {
-		case <-time.After(interval):
+		case <-timer.C:
 		case <-deadlineCtx.Done():
+			timer.Stop()
 			return fmt.Errorf("shutdown sync timeout after %d attempts: %w", attempt, lastErr)
-		case <-db.Done:
+		case <-done:
+			timer.Stop()
 			db.Logger.Warn("shutdown sync interrupted by signal",
 				"attempts", attempt,
 				"duration", time.Since(startTime))
@@ -1614,7 +1779,7 @@ func (db *DB) syncOnce(ctx context.Context, maxSyncWALBytes int64) (syncResult, 
 			return syncResult{}, err
 		}
 		defer db.execSem.Release(1)
-		return db.syncLocked(ctx, maxSyncWALBytes)
+		return db.syncLocked(ctx, maxSyncWALBytes, true)
 	}()
 	if err == nil && !result.limited {
 		db.maybeUpdateLocalLTXMetrics(result.synced)
@@ -1643,7 +1808,7 @@ func addDurationToCounter(counter prometheus.Counter, d time.Duration) {
 	}
 }
 
-func (db *DB) syncLocked(ctx context.Context, maxSyncWALBytes int64) (result syncResult, err error) {
+func (db *DB) syncLocked(ctx context.Context, maxSyncWALBytes int64, checkpoint bool) (result syncResult, err error) {
 	db.beginSyncDiag(diagOpSync)
 	defer func() { db.finishSyncDiag(err) }()
 
@@ -1704,7 +1869,7 @@ func (db *DB) syncLocked(ctx context.Context, maxSyncWALBytes int64) (result syn
 	// emergency truncate threshold must be honored even mid catch-up:
 	// sustained writes could otherwise keep every chunk limited and defer the
 	// truncate checkpoint indefinitely, growing the WAL without bound.
-	if !result.limited || result.syncedToWALEnd || db.exceedsTruncateThreshold(result.origWALSize) {
+	if checkpoint && (!result.limited || result.syncedToWALEnd || db.exceedsTruncateThreshold(result.origWALSize)) {
 		db.setSyncDiagPhase(diagPhaseCheckpointIfNeeded, func(s *diagState) {
 			s.txID = exec.pos.TXID
 			s.lastSyncedWALOffset = exec.state.lastSyncedWALOffset
@@ -2256,7 +2421,7 @@ func (db *DB) walIndexMaxFrame(ctx context.Context, salt1, salt2 uint32) (int, e
 			}
 			return 0, fmt.Errorf("query committed WAL frames: %w", err)
 		} else if busy != 0 {
-			err = fmt.Errorf("SQLITE_BUSY: committed WAL boundary unavailable")
+			err = errWALBoundaryBusy
 			continue
 		} else if n < 0 {
 			return 0, fmt.Errorf("committed WAL boundary unavailable: frames=%d", n)
@@ -2265,7 +2430,7 @@ func (db *DB) walIndexMaxFrame(ctx context.Context, salt1, salt2 uint32) (int, e
 		if err != nil {
 			return 0, fmt.Errorf("verify WAL generation: %w", err)
 		} else if binary.BigEndian.Uint32(hdr[16:]) != salt1 || binary.BigEndian.Uint32(hdr[20:]) != salt2 {
-			return 0, fmt.Errorf("WAL generation changed while reading committed boundary")
+			return 0, errWALGenerationChanged
 		}
 		return n, nil
 	}

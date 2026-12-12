@@ -284,6 +284,7 @@ func (db *TestDB) StartLitestream() error {
 		logFile.Close()
 		return fmt.Errorf("start litestream: %w", err)
 	}
+	_ = logFile.Close()
 
 	db.LitestreamCmd = cmd
 	db.LitestreamPID = cmd.Process.Pid
@@ -291,7 +292,6 @@ func (db *TestDB) StartLitestream() error {
 	time.Sleep(2 * time.Second)
 
 	if cmd.ProcessState != nil && cmd.ProcessState.Exited() {
-		logFile.Close()
 		return fmt.Errorf("litestream exited immediately")
 	}
 
@@ -317,6 +317,7 @@ func (db *TestDB) StartLitestreamWithConfig(configPath string) error {
 		logFile.Close()
 		return fmt.Errorf("start litestream: %w", err)
 	}
+	_ = logFile.Close()
 
 	db.LitestreamCmd = cmd
 	db.LitestreamPID = cmd.Process.Pid
@@ -486,6 +487,40 @@ func (db *TestDB) GetLitestreamLog() (string, error) {
 		return "", err
 	}
 	return string(content), nil
+}
+
+func (db *TestDB) PreserveLitestreamLog(name string) (string, error) {
+	srcPath := filepath.Join(db.TempDir, "litestream.log")
+	data, err := os.ReadFile(srcPath)
+	if err != nil {
+		return "", err
+	}
+	dstPath := filepath.Join(db.TempDir, name)
+	if err := os.WriteFile(dstPath, data, 0600); err != nil {
+		return "", err
+	}
+	return dstPath, nil
+}
+
+func (db *TestDB) LitestreamLogTail(maxLines int) string {
+	if maxLines <= 0 {
+		return ""
+	}
+	content, err := db.GetLitestreamLog()
+	if err != nil {
+		return ""
+	}
+	rawLines := strings.Split(strings.TrimRight(content, "\r\n"), "\n")
+	var lines []string
+	for _, line := range rawLines {
+		if strings.TrimSpace(line) != "" {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) > maxLines {
+		lines = lines[len(lines)-maxLines:]
+	}
+	return strings.Join(lines, "\n")
 }
 
 func (db *TestDB) CheckForErrors() ([]string, error) {
