@@ -5,7 +5,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -52,7 +51,7 @@ func TestDB_WALContinuityAfterPowerLoss(t *testing.T) {
 	// check.
 	t.Run("MissingChecksumResnapshots", func(t *testing.T) {
 		c := setupPowerLoss(t)
-		checksumPath := filepath.Join(litestream.NewDB(c.path).LTXDir(), "wal-checksum.json")
+		checksumPath := filepath.Join(litestream.NewDB(c.path).LTXDir(), "wal-checksum")
 		if err := os.Remove(checksumPath); err != nil {
 			t.Fatal(err)
 		}
@@ -77,31 +76,108 @@ func TestDB_WALContinuityAfterPowerLoss(t *testing.T) {
 		assertReplicaMatches(t, db, sqldb)
 	})
 
-	t.Run("InvalidChecksumResnapshots", func(t *testing.T) {
-		c := setupPowerLoss(t)
-		checksumPath := filepath.Join(litestream.NewDB(c.path).LTXDir(), "wal-checksum.json")
-		if err := os.WriteFile(checksumPath, []byte("{"), 0o600); err != nil {
-			t.Fatal(err)
+	// Malformed or mismatched sidecar records (truncated, oversized, unknown
+	// version, stale TXID, mismatched offset/salts) must trigger a safe
+	// resnapshot on restart.
+	t.Run("InvalidOrMismatchedChecksumResnapshots", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			mutate func(b []byte) []byte
+		}{
+			{
+				name:   "Truncated",
+				mutate: func(b []byte) []byte { return b[:10] },
+			},
+			{
+				name:   "Oversized",
+				mutate: func(b []byte) []byte { return append(b, 0) },
+			},
+			{
+				name: "UnknownVersion",
+				mutate: func(b []byte) []byte {
+					b[0] = 2
+					return b
+				},
+			},
+			{
+				name: "StaleTXID",
+				mutate: func(b []byte) []byte {
+					binary.BigEndian.PutUint64(b[1:9], binary.BigEndian.Uint64(b[1:9])-1)
+					return b
+				},
+			},
+			{
+				name: "MismatchedOffset",
+				mutate: func(b []byte) []byte {
+					binary.BigEndian.PutUint64(b[9:17], binary.BigEndian.Uint64(b[9:17])-1)
+					return b
+				},
+			},
+			{
+				name: "MismatchedSalt1",
+				mutate: func(b []byte) []byte {
+					binary.BigEndian.PutUint32(b[17:21], binary.BigEndian.Uint32(b[17:21])^1)
+					return b
+				},
+			},
+			{
+				name: "MismatchedSalt2",
+				mutate: func(b []byte) []byte {
+					binary.BigEndian.PutUint32(b[21:25], binary.BigEndian.Uint32(b[21:25])^1)
+					return b
+				},
+			},
+			{
+				name: "MismatchedChecksum1",
+				mutate: func(b []byte) []byte {
+					binary.BigEndian.PutUint32(b[25:29], binary.BigEndian.Uint32(b[25:29])^1)
+					return b
+				},
+			},
+			{
+				name: "MismatchedChecksum2",
+				mutate: func(b []byte) []byte {
+					binary.BigEndian.PutUint32(b[29:33], binary.BigEndian.Uint32(b[29:33])^1)
+					return b
+				},
+			},
 		}
 
-		db := openContinuityDB(t, c)
-		sqldb := testingutil.MustOpenSQLDB(t, c.path)
-		defer testingutil.MustCloseSQLDB(t, sqldb)
-		before, err := db.Pos()
-		if err != nil {
-			t.Fatal(err)
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				c := setupPowerLoss(t)
+				checksumPath := filepath.Join(litestream.NewDB(c.path).LTXDir(), "wal-checksum")
+				raw, err := os.ReadFile(checksumPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(raw) != 33 {
+					t.Fatalf("expected 33-byte wal-checksum file, got %d bytes", len(raw))
+				}
+				if err := os.WriteFile(checksumPath, tc.mutate(raw), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				db := openContinuityDB(t, c)
+				sqldb := testingutil.MustOpenSQLDB(t, c.path)
+				defer testingutil.MustCloseSQLDB(t, sqldb)
+				before, err := db.Pos()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := db.Sync(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				after, err := db.Pos()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if after.TXID != before.TXID+1 {
+					t.Fatalf("expected one resnapshot transaction for %s, txid advanced from %s to %s", tc.name, before.TXID, after.TXID)
+				}
+				assertReplicaMatches(t, db, sqldb)
+			})
 		}
-		if err := db.Sync(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-		after, err := db.Pos()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if after.TXID != before.TXID+1 {
-			t.Fatalf("expected one resnapshot transaction after invalid checksum, txid advanced from %s to %s", before.TXID, after.TXID)
-		}
-		assertReplicaMatches(t, db, sqldb)
 	})
 
 	// The WAL tail is lost and the app rewrites it before Litestream syncs.
@@ -154,51 +230,8 @@ func TestDB_WALContinuityAfterPowerLoss(t *testing.T) {
 		assertReplicaMatches(t, db, sqldb)
 	})
 
-	// A stale advisory checksum (TXID behind the latest durable L0 file,
-	// simulating an unflushed wal-checksum.json across a power loss) must
-	// trigger a safe resnapshot on restart.
-	t.Run("StaleChecksumTXIDResnapshots", func(t *testing.T) {
-		c := setupPowerLoss(t)
-		checksumPath := filepath.Join(litestream.NewDB(c.path).LTXDir(), "wal-checksum.json")
-		raw, err := os.ReadFile(checksumPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var meta map[string]any
-		if err := json.Unmarshal(raw, &meta); err != nil {
-			t.Fatal(err)
-		}
-		meta["txid"] = meta["txid"].(float64) - 1
-		updated, err := json.Marshal(meta)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(checksumPath, updated, 0o600); err != nil {
-			t.Fatal(err)
-		}
-
-		db := openContinuityDB(t, c)
-		sqldb := testingutil.MustOpenSQLDB(t, c.path)
-		defer testingutil.MustCloseSQLDB(t, sqldb)
-		before, err := db.Pos()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := db.Sync(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-		after, err := db.Pos()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if after.TXID != before.TXID+1 {
-			t.Fatalf("expected one resnapshot transaction after stale checksum txid, txid advanced from %s to %s", before.TXID, after.TXID)
-		}
-		assertReplicaMatches(t, db, sqldb)
-	})
-
 	// A clean restart after a PASSIVE checkpoint WAL reset (#1616) must
-	// preserve incremental sync with the updated salt in wal-checksum.json.
+	// preserve incremental sync with the updated salt in wal-checksum.
 	t.Run("PassiveCheckpointRestart", func(t *testing.T) {
 		ctx := t.Context()
 		dir := t.TempDir()

@@ -1946,11 +1946,7 @@ func (db *DB) verifyWithExecutor(ctx context.Context, exec *syncExecutor, proof 
 		db.Logger.Debug("wal reset", "reason", info.reason, "proof_available", proof != nil, "continuity_proven", proven, "snapshotting", info.snapshotting)
 		return info, nil
 	} else if !exec.state.walContinuityVerified && info.offset > WALHeaderSize {
-		checksum, err := db.readWALContinuityChecksum()
-		if err != nil {
-			return info, err
-		}
-		ok, err := db.verifyWALContinuity(ctx, checksum, uint64(exec.pos.TXID), info.offset, info.salt1, info.salt2)
+		ok, err := db.verifyWALContinuity(ctx, uint64(exec.pos.TXID), info.offset, info.salt1, info.salt2)
 		if err != nil {
 			return info, fmt.Errorf("verify wal continuity: %w", err)
 		}
@@ -2518,15 +2514,7 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 		db.invalidatePosCache()
 		return result, fmt.Errorf("sync ltx dir: %w", err)
 	}
-	if err := db.writeWALContinuityChecksum(walContinuityChecksum{
-		Version:   walContinuityChecksumVersion,
-		TXID:      uint64(txID),
-		Offset:    finalOffset,
-		Salt1:     rd.salt1,
-		Salt2:     rd.salt2,
-		Checksum1: checksum1,
-		Checksum2: checksum2,
-	}); err != nil {
+	if err := db.writeWALContinuityChecksum(uint64(txID), finalOffset, rd.salt1, rd.salt2, checksum1, checksum2); err != nil {
 		db.Logger.Warn("failed to persist wal continuity checksum", "error", err)
 	}
 

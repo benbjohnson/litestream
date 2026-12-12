@@ -1,8 +1,9 @@
 package litestream
 
 import (
+	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -12,54 +13,45 @@ import (
 	"github.com/benbjohnson/litestream/internal"
 )
 
-const walContinuityChecksumVersion = 1
+const (
+	walContinuityChecksumVersion = 1
+	walContinuityChecksumSize    = 33
+	walContinuityPrefixSize      = 25
+)
 
-type walContinuityChecksum struct {
-	Version   int    `json:"version"`
-	TXID      uint64 `json:"txid"`
-	Offset    int64  `json:"offset"`
-	Salt1     uint32 `json:"salt1"`
-	Salt2     uint32 `json:"salt2"`
-	Checksum1 uint32 `json:"checksum1"`
-	Checksum2 uint32 `json:"checksum2"`
+// encodeWALContinuityChecksum encodes WAL continuity metadata into a fixed
+// 33-byte big-endian record:
+//
+//	[0]     version   (uint8)
+//	[1:9]   txid      (uint64)
+//	[9:17]  offset    (int64)
+//	[17:21] salt1     (uint32)
+//	[21:25] salt2     (uint32)
+//	[25:29] checksum1 (uint32)
+//	[29:33] checksum2 (uint32)
+func encodeWALContinuityChecksum(txid uint64, offset int64, salt1, salt2, checksum1, checksum2 uint32) [walContinuityChecksumSize]byte {
+	var buf [walContinuityChecksumSize]byte
+	buf[0] = walContinuityChecksumVersion
+	binary.BigEndian.PutUint64(buf[1:9], txid)
+	binary.BigEndian.PutUint64(buf[9:17], uint64(offset))
+	binary.BigEndian.PutUint32(buf[17:21], salt1)
+	binary.BigEndian.PutUint32(buf[21:25], salt2)
+	binary.BigEndian.PutUint32(buf[25:29], checksum1)
+	binary.BigEndian.PutUint32(buf[29:33], checksum2)
+	return buf
 }
 
 func (db *DB) walContinuityChecksumPath() string {
-	return filepath.Join(db.LTXDir(), "wal-checksum.json")
-}
-
-func (db *DB) readWALContinuityChecksum() (*walContinuityChecksum, error) {
-	b, err := os.ReadFile(db.walContinuityChecksumPath())
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	} else if err != nil {
-		return nil, fmt.Errorf("read wal continuity checksum: %w", err)
-	}
-
-	var checksum walContinuityChecksum
-	if err := json.Unmarshal(b, &checksum); err != nil {
-		db.Logger.Debug("ignoring invalid wal continuity checksum", "error", err)
-		return nil, nil
-	}
-	if checksum.Version != walContinuityChecksumVersion {
-		db.Logger.Debug("ignoring unsupported wal continuity checksum version", "version", checksum.Version)
-		return nil, nil
-	}
-	return &checksum, nil
+	return filepath.Join(db.LTXDir(), "wal-checksum")
 }
 
 // writeWALContinuityChecksum atomically writes checksum metadata for an LTX
 // file that has already been durably published. The metadata is advisory: if
 // it is missing, stale, or corrupt after a crash, verification forces a safe
 // resnapshot on the next open.
-func (db *DB) writeWALContinuityChecksum(checksum walContinuityChecksum) error {
+func (db *DB) writeWALContinuityChecksum(txid uint64, offset int64, salt1, salt2, checksum1, checksum2 uint32) error {
 	path := db.walContinuityChecksumPath()
-	dir := filepath.Dir(path)
-	if err := internal.MkdirAll(dir, db.dirInfo); err != nil {
-		return fmt.Errorf("create wal continuity checksum directory: %w", err)
-	}
-
-	f, err := os.CreateTemp(dir, "wal-checksum-*.tmp")
+	f, err := os.CreateTemp(filepath.Dir(path), "wal-checksum-*.tmp")
 	if err != nil {
 		return fmt.Errorf("create wal continuity checksum temp file: %w", err)
 	}
@@ -77,11 +69,8 @@ func (db *DB) writeWALContinuityChecksum(checksum walContinuityChecksum) error {
 	uid, gid := internal.Fileinfo(db.fileInfo)
 	_ = f.Chown(uid, gid)
 
-	b, err := json.Marshal(checksum)
-	if err != nil {
-		return fmt.Errorf("encode wal continuity checksum: %w", err)
-	}
-	if _, err := f.Write(b); err != nil {
+	buf := encodeWALContinuityChecksum(txid, offset, salt1, salt2, checksum1, checksum2)
+	if _, err := f.Write(buf[:]); err != nil {
 		return fmt.Errorf("write wal continuity checksum: %w", err)
 	}
 	if err := f.Close(); err != nil {
@@ -95,10 +84,33 @@ func (db *DB) writeWALContinuityChecksum(checksum walContinuityChecksum) error {
 	return nil
 }
 
-func (db *DB) verifyWALContinuity(ctx context.Context, checksum *walContinuityChecksum, txid uint64, offset int64, salt1, salt2 uint32) (bool, error) {
-	if checksum == nil || checksum.TXID != txid || checksum.Offset != offset || checksum.Salt1 != salt1 || checksum.Salt2 != salt2 {
+func (db *DB) verifyWALContinuity(ctx context.Context, txid uint64, offset int64, salt1, salt2 uint32) (bool, error) {
+	cf, err := os.Open(db.walContinuityChecksumPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, fmt.Errorf("read wal continuity checksum: %w", err)
+	}
+	var raw [walContinuityChecksumSize + 1]byte
+	n, err := io.ReadFull(cf, raw[:])
+	_ = cf.Close()
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return false, fmt.Errorf("read wal continuity checksum: %w", err)
+	}
+	b := raw[:n]
+	if len(b) != walContinuityChecksumSize {
+		db.Logger.Debug("ignoring invalid wal continuity checksum", "size", len(b))
 		return false, nil
 	}
+	if b[0] != walContinuityChecksumVersion {
+		db.Logger.Debug("ignoring unsupported wal continuity checksum version", "version", b[0])
+		return false, nil
+	}
+	prefix := encodeWALContinuityChecksum(txid, offset, salt1, salt2, 0, 0)
+	if !bytes.Equal(b[:walContinuityPrefixSize], prefix[:walContinuityPrefixSize]) {
+		return false, nil
+	}
+
 	f, err := os.Open(db.WALPath())
 	if err != nil {
 		return false, fmt.Errorf("open wal for continuity verification: %w", err)
@@ -131,5 +143,6 @@ func (db *DB) verifyWALContinuity(ctx context.Context, checksum *walContinuityCh
 		}
 	}
 	checksum1, checksum2 := rd.Checksum()
-	return checksum1 == checksum.Checksum1 && checksum2 == checksum.Checksum2, nil
+	expected := encodeWALContinuityChecksum(txid, offset, salt1, salt2, checksum1, checksum2)
+	return bytes.Equal(b, expected[:]), nil
 }
