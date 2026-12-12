@@ -40,17 +40,35 @@ func setupMCPFixture(t *testing.T, dbName string) (dbPath, replicaDir, configPat
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sqldb.Exec(`PRAGMA journal_mode = wal; CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO items (name) VALUES ('hello'), ('world');`); err != nil {
+	if _, err := sqldb.Exec(`PRAGMA journal_mode = wal; CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO items (name) VALUES ('hello');`); err != nil {
 		_ = sqldb.Close()
-		t.Fatal(err)
-	}
-	if err := sqldb.Close(); err != nil {
 		t.Fatal(err)
 	}
 
 	db := litestream.NewDB(dbPath)
 	db.Replica = litestream.NewReplicaWithClient(db, file.NewReplicaClient(replicaDir))
 	if err := db.Open(); err != nil {
+		_ = sqldb.Close()
+		t.Fatal(err)
+	}
+	// Initial sync uploads the base snapshot to L9; a second write creates an L0 increment.
+	if err := db.Sync(t.Context()); err != nil {
+		_ = sqldb.Close()
+		_ = db.Close(t.Context())
+		t.Fatal(err)
+	}
+	if err := db.Replica.Sync(t.Context()); err != nil {
+		_ = sqldb.Close()
+		_ = db.Close(t.Context())
+		t.Fatal(err)
+	}
+	if _, err := sqldb.Exec(`INSERT INTO items (name) VALUES ('world');`); err != nil {
+		_ = sqldb.Close()
+		_ = db.Close(t.Context())
+		t.Fatal(err)
+	}
+	if err := sqldb.Close(); err != nil {
+		_ = db.Close(t.Context())
 		t.Fatal(err)
 	}
 	if err := db.Sync(t.Context()); err != nil {
