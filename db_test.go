@@ -710,6 +710,91 @@ func TestDB_CompactInputCloseError(t *testing.T) {
 	}
 }
 
+func TestDB_Compact_LaterBatchFailureRunsL0Retention(t *testing.T) {
+	openErr := errors.New("injected second-batch open failure")
+	writeErr := errors.New("injected second-batch write failure")
+	const firstBatchMax = ltx.TXID(litestream.DefaultCompactionMaxSourceFiles)
+	const secondBatchMin = firstBatchMax + 1
+	const totalL0 = firstBatchMax + 3
+
+	for _, tt := range []struct {
+		name      string
+		failOpen  bool
+		failWrite bool
+		wantErr   error
+	}{
+		{name: "OpenFailure", failOpen: true, wantErr: openErr},
+		{name: "WriteFailure", failWrite: true, wantErr: writeErr},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			client := file.NewReplicaClient(t.TempDir())
+			old := time.Now().Add(-time.Hour)
+			for txid := ltx.TXID(1); txid <= totalL0; txid++ {
+				createTestLTXFile(t, client, 0, txid, txid)
+				if err := os.Chtimes(client.LTXFilePath(0, txid, txid), old, old); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var deletedCount int
+			db := testingutil.NewDB(t, filepath.Join(t.TempDir(), "db"))
+			sqldb := testingutil.MustOpenSQLDB(t, db.Path())
+			defer testingutil.MustCloseSQLDB(t, sqldb)
+			db.MonitorInterval = 0
+			db.L0Retention = time.Minute
+			db.Replica = litestream.NewReplicaWithClient(db, &mock.ReplicaClient{
+				LTXFilesFunc: client.LTXFiles,
+				OpenLTXFileFunc: func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+					if tt.failOpen && level == 0 && minTXID == secondBatchMin {
+						return nil, openErr
+					}
+					return client.OpenLTXFile(ctx, level, minTXID, maxTXID, offset, size)
+				},
+				WriteLTXFileFunc: func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+					if tt.failWrite && level == 1 && minTXID == secondBatchMin {
+						return nil, writeErr
+					}
+					return client.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
+				},
+				DeleteLTXFilesFunc: func(ctx context.Context, infos []*ltx.FileInfo) error {
+					deletedCount += len(infos)
+					return client.DeleteLTXFiles(ctx, infos)
+				},
+			})
+			db.Replica.MonitorEnabled = false
+			if err := db.Open(); err != nil {
+				t.Fatal(err)
+			}
+			defer testingutil.MustCloseDB(t, db)
+			if err := db.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			info, err := db.Compact(ctx, 1)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("Compact() error = %v, want %v", err, tt.wantErr)
+			}
+			if info == nil || info.Level != 1 || info.MinTXID != 1 || info.MaxTXID != firstBatchMax || info.Size == 0 {
+				t.Fatalf("Compact() info = %+v, want published L1 1-%d with nonzero size", info, firstBatchMax)
+			}
+			if deletedCount != int(firstBatchMax) {
+				t.Errorf("deleted L0 count = %d, want %d", deletedCount, firstBatchMax)
+			}
+			for txid := ltx.TXID(1); txid <= totalL0; txid++ {
+				_, statErr := os.Stat(client.LTXFilePath(0, txid, txid))
+				if txid <= firstBatchMax {
+					if !errors.Is(statErr, os.ErrNotExist) {
+						t.Errorf("stat expired L0 TXID %d = %v, want file removed", txid, statErr)
+					}
+				} else if statErr != nil {
+					t.Errorf("stat retained L0 TXID %d = %v", txid, statErr)
+				}
+			}
+		})
+	}
+}
+
 type compactionInputCloser struct {
 	io.ReadCloser
 	err error
