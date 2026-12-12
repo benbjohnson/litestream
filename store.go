@@ -919,6 +919,9 @@ func (s *Store) CompactDB(ctx context.Context, db *DB, lvl *CompactionLevel) (*l
 		if pos.TXID == 0 {
 			return nil, &DBNotReadyError{Reason: "no transaction synced yet"}
 		}
+		if pos.TXID == 1 {
+			return nil, ErrNoCompaction
+		}
 		if dstInfo.MaxTXID != 0 && dstInfo.MaxTXID >= pos.TXID {
 			return nil, ErrNoCompaction
 		}

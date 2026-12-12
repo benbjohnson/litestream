@@ -106,6 +106,12 @@ func TestStore_CompactDB_LogNoDuplicateLevelKey(t *testing.T) {
 			if _, err := sqldb.Exec(`CREATE TABLE t (x);`); err != nil {
 				t.Fatal(err)
 			}
+			if err := db.Sync(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Replica.Sync(t.Context()); err != nil {
+				t.Fatal(err)
+			}
 			if _, err := sqldb.Exec(`INSERT INTO t VALUES (1);`); err != nil {
 				t.Fatal(err)
 			}
