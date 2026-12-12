@@ -283,10 +283,6 @@ func (r *Replica) syncOnce(ctx context.Context, maxSyncLTXFiles int) (result rep
 		result.synced = true
 		syncedFileN++
 
-		// Delete the local file of any sync-path snapshot we've now advanced past
-		// (the initial snapshot or a legacy boundary snapshot). Its bytes are durably at
-		// remote L9; its local L0-dir copy is only staging + anchor state that no
-		// retention path owns.
 		if r == r.db.Replica {
 			r.db.deleteSupersededLocalSnapshot(prevTXID, minTXID, maxTXID)
 		}
@@ -479,15 +475,9 @@ func (r *Replica) InvalidatePos() {
 	r.posInvalid.Store(true)
 }
 
-// remoteHead returns the LTX file at the highest TXID durably present in the
-// replica, along with the level it was found at. It considers both the
-// increment level (L0) and the snapshot level (L9): snapshotting writes -- the
-// base and legacy boundary snapshots -- are stored only at L9, so a replica that has
-// uploaded the base but no increments (or whose increments have aged out of L0)
-// still has its head there. A zero FileInfo (MaxTXID == 0) means the replica is
-// empty. This is the single L9-aware source of truth for how far the replica
-// has durably gotten; use it whenever the question is the replica's position
-// rather than which increment the sync loop should upload next (see calcPos).
+// remoteHead returns the highest-TXID LTX file present across remote L0 and
+// SnapshotLevel (L9), or a zero FileInfo when neither level has a file.
+// Use this for durable replica position rather than sync resume position (calcPos).
 func (r *Replica) remoteHead(ctx context.Context) (info ltx.FileInfo, level int, err error) {
 	l0, err := r.MaxLTXFileInfo(ctx, 0)
 	if err != nil {
@@ -1552,11 +1542,7 @@ func (r *Replica) applyLTXFile(ctx context.Context, f *os.File, info *ltx.FileIn
 func (r *Replica) fillFollowGap(ctx context.Context, f *os.File, afterTXID ltx.TXID, gapMinTXID ltx.TXID, pageSize uint32, lockTimeout time.Duration) (ltx.TXID, error) {
 	currentTXID := afterTXID
 
-	// sawAhead records whether we observed data past currentTXID that we could
-	// not reach contiguously. A caller-supplied gap (gapMinTXID > afterTXID+1,
-	// e.g. an L0 file ahead) is already such evidence; ladder scans below add to
-	// it. If we finish without advancing while sawAhead is set, the follower is
-	// genuinely stalled rather than merely caught up, and we warn.
+	// Track whether data exists past currentTXID so we warn if the follower stalls.
 	sawAhead := gapMinTXID > afterTXID+1
 
 	for level := 1; level < SnapshotLevel; level++ {
@@ -1618,8 +1604,6 @@ func (r *Replica) fillFollowGap(ctx context.Context, f *os.File, afterTXID ltx.T
 		}
 	}
 
-	// The ladder could not advance. Fall back to the newest snapshot that
-	// extends past currentTXID, then let the ladder resume on the next poll.
 	if !sawAhead {
 		return currentTXID, nil
 	}
@@ -1629,7 +1613,6 @@ func (r *Replica) fillFollowGap(ctx context.Context, f *os.File, afterTXID ltx.T
 	}
 	currentTXID = bridgedTXID
 
-	// Still stuck with known data ahead: the follower is stalled, not caught up.
 	if currentTXID == afterTXID {
 		r.Logger().Warn("follow: unable to bridge gap; follower stalled",
 			"current_txid", currentTXID, "gap_min_txid", gapMinTXID)
@@ -1638,17 +1621,9 @@ func (r *Replica) fillFollowGap(ctx context.Context, f *os.File, afterTXID ltx.T
 	return currentTXID, nil
 }
 
-// fillFollowGapFromSnapshot bridges a follow-mode gap using the newest L9
-// snapshot whose coverage extends past afterTXID. Applying a snapshot is a
-// full-DB image write (applyLTXFile truncates to the snapshot's page count),
-// which advances the follower to the snapshot's TXID so the ladder can resume.
-// Returns the (possibly unchanged) TXID reached; afterTXID when no snapshot can
-// help.
+// fillFollowGapFromSnapshot bridges a follow-mode gap by applying the newest L9
+// snapshot past afterTXID (full-DB image write), returning the TXID reached.
 func (r *Replica) fillFollowGapFromSnapshot(ctx context.Context, f *os.File, afterTXID ltx.TXID, pageSize uint32, lockTimeout time.Duration) (ltx.TXID, error) {
-	// The newest snapshot is the one with the highest MaxTXID, so "newest
-	// snapshot that advances us" is simply the max snapshot when it clears
-	// afterTXID. MaxLTXFileInfo returns a zero-valued FileInfo (MaxTXID == 0)
-	// when no snapshot exists, which the guard below handles.
 	snapshot, err := r.MaxLTXFileInfo(ctx, SnapshotLevel)
 	if err != nil {
 		return afterTXID, fmt.Errorf("max snapshot ltx file: %w", err)
