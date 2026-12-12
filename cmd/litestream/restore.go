@@ -8,9 +8,13 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
+	"os/signal"
+	"sync"
 	"text/tabwriter"
 	"time"
 
+	"github.com/mattn/go-shellwords"
 	"github.com/superfly/ltx"
 
 	"github.com/benbjohnson/litestream"
@@ -18,7 +22,10 @@ import (
 )
 
 // RestoreCommand represents a command to restore a database from a backup.
-type RestoreCommand struct{}
+type RestoreCommand struct {
+	signalChanFn func() <-chan os.Signal
+	restoreFn    func(context.Context, *litestream.Replica, litestream.RestoreOptions) error
+}
 
 // Run executes the command.
 func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
@@ -26,6 +33,7 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 
 	fs := flag.NewFlagSet("litestream-restore", flag.ContinueOnError)
 	configPath, noExpandEnv := registerConfigFlag(fs)
+	execFlag := fs.String("exec", "", "execute subcommand")
 	fs.StringVar(&opt.OutputPath, "o", "", "output path")
 	fs.Var((*txidVar)(&opt.TXID), "txid", "transaction ID")
 	fs.IntVar(&opt.Parallelism, "parallelism", opt.Parallelism, "deprecated; accepted for compatibility but has no effect")
@@ -64,22 +72,6 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 		}
 	})
 
-	// When follow mode is enabled, set up signal handling so Ctrl+C stops
-	// the follow loop cleanly.
-	if opt.Follow {
-		ch := signalChan()
-		cancelCtx, cancel := context.WithCancel(ctx)
-		go func() {
-			select {
-			case <-ch:
-				cancel()
-			case <-cancelCtx.Done():
-			}
-		}()
-		ctx = cancelCtx
-		defer cancel()
-	}
-
 	switch *integrityCheck {
 	case "none":
 		opt.IntegrityCheck = litestream.IntegrityCheckNone
@@ -90,11 +82,119 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 	default:
 		return fmt.Errorf("invalid -integrity-check value: %s", *integrityCheck)
 	}
-
 	// Parse timestamp, if specified.
 	if *timestampStr != "" {
 		if opt.Timestamp, err = time.Parse(time.RFC3339, *timestampStr); err != nil {
 			return errors.New("invalid -timestamp, must specify in ISO 8601 format (e.g. 2000-01-01T00:00:00Z)")
+		}
+	}
+
+	var execArgs []string
+	if *execFlag != "" {
+		execArgs, err = shellwords.Parse(*execFlag)
+		if err != nil {
+			return fmt.Errorf("cannot parse exec command: %w", err)
+		}
+		if len(execArgs) == 0 {
+			return fmt.Errorf("exec command is empty")
+		}
+
+		// -exec always implies follow mode.
+		opt.Follow = true
+	}
+
+	if opt.Follow && opt.TXID != 0 {
+		return fmt.Errorf("cannot use follow mode with -txid")
+	}
+	if opt.Follow && !opt.Timestamp.IsZero() {
+		return fmt.Errorf("cannot use follow mode with -timestamp")
+	}
+
+	var (
+		cancel           context.CancelFunc
+		waitDone         chan struct{}
+		execErr          error
+		cmd              *exec.Cmd
+		signaled         bool
+		forwardedSignals []os.Signal
+		forcedShutdown   bool
+		mu               sync.Mutex
+	)
+
+	if opt.Follow {
+		var ch <-chan os.Signal
+		if c.signalChanFn != nil {
+			ch = c.signalChanFn()
+		} else {
+			sigCh := signalChan()
+			defer signal.Stop(sigCh)
+			ch = sigCh
+		}
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+
+		go func() {
+			signalCount := 0
+			for {
+				select {
+				case sig := <-ch:
+					signalCount++
+					mu.Lock()
+					signaled = true
+					c := cmd
+					if c != nil && c.Process != nil {
+						forwardedSignals = append(forwardedSignals, sig)
+					}
+					if c == nil || signalCount > 1 {
+						if c != nil {
+							forcedShutdown = true
+						}
+						cancel()
+					}
+					mu.Unlock()
+
+					if c != nil && c.Process != nil {
+						if err := c.Process.Signal(sig); err != nil && !errors.Is(err, os.ErrProcessDone) {
+							slog.Warn("cannot signal exec process", "error", err)
+						}
+					}
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+	}
+
+	if len(execArgs) > 0 {
+		opt.OnRestored = func() error {
+			mu.Lock()
+			if signaled || ctx.Err() != nil {
+				mu.Unlock()
+				return context.Canceled
+			}
+			c := exec.CommandContext(ctx, execArgs[0], execArgs[1:]...)
+			c.Env = os.Environ()
+			c.Stdout = logOutput
+			c.Stderr = os.Stderr
+			if err := c.Start(); err != nil {
+				mu.Unlock()
+				return fmt.Errorf("cannot start exec command: %w", err)
+			}
+
+			cmd = c
+			waitDone = make(chan struct{})
+			mu.Unlock()
+
+			go func() {
+				err := c.Wait()
+				mu.Lock()
+				execErr = err
+				close(waitDone)
+				mu.Unlock()
+				cancel()
+			}()
+
+			return nil
 		}
 	}
 
@@ -108,6 +208,12 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 			slog.Info("database already exists, skipping")
 			return nil
 		} else if err != nil {
+			mu.Lock()
+			s := signaled
+			mu.Unlock()
+			if s && isOnlyCanceledError(err) {
+				return nil
+			}
 			return err
 		}
 	} else {
@@ -144,14 +250,65 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 		}
 	}
 
-	result, err := c.restore(ctx, r, opt, *integrityCheck)
+	var result RestoreResult
+	if c.restoreFn != nil {
+		err = c.restoreFn(ctx, r, opt)
+	} else {
+		result, err = c.restore(ctx, r, opt, *integrityCheck)
+	}
 	if errors.Is(err, litestream.ErrTxNotAvailable) {
 		if *ifReplicaExists {
 			slog.Info("no matching backups found")
 			return nil
 		}
 		return fmt.Errorf("no matching backup files available: %w", err)
-	} else if err != nil {
+	}
+
+	if len(execArgs) > 0 {
+		if err != nil && cancel != nil {
+			cancel()
+		}
+
+		mu.Lock()
+		ch := waitDone
+		mu.Unlock()
+		if ch != nil {
+			<-ch
+		}
+
+		mu.Lock()
+		e := execErr
+		s := signaled
+		forwarded := append([]os.Signal(nil), forwardedSignals...)
+		forced := forcedShutdown
+		mu.Unlock()
+
+		onlyCanceled := isOnlyCanceledError(err)
+		if err != nil && !onlyCanceled {
+			return err
+		}
+
+		if e != nil {
+			if isExpectedExecSignalExit(e, forwarded, forced) {
+				return nil
+			}
+			return e
+		}
+
+		if onlyCanceled && (s || ch != nil) {
+			return nil
+		}
+	}
+
+	if err != nil {
+		if opt.Follow {
+			mu.Lock()
+			s := signaled
+			mu.Unlock()
+			if s && isOnlyCanceledError(err) {
+				return nil
+			}
+		}
 		return err
 	}
 	if *jsonOutput {
@@ -316,6 +473,40 @@ func (c *RestoreCommand) prepareOutputPath(path string, force bool) error {
 	return nil
 }
 
+func isExpectedExecSignalExit(err error, forwarded []os.Signal, forced bool) bool {
+	exitErr, ok := errors.AsType[*exec.ExitError](err)
+	if !ok {
+		return false
+	}
+	return matchesExpectedExecSignal(exitErr, forwarded, forced)
+}
+
+// isOnlyCanceledError reports whether every leaf in err matches context.Canceled.
+// Unlike errors.Is, this does not match when cancellation is joined with a real
+// cleanup, unlock, or TXID-write failure.
+func isOnlyCanceledError(err error) bool {
+	for err != nil {
+		switch wrapped := err.(type) {
+		case interface{ Unwrap() []error }:
+			causes := wrapped.Unwrap()
+			if len(causes) == 0 {
+				return false
+			}
+			for _, cause := range causes {
+				if !isOnlyCanceledError(cause) {
+					return false
+				}
+			}
+			return true
+		case interface{ Unwrap() error }:
+			err = wrapped.Unwrap()
+		default:
+			return errors.Is(err, context.Canceled)
+		}
+	}
+	return false
+}
+
 // loadFromURL creates a replica & updates the restore options from a replica URL.
 func (c *RestoreCommand) loadFromURL(ctx context.Context, replicaURL string, ifDBNotExists bool, opt *litestream.RestoreOptions) (*litestream.Replica, error) {
 	if opt.OutputPath == "" {
@@ -444,6 +635,10 @@ Arguments:
 	    Maximum wait for SQLite database locks in follow mode.
 	    Defaults to 5s.
 
+	-exec CMD
+	    Executes a subcommand after initial restore completes.
+	    This flag implies -f and litestream exits when the child exits.
+
 	-parallelism NUM
 	    Deprecated. Accepted for compatibility but has no effect in 0.5.x.
 	    Logs a warning when explicitly set.
@@ -476,6 +671,9 @@ Examples:
 
 	# Continuously restore (follow) a database from a replica.
 	$ litestream restore -f -o /tmp/read-replica.db s3://mybucket/db
+
+	# Restore in follow mode and run a subprocess.
+	$ litestream restore -exec "my-app --readonly" -o /tmp/read-replica.db s3://mybucket/db
 
 `[1:],
 		DefaultConfigPath(),
