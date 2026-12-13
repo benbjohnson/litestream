@@ -77,6 +77,11 @@ type Replica struct {
 	// the position file and removing local LTX files, forcing a fresh sync.
 	// Disabled by default to prevent silent data loss scenarios.
 	AutoRecoverEnabled bool
+
+	// AfterSync is called after LTX files are uploaded to the replica during sync
+	// (including gap-repair snapshots). Routine compactions and scheduled snapshots
+	// do not invoke AfterSync. May be nil.
+	AfterSync func(pos ltx.Pos)
 }
 
 func NewReplica(db *DB) *Replica {
@@ -283,6 +288,9 @@ func (r *Replica) syncOnce(ctx context.Context, maxSyncLTXFiles int) (result rep
 			}
 			r.SetPos(ltx.Pos{TXID: info.MaxTXID})
 			result.synced = true
+			if r.AfterSync != nil {
+				r.AfterSync(r.Pos())
+			}
 			break
 		}
 		r.SetPos(ltx.Pos{TXID: maxTXID})
@@ -291,6 +299,11 @@ func (r *Replica) syncOnce(ctx context.Context, maxSyncLTXFiles int) (result rep
 
 		if r == r.db.Replica {
 			r.db.deleteSupersededLocalSnapshot(prevTXID, minTXID, maxTXID)
+		}
+
+		// Notify listeners of actual replication
+		if r.AfterSync != nil {
+			r.AfterSync(r.Pos())
 		}
 	}
 	r.remoteL0Files = nil
@@ -324,7 +337,7 @@ func (r *Replica) uploadLTXFile(ctx context.Context, localLevel, remoteLevel int
 	info, err := r.Client.WriteLTXFile(ctx, remoteLevel, minTXID, maxTXID, f)
 	if err != nil {
 		if IsLTXExistsError(err) {
-			return r.resolveExistingLTXFile(ctx, level, minTXID, maxTXID, filename)
+			return r.resolveExistingLTXFile(ctx, remoteLevel, minTXID, maxTXID, filename)
 		}
 		return fmt.Errorf("write ltx file: %w", err)
 	}

@@ -371,8 +371,8 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 	}
 
 	if level == litestream.SnapshotLevel {
-		if err := conn.sftp.Rename(tmpFilename, filename); err != nil {
-			return nil, fmt.Errorf("sftp: cannot rename temporary ltx file %q to %q: %w", tmpFilename, filename, err)
+		if err := c.renameSnapshot(conn, tmpFilename, filename); err != nil {
+			return nil, err
 		}
 	} else if _, ok := conn.sftp.HasExtension("hardlink@openssh.com"); ok {
 		if err := conn.sftp.Link(tmpFilename, filename); err != nil {
@@ -413,6 +413,23 @@ func (c *ReplicaClient) renameIfNotExists(conn *replicaConn, tmpFilename, filena
 		return fmt.Errorf("sftp: cannot stat ltx file %q: %w", filename, statErr)
 	}
 
+	if err := conn.sftp.Rename(tmpFilename, filename); err != nil {
+		return fmt.Errorf("sftp: cannot rename temporary ltx file %q to %q: %w", tmpFilename, filename, err)
+	}
+	return nil
+}
+
+// renameSnapshot replaces an existing snapshot. SSH_FXP_RENAME is not required
+// to overwrite, and some servers refuse it when the destination exists, so use
+// the posix-rename extension and fall back to a plain rename.
+func (c *ReplicaClient) renameSnapshot(conn *replicaConn, tmpFilename, filename string) error {
+	err := conn.sftp.PosixRename(tmpFilename, filename)
+	if err == nil {
+		return nil
+	}
+	if !isSFTPOpUnsupported(err) {
+		return fmt.Errorf("sftp: cannot rename temporary ltx file %q to %q: %w", tmpFilename, filename, err)
+	}
 	if err := conn.sftp.Rename(tmpFilename, filename); err != nil {
 		return fmt.Errorf("sftp: cannot rename temporary ltx file %q to %q: %w", tmpFilename, filename, err)
 	}
