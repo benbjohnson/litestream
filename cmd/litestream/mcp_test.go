@@ -132,12 +132,24 @@ func TestMCPServerTools(t *testing.T) {
 				"config":            "string",
 				"if_db_not_exists":  "boolean",
 				"if_replica_exists": "boolean",
+				"integrity_check":   "string",
 				"o":                 "string",
 				"output":            "string",
 				"parallelism":       "string",
 				"path":              "string",
 				"timestamp":         "string",
 				"txid":              "string",
+			},
+			required: []string{"path"},
+		},
+		"litestream_restore_plan": {
+			readOnly: true,
+			properties: map[string]string{
+				"config":    "string",
+				"output":    "string",
+				"path":      "string",
+				"timestamp": "string",
+				"txid":      "string",
 			},
 			required: []string{"path"},
 		},
@@ -353,6 +365,75 @@ func TestMCPInProcessToolsWithoutPATH(t *testing.T) {
 		sc := res.StructuredContent.(map[string]any)
 		if sc["reset"] != true {
 			t.Fatalf("expected reset=true, got %v", sc)
+		}
+	})
+
+	t.Run("restore_plan previews without touching existing output and enforces legacy v0.3 guard", func(t *testing.T) {
+		existingOut := filepath.Join(t.TempDir(), "existing.db")
+		if err := os.WriteFile(existingOut, []byte("keep-me"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		planRes := callMCPTool(t, session, "litestream_restore_plan", map[string]any{
+			"path":   "file://" + replicaDir,
+			"output": existingOut,
+		})
+		sc := planRes.StructuredContent.(map[string]any)
+		files := sc["files"].([]any)
+		if len(files) == 0 {
+			t.Fatal("expected non-empty restore plan files")
+		}
+		// Existing output file must remain completely untouched.
+		data, err := os.ReadFile(existingOut)
+		if err != nil || string(data) != "keep-me" {
+			t.Fatalf("restore_plan modified existing file: data=%q err=%v", data, err)
+		}
+
+		// Legacy v0.3 generation present -> automatic preview must reject, explicit txid must succeed.
+		if err := os.MkdirAll(filepath.Join(replicaDir, "generations", "0000000000000001"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		callMCPToolError(t, session, "litestream_restore_plan", map[string]any{
+			"path":   "file://" + replicaDir,
+			"output": existingOut,
+		}, "legacy v0.3")
+
+		maxTXID := sc["max_txid"].(string)
+		txidPlan := callMCPTool(t, session, "litestream_restore_plan", map[string]any{
+			"path":   "file://" + replicaDir,
+			"output": existingOut,
+			"txid":   maxTXID,
+		})
+		if txidPlan.StructuredContent.(map[string]any)["max_txid"] != maxTXID {
+			t.Fatalf("unexpected explicit txid plan: %v", txidPlan.StructuredContent)
+		}
+	})
+
+	t.Run("restore integrity_check modes", func(t *testing.T) {
+		for _, mode := range []string{"none", "quick", "full"} {
+			outPath := filepath.Join(t.TempDir(), mode+".db")
+			res := callMCPTool(t, session, "litestream_restore", map[string]any{
+				"path":            dbPath,
+				"output":          outPath,
+				"integrity_check": mode,
+			})
+			if got := res.StructuredContent.(map[string]any)["integrity_check"]; got != mode {
+				t.Fatalf("integrity_check=%v, want %q", got, mode)
+			}
+		}
+		callMCPToolError(t, session, "litestream_restore", map[string]any{
+			"path":            dbPath,
+			"output":          filepath.Join(t.TempDir(), "bad.db"),
+			"integrity_check": "bogus",
+		}, "invalid integrity_check")
+	})
+
+	t.Run("redactSourceURL strips credentials", func(t *testing.T) {
+		got := redactSourceURL("s3://user:supersecret@bucket/prefix?secret-access-key=mykey&region=us-east-1")
+		if strings.Contains(got, "supersecret") || strings.Contains(got, "mykey") {
+			t.Fatalf("credentials leaked in redacted URL: %q", got)
+		}
+		if !strings.Contains(got, "region=us-east-1") {
+			t.Fatalf("expected non-sensitive query param preserved: %q", got)
 		}
 	})
 }

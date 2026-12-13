@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -832,10 +833,18 @@ func (vfsTestLogger) SetLogger(*slog.Logger) {}
 // mockReplicaClient implements ReplicaClient for deterministic LTX fixtures.
 type mockReplicaClient struct {
 	vfsTestLogger
-	mu    sync.Mutex
-	files []*ltx.FileInfo
-	data  map[string][]byte
+	mu       sync.Mutex
+	files    []*ltx.FileInfo
+	data     map[string][]byte
+	closeErr error
 }
+
+type hydrationTestReader struct {
+	io.Reader
+	err error
+}
+
+func (r *hydrationTestReader) Close() error { return r.err }
 
 type blockingReplicaClient struct {
 	*mockReplicaClient
@@ -938,6 +947,9 @@ func (c *mockReplicaClient) OpenLTXFile(ctx context.Context, level int, minTXID,
 	slice := data[offset:]
 	if size > 0 && size < int64(len(slice)) {
 		slice = slice[:size]
+	}
+	if c.closeErr != nil {
+		return &hydrationTestReader{Reader: bytes.NewReader(slice), err: c.closeErr}, nil
 	}
 	return io.NopCloser(bytes.NewReader(slice)), nil
 }
@@ -1416,6 +1428,40 @@ func TestHydrator_Close_Persistent(t *testing.T) {
 	}
 	if got := strings.TrimSpace(string(data)); got != "5" {
 		t.Fatalf("expected meta TXID=5, got %q", got)
+	}
+}
+
+func TestHydrator_Restore_WriteFailure(t *testing.T) {
+	stack := make([]byte, 1<<20)
+	before := strings.Count(string(stack[:runtime.Stack(stack, true)]), "(*Hydrator).Restore.func")
+	client := newMockReplicaClient()
+	client.closeErr = errors.New("injected hydration input close failure")
+	pgnos := make([]uint32, 100)
+	for i := range pgnos {
+		pgnos[i] = uint32(i + 1)
+	}
+	fixture := buildLTXFixtureWithPages(t, 1, 4096, pgnos, 'a')
+	client.addFixture(t, fixture)
+
+	h := NewHydrator(filepath.Join(t.TempDir(), "hydration.db"), true, 4096, client, slog.Default())
+	if err := h.Init(); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Restore(t.Context(), []*ltx.FileInfo{fixture.info}); !errors.Is(err, client.closeErr) || !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("expected hydration closed-file and input-close errors, got %v", err)
+	}
+	for deadline := time.Now().Add(time.Second); ; {
+		after := strings.Count(string(stack[:runtime.Stack(stack, true)]), "(*Hydrator).Restore.func")
+		if after <= before {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("hydration compactor outlived failed restore")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 
@@ -2901,6 +2947,12 @@ func TestVFSFile_Hydration_CompletionPreservesActiveRead(t *testing.T) {
 }
 
 func TestHydrator_Restore_CancelsSourceOnWriteError(t *testing.T) {
+	t.Run("ContextUnblocksRead", func(t *testing.T) { testHydratorRestoreWriteError(t, false) })
+	t.Run("CloseUnblocksRead", func(t *testing.T) { testHydratorRestoreWriteError(t, true) })
+}
+
+func testHydratorRestoreWriteError(t *testing.T, closeUnblocksRead bool) {
+	t.Helper()
 	var buf bytes.Buffer
 	enc, err := ltx.NewEncoder(&buf)
 	if err != nil {
@@ -2915,6 +2967,11 @@ func TestHydrator_Restore_CancelsSourceOnWriteError(t *testing.T) {
 	}
 	closeErr := errors.New("close hydration source")
 	client := &cancelledHydrationClient{ReplicaClient: newMockReplicaClient(), data: buf.Bytes(), closeErr: closeErr}
+	var sourceWriter *io.PipeWriter
+	if closeUnblocksRead {
+		client.pipe, sourceWriter = io.Pipe()
+		defer sourceWriter.Close()
+	}
 	h := NewHydrator(filepath.Join(t.TempDir(), "hydration.db"), false, 512, client, slog.Default())
 	if err := h.Init(); err != nil {
 		t.Fatal(err)
@@ -2931,10 +2988,16 @@ func TestHydrator_Restore_CancelsSourceOnWriteError(t *testing.T) {
 		if !errors.Is(err, os.ErrClosed) || !errors.Is(err, closeErr) {
 			t.Fatalf("want destination and source close errors, got %v", err)
 		}
+		if got := client.closeN.Load(); got != 1 {
+			t.Fatalf("source closed %d times, want 1", got)
+		}
 	case <-time.After(time.Second):
 		cancel()
+		if sourceWriter != nil {
+			_ = sourceWriter.Close()
+		}
 		<-done
-		t.Fatal("hydration did not cancel its source after destination failure")
+		t.Fatal("hydration did not stop its source after destination failure")
 	}
 }
 
@@ -2942,26 +3005,39 @@ type cancelledHydrationClient struct {
 	ReplicaClient
 	data     []byte
 	closeErr error
+	pipe     *io.PipeReader
+	closeN   atomic.Int32
 }
 
 func (c *cancelledHydrationClient) OpenLTXFile(ctx context.Context, _ int, _, _ ltx.TXID, _, _ int64) (io.ReadCloser, error) {
-	return &cancelledHydrationReader{Reader: bytes.NewReader(c.data), ctx: ctx, closeErr: c.closeErr}, nil
+	return &cancelledHydrationReader{Reader: bytes.NewReader(c.data), ctx: ctx, client: c}, nil
 }
 
 type cancelledHydrationReader struct {
 	*bytes.Reader
-	ctx      context.Context
-	closeErr error
+	ctx    context.Context
+	client *cancelledHydrationClient
 }
 
 func (r *cancelledHydrationReader) Read(p []byte) (int, error) {
 	if r.Len() == 0 {
+		if r.client.pipe != nil {
+			return r.client.pipe.Read(p)
+		}
 		<-r.ctx.Done()
 		return 0, r.ctx.Err()
 	}
 	return r.Reader.Read(p)
 }
-func (r *cancelledHydrationReader) Close() error { <-r.ctx.Done(); return r.closeErr }
+
+func (r *cancelledHydrationReader) Close() error {
+	<-r.ctx.Done()
+	r.client.closeN.Add(1)
+	if r.client.pipe != nil {
+		_ = r.client.pipe.Close()
+	}
+	return r.client.closeErr
+}
 
 func TestHydrator_ApplyLTX_VerifiesFile(t *testing.T) {
 	newHydrator := func(t *testing.T, client ReplicaClient) *Hydrator {
@@ -3201,5 +3277,89 @@ func TestHydrator_ApplyLTX_CrashBeforeClose(t *testing.T) {
 	}
 	if fi.Size() != 0 {
 		t.Fatal("restart retained unverified pages")
+	}
+}
+
+func TestVFSFile_SnapshotCompactionCatchUp(t *testing.T) {
+	client := newWriteTestReplicaClient()
+	write := func(level int, min, max ltx.TXID) {
+		var buf bytes.Buffer
+		enc, err := ltx.NewEncoder(&buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := enc.EncodeHeader(ltx.Header{Version: ltx.Version, Flags: ltx.HeaderFlagNoChecksum, PageSize: 4096, Commit: 1, MinTXID: min, MaxTXID: max, Timestamp: time.Now().UnixMilli()}); err != nil {
+			t.Fatal(err)
+		}
+		if err := enc.EncodePage(ltx.PageHeader{Pgno: 1}, bytes.Repeat([]byte{byte(max)}, 4096)); err != nil {
+			t.Fatal(err)
+		}
+		if err := enc.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.WriteLTXFile(t.Context(), level, min, max, &buf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := NewCompactor(client, slog.Default())
+	compact := func() {
+		if _, err := c.Compact(t.Context(), 1); err != nil && !errors.Is(err, ErrNoCompaction) {
+			t.Fatal(err)
+		}
+	}
+	write(SnapshotLevel, 1, 1)
+	write(0, 2, 2)
+	write(0, 3, 3)
+	compact()
+	f := NewVFSFile(client, "replica.db", slog.Default())
+	f.PollInterval = time.Hour
+	if err := f.Open(); err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if got := f.Pos().TXID; got != 3 {
+		t.Fatalf("initial pos=%d", got)
+	}
+	if err := f.Lock(sqlite3vfs.LockShared); err != nil {
+		t.Fatal(err)
+	}
+	write(0, 4, 4)
+	write(SnapshotLevel, 1, 5)
+	compact()
+	write(0, 6, 6)
+	compact()
+	client.mu.Lock()
+	client.ltxFiles[0] = client.ltxFiles[0][len(client.ltxFiles[0])-1:]
+	client.mu.Unlock()
+	if err := f.pollReplicaClient(t.Context()); err != nil {
+		t.Errorf("poll after L0 retention: %v", err)
+	}
+	if got := f.Pos().TXID; got != 6 {
+		t.Errorf("live pos=%d, want 6", got)
+	}
+	buf := make([]byte, 4096)
+	if _, err := f.ReadAt(buf, 0); err != nil {
+		t.Fatal(err)
+	}
+	if buf[0] != 3 {
+		t.Fatalf("active reader changed to %d, want 3", buf[0])
+	}
+	if err := f.Unlock(sqlite3vfs.LockNone); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.ReadAt(buf, 0); err != nil {
+		t.Fatal(err)
+	}
+	if buf[0] != 6 {
+		t.Fatalf("page after catch-up = %d, want 6", buf[0])
+	}
+	fresh := NewVFSFile(client, "fresh.db", slog.Default())
+	fresh.PollInterval = time.Hour
+	if err := fresh.Open(); err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Close()
+	if got := fresh.Pos().TXID; got != 6 {
+		t.Errorf("fresh pos=%d, want 6", got)
 	}
 }

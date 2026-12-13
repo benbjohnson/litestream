@@ -3,10 +3,12 @@ package litestream_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -303,6 +305,9 @@ func TestStore_OpenDefersReplicaRecovery(t *testing.T) {
 
 	db.Replica.Client = client
 	require.NoError(t, db.Sync(t.Context()))
+	_, err = sqldb.ExecContext(t.Context(), `INSERT INTO t VALUES ('ready')`)
+	require.NoError(t, err)
+	require.NoError(t, db.Sync(t.Context()))
 	_, err = s.CompactDB(t.Context(), db, s.SnapshotLevel())
 	require.NoError(t, err)
 }
@@ -340,6 +345,7 @@ func TestStore_CompactDBWaitsForStartupSync(t *testing.T) {
 			s := litestream.NewStore([]*litestream.DB{db}, litestream.CompactionLevels{
 				{Level: 0}, {Level: 1, Interval: time.Second},
 			})
+			s.SnapshotInterval = time.Nanosecond
 			s.CompactionMonitorEnabled = false
 			s.L0RetentionCheckInterval = 0
 			require.NoError(t, s.Open(t.Context()))
@@ -404,6 +410,18 @@ func TestStore_CompactDB(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		// The base (TXID 1, above) is the sync path's own responsibility: the
+		// first sync is a snapshotting write, tagged [1,1] locally, and the
+		// replica upload routes it to the remote snapshot level automatically.
+		// A further increment is needed for L1 to compact.
+		if _, err := sqldb0.ExecContext(t.Context(), `INSERT INTO t (id) VALUES (200)`); err != nil {
+			t.Fatal(err)
+		} else if err := db0.Sync(t.Context()); err != nil {
+			t.Fatal(err)
+		} else if err := db0.Replica.Sync(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
 		_, err := s.CompactDB(t.Context(), db0, levels[1])
 		require.NoError(t, err)
 
@@ -434,6 +452,13 @@ func TestStore_CompactDB(t *testing.T) {
 		}
 		s := litestream.NewStore([]*litestream.DB{db0}, levels)
 		s.CompactionMonitorEnabled = false
+		// The base write below lands at the snapshot level immediately (via the
+		// replica upload), so it counts against the SnapshotInterval throttle for
+		// the manual compaction below. Use a short-but-nonzero interval: long
+		// enough that the two manual calls below (executed back-to-back, no
+		// sleep) reliably land within the same interval window, short enough
+		// that sleeping past it (below) reliably clears the base's recency.
+		s.SnapshotInterval = 200 * time.Millisecond
 		if err := s.Open(t.Context()); err != nil {
 			t.Fatal(err)
 		}
@@ -450,14 +475,34 @@ func TestStore_CompactDB(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		// The base (TXID 1, above) is the sync path's own responsibility and is
+		// already at the snapshot level; the monitor stands down at pos <= 1.
+		// Advance past the base so the monitor has a periodic snapshot to make.
+		if _, err := sqldb0.ExecContext(t.Context(), `INSERT INTO t (id) VALUES (200)`); err != nil {
+			t.Fatal(err)
+		} else if err := db0.Sync(t.Context()); err != nil {
+			t.Fatal(err)
+		} else if err := db0.Replica.Sync(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		// Clear the base's recency against the interval throttle above.
+		time.Sleep(2 * s.SnapshotInterval)
+
 		if _, err := s.CompactDB(t.Context(), db0, s.SnapshotLevel()); err != nil {
 			t.Fatal(err)
 		}
 
-		// Re-compacting immediately should return an error that there's nothing to compact.
-		if _, err := s.CompactDB(t.Context(), db0, s.SnapshotLevel()); !errors.Is(err, litestream.ErrCompactionTooEarly) {
-			t.Fatalf("unexpected error: %s", err)
-		}
+		// Re-compacting immediately should indicate there is nothing new to
+		// snapshot. This is ErrCompactionTooEarly (the just-written snapshot is
+		// newer than the interval boundary) or ErrNoCompaction (we crossed an
+		// interval boundary between the two calls, so PrevCompactionAt truncated
+		// past the snapshot's timestamp). Both mean "no new snapshot"; which one
+		// surfaces is a boundary-truncation race, same as the L1 subtest above.
+		_, err := s.CompactDB(t.Context(), db0, s.SnapshotLevel())
+		require.True(t,
+			errors.Is(err, litestream.ErrCompactionTooEarly) || errors.Is(err, litestream.ErrNoCompaction),
+			"expected ErrCompactionTooEarly or ErrNoCompaction, got: %v", err)
 	})
 
 	t.Run("SnapshotNoProgress", func(t *testing.T) {
@@ -486,13 +531,27 @@ func TestStore_CompactDB(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		// The base (TXID 1, above) is itself a snapshotting write and the replica
+		// upload routes it to the snapshot level automatically -- that's the
+		// first SnapshotLevel write. The monitor stands down at pos <= 1, so
+		// advance past the base before exercising its periodic-snapshot path.
+		if _, err := sqldb0.ExecContext(t.Context(), `INSERT INTO t (id) VALUES (200)`); err != nil {
+			t.Fatal(err)
+		} else if err := db0.Sync(t.Context()); err != nil {
+			t.Fatal(err)
+		} else if err := db0.Replica.Sync(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
 		if _, err := s.CompactDB(t.Context(), db0, s.SnapshotLevel()); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := s.CompactDB(t.Context(), db0, s.SnapshotLevel()); !errors.Is(err, litestream.ErrNoCompaction) {
 			t.Fatalf("unexpected error: %s", err)
 		}
-		if got, want := client.writeCount(), 1; got != want {
+		// One SnapshotLevel write for the base (via the replica upload) and one
+		// for the periodic snapshot above; the no-progress retry adds no more.
+		if got, want := client.writeCount(), 2; got != want {
 			t.Fatalf("WriteLTXFile count=%d, want %d", got, want)
 		}
 	})
@@ -526,7 +585,7 @@ func TestStore_CompactDB(t *testing.T) {
 		}
 		defer s.Close(t.Context())
 
-		for _, query := range []string{`CREATE TABLE t (id INT);`, `INSERT INTO t (id) VALUES (100)`} {
+		for _, query := range []string{`CREATE TABLE t (id INT);`, `INSERT INTO t (id) VALUES (100)`, `INSERT INTO t (id) VALUES (150)`} {
 			if _, err := sqldb0.ExecContext(t.Context(), query); err != nil {
 				t.Fatal(err)
 			} else if err := db0.Sync(t.Context()); err != nil {
@@ -557,7 +616,7 @@ func TestStore_CompactDB(t *testing.T) {
 		time.Sleep(levels[1].Interval)
 		info, err = s.CompactDB(t.Context(), db0, levels[1])
 		require.NoError(t, err)
-		require.Equal(t, ltx.TXID(3), info.MaxTXID)
+		require.Equal(t, ltx.TXID(4), info.MaxTXID)
 	})
 
 	// Regression test for GitHub issue #877: level 9 compaction fails with
@@ -604,7 +663,7 @@ func TestStore_CompactDB(t *testing.T) {
 		// the contiguous prefix before the gap and invalidates replica pos.
 		info, err := s.CompactDB(t.Context(), db0, levels[1])
 		require.NoError(t, err)
-		require.Equal(t, ltx.TXID(1), info.MinTXID)
+		require.Equal(t, ltx.TXID(2), info.MinTXID)
 		require.Equal(t, gapTXID-1, info.MaxTXID)
 
 		// Next replica sync heals the gap from local disk.
@@ -646,8 +705,66 @@ func TestStore_CompactDB(t *testing.T) {
 		if err := db0.Sync(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.CompactDB(t.Context(), db0, s.SnapshotLevel()); err != nil {
+		if _, err := s.CompactDB(t.Context(), db0, s.SnapshotLevel()); !errors.Is(err, litestream.ErrNoCompaction) {
 			t.Fatalf("snapshot after first sync: %v", err)
+		}
+	})
+
+	// Regression: an empty snapshot level observed by a compaction-monitor tick
+	// (which happens on every fresh generation: the snapshot monitor fires at
+	// startup, before the sync path has finished uploading the base to L9) must
+	// not permanently starve leveled compaction. Previously db.MaxLTXFileInfo
+	// cached the empty (MaxTXID==0) snapshot-level result; leveled compaction
+	// reads snapInfo from that cache and returns ErrNoCompaction whenever
+	// snapInfo.MaxTXID==0, so with the snapshot monitor on a 30-day interval and
+	// the sync path never refreshing the cache, the ladder wedged forever. On a
+	// large DB the base upload reliably lags the startup tick, so it never
+	// recovered (observed in prod: L0 grew unbounded, L1/L2/L3 stayed empty).
+	t.Run("EmptySnapshotLevelDoesNotStarveCompaction", func(t *testing.T) {
+		db0, sqldb0 := testingutil.MustOpenDBs(t)
+		defer testingutil.MustCloseDBs(t, db0, sqldb0)
+
+		levels := litestream.CompactionLevels{
+			{Level: 0},
+			{Level: 1, Interval: time.Nanosecond},
+		}
+		s := litestream.NewStore([]*litestream.DB{db0}, levels)
+		s.CompactionMonitorEnabled = false
+		if err := s.Open(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close(t.Context())
+
+		// Write the base locally but do NOT upload yet (remote L9 is still empty,
+		// exactly as it is while a large base is mid-upload).
+		if _, err := sqldb0.ExecContext(t.Context(), `CREATE TABLE t (id INT);`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sqldb0.ExecContext(t.Context(), `INSERT INTO t (id) VALUES (100)`); err != nil {
+			t.Fatal(err)
+		} else if err := db0.Sync(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		// Snapshot-monitor tick against the still-empty remote snapshot level. It
+		// stands down at pos<=1, but it must not poison the snapshot-level cache.
+		if _, err := s.CompactDB(t.Context(), db0, s.SnapshotLevel()); !errors.Is(err, litestream.ErrNoCompaction) {
+			t.Fatalf("expected ErrNoCompaction from base-only snapshot tick, got: %v", err)
+		}
+
+		// Advance past the base and upload: base -> L9, increment -> L0.
+		if _, err := sqldb0.ExecContext(t.Context(), `INSERT INTO t (id) VALUES (200)`); err != nil {
+			t.Fatal(err)
+		} else if err := db0.Sync(t.Context()); err != nil {
+			t.Fatal(err)
+		} else if err := db0.Replica.Sync(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		// L0->L1 compaction must now proceed: the base exists at L9, so
+		// snapInfo.MaxTXID>0 and there is an L0 increment to roll up.
+		if _, err := s.CompactDB(t.Context(), db0, levels[1]); err != nil {
+			t.Fatalf("L1 compaction starved after empty-snapshot-level tick: %v", err)
 		}
 	})
 }
@@ -1088,7 +1205,8 @@ type slowSnapshotClient struct {
 }
 
 func (c *slowSnapshotClient) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
-	if level != litestream.SnapshotLevel {
+	_, staged := r.(*os.File)
+	if level != litestream.SnapshotLevel || staged {
 		return c.ReplicaClient.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
 	}
 	c.started <- struct{}{}
@@ -1140,4 +1258,191 @@ func TestStore_Close_StopsMonitorsBeforeClosingDBs(t *testing.T) {
 	if err := <-client.drained; err != nil {
 		require.ErrorIs(t, err, context.Canceled)
 	}
+}
+
+func TestStore_CompactDB_SerializesPerDBMaintenance(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		err    error
+		cancel bool
+	}{
+		{name: "success"},
+		{name: "cancellation", err: context.Canceled, cancel: true},
+		{name: "upload failure", err: errors.New("injected snapshot upload failure")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// Teardown is registered with t.Cleanup (LIFO) so that on failure the
+			// held snapshot is released and joined before the store and databases
+			// close underneath it.
+			db0, sqldb0 := testingutil.MustOpenDBs(t)
+			t.Cleanup(func() { testingutil.MustCloseDBs(t, db0, sqldb0) })
+
+			db1, sqldb1 := testingutil.MustOpenDBs(t)
+			t.Cleanup(func() { testingutil.MustCloseDBs(t, db1, sqldb1) })
+
+			levels := litestream.CompactionLevels{
+				{Level: 0},
+				{Level: 1, Interval: 1 * time.Second},
+			}
+			s := litestream.NewStore([]*litestream.DB{db0, db1}, levels)
+			s.SnapshotInterval = time.Nanosecond
+			s.CompactionMonitorEnabled = false
+			if err := s.Open(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := s.Close(context.Background()); err != nil {
+					t.Error(err)
+				}
+			})
+
+			for _, tt := range []struct {
+				sqldb *sql.DB
+				db    *litestream.DB
+			}{{sqldb0, db0}, {sqldb1, db1}} {
+				if _, err := tt.sqldb.ExecContext(t.Context(), `CREATE TABLE t (id INT);`); err != nil {
+					t.Fatal(err)
+				}
+				require.NoError(t, tt.db.Sync(t.Context()))
+				if _, err := tt.sqldb.ExecContext(t.Context(), `INSERT INTO t (id) VALUES (100)`); err != nil {
+					t.Fatal(err)
+				} else if err := tt.db.Sync(t.Context()); err != nil {
+					t.Fatal(err)
+				} else if err := tt.db.Replica.Sync(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Wrap db0's replica client so its snapshot write blocks until released,
+			// holding db0's maintenance slot the way a long-running snapshot upload does.
+			started := make(chan struct{})
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			releaseSnapshot := func() { releaseOnce.Do(func() { close(release) }) }
+			db0.Replica.Client = &blockingSnapshotClient{
+				ReplicaClient: db0.Replica.Client,
+				started:       started,
+				release:       release,
+				err:           tt.err,
+			}
+
+			snapshotCtx, cancelSnapshot := context.WithCancel(t.Context())
+			snapshotDone := make(chan struct{})
+			var snapshotErr error
+			go func() {
+				defer close(snapshotDone)
+				_, snapshotErr = s.CompactDB(snapshotCtx, db0, s.SnapshotLevel())
+			}()
+			t.Cleanup(func() {
+				cancelSnapshot()
+				releaseSnapshot()
+				select {
+				case <-snapshotDone:
+				case <-time.After(10 * time.Second):
+					t.Error("snapshot goroutine did not exit after release")
+				}
+			})
+
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for snapshot to start")
+			}
+
+			// A concurrent compaction for the same database must be refused while the
+			// snapshot is in flight — refused, not queued, so run it with a deadline.
+			compactDone := make(chan error, 1)
+			go func() {
+				_, err := s.CompactDB(t.Context(), db0, levels[1])
+				compactDone <- err
+			}()
+			select {
+			case err := <-compactDone:
+				require.ErrorIs(t, err, litestream.ErrMaintenanceBusy)
+			case <-time.After(5 * time.Second):
+				t.Fatal("same-database compaction blocked behind the snapshot instead of returning ErrMaintenanceBusy")
+			}
+
+			// A different database must not be blocked by db0's snapshot.
+			_, err := s.CompactDB(t.Context(), db1, levels[1])
+			require.NoError(t, err)
+
+			if tt.cancel {
+				cancelSnapshot()
+			} else {
+				releaseSnapshot()
+			}
+			select {
+			case <-snapshotDone:
+				if tt.err == nil {
+					require.NoError(t, snapshotErr)
+				} else {
+					require.ErrorIs(t, snapshotErr, tt.err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for snapshot to finish")
+			}
+
+			// Once the snapshot finishes, db0 maintenance is available again.
+			_, err = s.CompactDB(t.Context(), db0, levels[1])
+			require.NoError(t, err)
+		})
+	}
+}
+
+type blockingSnapshotClient struct {
+	litestream.ReplicaClient
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+	err     error
+}
+
+func (c *blockingSnapshotClient) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+	if level == litestream.SnapshotLevel {
+		c.once.Do(func() { close(c.started) })
+		select {
+		case <-c.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if c.err != nil {
+			return nil, c.err
+		}
+	}
+	return c.ReplicaClient.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
+}
+
+func TestStore_CompactDB_CheckpointBoundary(t *testing.T) {
+	db, sqlDB := testingutil.MustOpenDBs(t)
+	defer testingutil.MustCloseDBs(t, db, sqlDB)
+	sync := func() {
+		t.Helper()
+		require.NoError(t, db.Sync(t.Context()))
+		require.NoError(t, db.Replica.Sync(t.Context()))
+	}
+	_, err := sqlDB.Exec("CREATE TABLE t (x INTEGER)")
+	require.NoError(t, err)
+	sync()
+	_, err = sqlDB.Exec("INSERT INTO t VALUES (1)")
+	require.NoError(t, err)
+	sync()
+	store := litestream.NewStore([]*litestream.DB{db}, litestream.DefaultCompactionLevels)
+	level := &litestream.CompactionLevel{Level: 1, Interval: time.Nanosecond}
+	before, err := store.CompactDB(t.Context(), db, level)
+	require.NoError(t, err)
+	require.NoError(t, db.Checkpoint(t.Context(), litestream.CheckpointModeTruncate))
+	require.NoError(t, db.Replica.Sync(t.Context()))
+	remote, err := db.Replica.MaxLTXFileInfo(t.Context(), 0)
+	require.NoError(t, err)
+	require.Greater(t, remote.MaxTXID, before.MaxTXID)
+	cached, err := db.MaxLTXFileInfo(t.Context(), 0)
+	require.NoError(t, err)
+	if remote.MaxTXID != cached.MaxTXID {
+		t.Errorf("cached L0=%s, remote L0=%s", cached.MaxTXID, remote.MaxTXID)
+	}
+	after, err := store.CompactDB(t.Context(), db, level)
+	require.NoError(t, err)
+	require.Equal(t, remote.MaxTXID, after.MaxTXID)
+	require.Equal(t, before.MaxTXID+1, after.MinTXID)
 }

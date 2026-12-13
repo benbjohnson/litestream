@@ -172,6 +172,8 @@ func (m *Main) Run(ctx context.Context, args []string) (err error) {
 		return (&VersionCommand{}).Run(ctx, args)
 	case cmd == "ltx":
 		return (&LTXCommand{}).Run(ctx, args)
+	case cmd == "mcp":
+		return (&MCPCommand{}).Run(ctx, args)
 	case cmd == "wal":
 		// Deprecated: Keep for backward compatibility
 		fmt.Fprintln(os.Stderr, "Warning: 'wal' command is deprecated, please use 'ltx' instead")
@@ -223,6 +225,7 @@ The commands are:
 	info         show daemon information
 	list         list all managed databases
 	ltx          list available LTX files for a database
+	mcp          runs a standalone MCP server (stdio or HTTP)
 	register     register a database for replication
 	replicate    runs a server to replicate databases
 	reset        reset local state for a database
@@ -287,6 +290,7 @@ type Config struct {
 	MCPAuthToken                  string `yaml:"mcp-auth-token"`
 	MCPAllowUnauthenticatedRemote bool   `yaml:"mcp-allow-unauthenticated-remote"`
 	MCPAllowedRestoreDir          string `yaml:"mcp-allowed-restore-dir"`
+	MCPAllowDaemonMutations       bool   `yaml:"mcp-allow-daemon-mutations"`
 
 	// Shutdown sync retry settings
 	ShutdownTimeout      time.Duration  `yaml:"-"`

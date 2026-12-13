@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -1908,14 +1909,20 @@ func TestDB_MonitorRetriesAndRecoversFromLTXStagingDiskFull(t *testing.T) {
 
 	diskFull.Store(false)
 
+	// The base (TXID 1) is a snapshotting write, uploaded to the remote
+	// snapshot level (l9) rather than remote L0, so both must be counted.
 	remoteLTXCount := func() int {
-		entries, err := os.ReadDir(filepath.Join(replicaDir, "l0"))
-		if os.IsNotExist(err) {
-			return 0
-		} else if err != nil {
-			t.Fatalf("read replica ltx dir: %v", err)
+		var n int
+		for _, level := range []string{"l0", "l9"} {
+			entries, err := os.ReadDir(filepath.Join(replicaDir, level))
+			if os.IsNotExist(err) {
+				continue
+			} else if err != nil {
+				t.Fatalf("read replica ltx dir: %v", err)
+			}
+			n += len(entries)
 		}
-		return len(entries)
+		return n
 	}
 
 	waitFor("automatic recovery", func() bool {
@@ -2011,6 +2018,19 @@ func TestDB_L0RetentionMetrics(t *testing.T) {
 	defer sqldb.Close()
 
 	if _, err := sqldb.Exec(`CREATE TABLE t (id INT, data TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Replica.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// The base must be captured in a snapshot before an empty L1's first
+	// compaction: Compact defers (ErrNoCompaction) until a snapshot exists,
+	// rather than pulling the DB-sized base into L1's first file.
+	if _, err := db.Snapshot(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 
@@ -3537,14 +3557,33 @@ func TestDB_Sync_CompactionValidAfterGrowthAndCheckpoint(t *testing.T) {
 	}
 	t.Logf("final txid=%d", pos.TXID)
 
-	var readers []io.ReadCloser
-	for txid := ltx.TXID(1); txid <= pos.TXID; txid++ {
-		path := db.LTXPath(0, txid, txid)
-		f, err := os.Open(path)
+	// Build the restore chain by walking backward from the current position,
+	// resolving each anchor the same way production code does (openLevel0Anchor),
+	// to construct the history of increments ([txid, txid]) and snapshots
+	// ([1,txid]).
+	type ltxFile struct {
+		min, max ltx.TXID
+		path     string
+	}
+	var files []ltxFile
+	for max := pos.TXID; max > 0; {
+		f, min, err := db.openLevel0Anchor(max)
 		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
+			t.Fatal(err)
+		}
+		files = append(files, ltxFile{min: min, max: max, path: f.Name()})
+		f.Close()
+		if min <= 1 {
+			break
+		}
+		max = min - 1
+	}
+
+	var readers []io.ReadCloser
+	// files were appended newest-first; reverse to oldest-first for the compactor.
+	for _, lf := range slices.Backward(files) {
+		f, err := os.Open(lf.path)
+		if err != nil {
 			t.Fatal(err)
 		}
 		readers = append(readers, f)
@@ -4173,7 +4212,9 @@ func TestApplySyncResult(t *testing.T) {
 		db.maxLTXFileInfos.Lock()
 		got := db.maxLTXFileInfos.m[0]
 		db.maxLTXFileInfos.Unlock()
-		if got != info {
+		// recordMaxLTXFile copies the info defensively, so compare by value
+		// rather than pointer identity.
+		if got == nil || *got != *info {
 			t.Fatalf("l0FileInfo=%v, want %v", got, info)
 		}
 	})
@@ -4218,7 +4259,18 @@ func TestVerifyAndSync_DelaysStateMutationUntilApply(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// The first sync above is the base (a snapshotting write): it doesn't
+	// populate maxLTXFileInfos[0], since snapshotting writes are recorded at
+	// the snapshot level, not L0. A genuine increment is needed so the L0
+	// cache this test inspects below is populated.
 	if _, err := sqldb.Exec(`INSERT INTO t VALUES (2, 'after')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := sqldb.Exec(`INSERT INTO t VALUES (3, 'after2')`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -7431,4 +7483,139 @@ func TestDB_PassiveCheckpointFullBackfillProofUsesSealedOffset(t *testing.T) {
 		t.Fatalf("encoded pages=%d, commit=%d; expected incremental LTX, not full snapshot", pages, commit)
 	}
 	assertWALResetRestore(t, db, 100)
+}
+
+func TestDB_NewEncoderSpills(t *testing.T) {
+	db := NewDB(filepath.Join(t.TempDir(), "db"))
+	if err := os.MkdirAll(db.MetaPath(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	db.MonitorInterval = 0
+	db.Replica = NewReplica(db)
+	db.Replica.Client = &testReplicaClient{dir: t.TempDir()}
+	db.Replica.MonitorEnabled = false
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	if db.compactor.SpillDir != db.MetaPath() {
+		t.Fatal("compaction spill directory must be configured before the first sync")
+	}
+	enc, err := db.newEncoder(io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := enc.Cleanup(); err != nil {
+			t.Error(err)
+		}
+	})
+	enc.SetSpillThreshold(1)
+	if err := enc.EncodeHeader(ltx.Header{Version: ltx.Version, Flags: ltx.HeaderFlagNoChecksum, PageSize: 512, Commit: 3, MinTXID: 1, MaxTXID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	for pgno := uint32(1); pgno <= 3; pgno++ {
+		if err := enc.EncodePage(ltx.PageHeader{Pgno: pgno}, make([]byte, 512)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries, err := os.ReadDir(db.MetaPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) == 0 {
+		t.Fatal("encoder did not spill into database metadata directory")
+	}
+	if err := enc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	entries, err = os.ReadDir(db.MetaPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("encoder left %d spill files after close", len(entries))
+	}
+}
+
+func TestDB_SnapshotReaderSpillCleanupError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fault injection renames an open spill file")
+	}
+	db := NewDB(filepath.Join(t.TempDir(), "db"))
+	db.pageSize = 512
+	if err := os.MkdirAll(db.MetaPath(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(db.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := f.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	db.f = f
+	if err := f.Truncate(int64(ltx.DefaultSpillThreshold+64) * 512); err != nil {
+		t.Fatal(err)
+	}
+	hdr := make([]byte, WALHeaderSize)
+	binary.BigEndian.PutUint32(hdr, 0x377f0682)
+	binary.BigEndian.PutUint32(hdr[4:], 3007000)
+	binary.BigEndian.PutUint32(hdr[8:], 512)
+	c1, c2 := WALChecksum(binary.LittleEndian, 0, 0, hdr[:24])
+	binary.BigEndian.PutUint32(hdr[24:], c1)
+	binary.BigEndian.PutUint32(hdr[28:], c2)
+	if err := os.WriteFile(db.WALPath(), hdr, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	db.chkMu.RLock()
+	r, err := db.snapshotReader(ctx, &snapshotReadPosition{db: db, pageSize: 512, walEndOffset: WALHeaderSize, pos: ltx.Pos{TXID: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := r.Close(); err != nil && !strings.Contains(err.Error(), "cleanup snapshot encoder") {
+			t.Error(err)
+		}
+	}()
+	dec := ltx.NewDecoder(r)
+	if err := dec.DecodeHeader(); err != nil {
+		t.Fatal(err)
+	}
+	data := make([]byte, 512)
+	for range ltx.DefaultSpillThreshold + 1 {
+		var ph ltx.PageHeader
+		if err := dec.DecodePage(&ph, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries, err := filepath.Glob(filepath.Join(db.MetaPath(), ".ltx-page-index-*.tmp"))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected spill file: %v %v", entries, err)
+	}
+	if err := os.Rename(entries[0], entries[0]+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(entries[0], 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(entries[0], "block-removal"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	_, err = io.Copy(io.Discard, r)
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "cleanup") {
+		t.Fatalf("expected cancellation and spill cleanup error, got %v", err)
+	}
+	if err := r.Close(); err == nil || !strings.Contains(err.Error(), "cleanup snapshot encoder") {
+		t.Fatalf("reader close hid spill cleanup error: %v", err)
+	}
 }

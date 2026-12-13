@@ -197,7 +197,8 @@ func (r *Replica) syncOnce(ctx context.Context, maxSyncLTXFiles int) (result rep
 
 	// Calculate current replica position if unknown or externally invalidated
 	// (e.g., when compaction detects a TXID gap in remote L0 files).
-	if r.posInvalid.Swap(false) || r.Pos().IsZero() {
+	resume := r.posInvalid.Swap(false) || r.Pos().IsZero()
+	if resume {
 		pos, remoteL0Files, err := r.calcPos(ctx)
 		if err != nil {
 			return result, fmt.Errorf("calc pos: %w", err)
@@ -212,6 +213,12 @@ func (r *Replica) syncOnce(ctx context.Context, maxSyncLTXFiles int) (result rep
 		return result, fmt.Errorf("cannot determine current position: %w", err)
 	} else if dpos.IsZero() {
 		return result, errReplicaWaitForData
+	}
+
+	if resume && r == r.db.Replica {
+		if err := r.db.reconcileLocalSnapshots(min(dpos.TXID, r.Pos().TXID)); err != nil {
+			return result, fmt.Errorf("reconcile local snapshots: %w", err)
+		}
 	}
 
 	r.Logger().Debug("replica sync",
@@ -248,7 +255,12 @@ func (r *Replica) syncOnce(ctx context.Context, maxSyncLTXFiles int) (result rep
 				"replica_txid", r.Pos().TXID.String())
 			return result, nil
 		}
-		if err := r.uploadLTXFile(ctx, 0, txID, txID); err != nil {
+		prevTXID := r.Pos().TXID
+		minTXID, maxTXID, remoteLevel, err := r.db.uploadTarget(txID)
+		if err == nil {
+			err = r.uploadLTXFile(ctx, 0, remoteLevel, minTXID, maxTXID)
+		}
+		if err != nil {
 			ltxErr, ok := errors.AsType[*LTXError](err)
 			if !ok || ltxErr.Op != "open" ||
 				ltxErr.Path != r.db.LTXPath(0, txID, txID) || !errors.Is(ltxErr.Err, fs.ErrNotExist) {
@@ -273,9 +285,13 @@ func (r *Replica) syncOnce(ctx context.Context, maxSyncLTXFiles int) (result rep
 			result.synced = true
 			break
 		}
-		r.SetPos(ltx.Pos{TXID: txID})
+		r.SetPos(ltx.Pos{TXID: maxTXID})
 		result.synced = true
 		syncedFileN++
+
+		if r == r.db.Replica {
+			r.db.deleteSupersededLocalSnapshot(prevTXID, minTXID, maxTXID)
+		}
 	}
 	r.remoteL0Files = nil
 
@@ -297,15 +313,15 @@ func (r *Replica) lockSync(ctx context.Context) error {
 	return nil
 }
 
-func (r *Replica) uploadLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID) (err error) {
-	filename := r.db.LTXPath(level, minTXID, maxTXID)
+func (r *Replica) uploadLTXFile(ctx context.Context, localLevel, remoteLevel int, minTXID, maxTXID ltx.TXID) (err error) {
+	filename := r.db.LTXPath(localLevel, minTXID, maxTXID)
 	f, err := os.Open(filename)
 	if err != nil {
-		return NewLTXError("open", filename, level, uint64(minTXID), uint64(maxTXID), err)
+		return NewLTXError("open", filename, localLevel, uint64(minTXID), uint64(maxTXID), err)
 	}
 	defer func() { _ = f.Close() }()
 
-	info, err := r.Client.WriteLTXFile(ctx, level, minTXID, maxTXID, f)
+	info, err := r.Client.WriteLTXFile(ctx, remoteLevel, minTXID, maxTXID, f)
 	if err != nil {
 		if IsLTXExistsError(err) {
 			return r.resolveExistingLTXFile(ctx, level, minTXID, maxTXID, filename)
@@ -317,6 +333,12 @@ func (r *Replica) uploadLTXFile(ctx context.Context, level int, minTXID, maxTXID
 		"minTXID", info.MinTXID,
 		"maxTXID", info.MaxTXID,
 		"size", info.Size)
+
+	// Snapshot uploads (the base and legacy boundary snapshots, routed to L9) must
+	// refresh the DB's cached snapshot-level max, consistent with db.Snapshot.
+	if remoteLevel == SnapshotLevel {
+		r.db.recordMaxLTXFile(SnapshotLevel, info)
+	}
 
 	// Track current position
 	//replicaWALIndexGaugeVec.WithLabelValues(r.db.Path(), r.Name()).Set(float64(rd.Pos().Index))
@@ -516,6 +538,57 @@ func (r *Replica) calcPos(ctx context.Context) (pos ltx.Pos, l0Files []ltx.FileI
 	})
 
 	txID := l1Info.MaxTXID
+	var snapshotInfo ltx.FileInfo
+	var snapshotLoaded bool
+	if txID == 0 && (len(l0Files) == 0 || l0Files[0].MinTXID > 1) {
+		snapItr, err := r.Client.LTXFiles(ctx, SnapshotLevel, 0, false)
+		if err != nil {
+			return pos, nil, fmt.Errorf("max snapshot ltx file: %w", err)
+		}
+		var hasBaseSnapshot bool
+		for snapItr.Next() {
+			item := snapItr.Item()
+			if item.MinTXID == 1 && item.MaxTXID == 1 {
+				hasBaseSnapshot = true
+			}
+			if item.MaxTXID > snapshotInfo.MaxTXID {
+				snapshotInfo = *item
+			}
+		}
+		if err := errors.Join(snapItr.Err(), snapItr.Close()); err != nil {
+			return pos, nil, fmt.Errorf("max snapshot ltx file: %w", err)
+		}
+		snapshotLoaded = true
+
+		if hasBaseSnapshot {
+			// The base snapshot [1,1] lives at L9 rather than L0, so its presence
+			// establishes TXID 1 as the predecessor without assuming subsequent
+			// increments (2..snapshotInfo.MaxTXID) were uploaded.
+			txID = 1
+		} else if snapshotInfo.MaxTXID >= 1 {
+			// A wider snapshot (e.g. periodic [1,k]) exists at L9 without [1,1].
+			// If [1,1] is still staged locally, do not skip it -- otherwise pinned
+			// restores to TXID 1..k-1 lose their only possible base. If [1,1] is
+			// gone locally (e.g. expired history), fall back to TXID 1.
+			localBaseExists := false
+			if r.db != nil {
+				_, err := os.Stat(r.db.LTXPath(0, 1, 1))
+				switch {
+				case err == nil:
+					localBaseExists = true
+				case !errors.Is(err, fs.ErrNotExist):
+					return pos, nil, fmt.Errorf("stat local base snapshot: %w", err)
+				}
+			}
+			if localBaseExists {
+				if len(l0Files) > 0 {
+					return ltx.Pos{}, slices.Clone(l0Files), nil
+				}
+				return ltx.Pos{}, nil, nil
+			}
+			txID = 1
+		}
+	}
 	for i, info := range l0Files {
 		if info.MaxTXID <= txID {
 			continue // already covered by L1 or a snapshot
@@ -531,17 +604,19 @@ func (r *Replica) calcPos(ctx context.Context) (pos ltx.Pos, l0Files []ltx.FileI
 					return pos, nil, fmt.Errorf("stat local gap file: %w", err)
 				}
 			}
-			var snapshotInfo ltx.FileInfo
 			if localUnavailable {
-				snapshotInfo, err = r.MaxLTXFileInfo(ctx, SnapshotLevel)
-				if err != nil {
-					return pos, nil, fmt.Errorf("max snapshot ltx file: %w", err)
+				if !snapshotLoaded {
+					snapshotInfo, err = r.MaxLTXFileInfo(ctx, SnapshotLevel)
+					if err != nil {
+						return pos, nil, fmt.Errorf("max snapshot ltx file: %w", err)
+					}
+					snapshotLoaded = true
 				}
-			}
-			if snapshotInfo.MaxTXID >= info.MinTXID-1 {
-				r.snapshotTransitions.warn(ctx, r.Logger(), 0, SnapshotLevel, txID+1, info.MinTXID, snapshotInfo.MaxTXID, txID+1)
-				txID = max(snapshotInfo.MaxTXID, info.MaxTXID)
-				continue
+				if snapshotInfo.MaxTXID >= info.MinTXID-1 {
+					r.snapshotTransitions.warn(ctx, r.Logger(), 0, SnapshotLevel, txID+1, info.MinTXID, snapshotInfo.MaxTXID, txID+1)
+					txID = max(snapshotInfo.MaxTXID, info.MaxTXID)
+					continue
+				}
 			}
 			r.Logger().Warn("txid gap detected in remote L0 files, resuming replication before gap",
 				"ltx_level", 0,
@@ -559,6 +634,25 @@ func (r *Replica) calcPos(ctx context.Context) (pos ltx.Pos, l0Files []ltx.FileI
 // re-uploads the missing files from disk.
 func (r *Replica) InvalidatePos() {
 	r.posInvalid.Store(true)
+}
+
+// remoteHead returns the highest-TXID LTX file present across remote L0 and
+// SnapshotLevel (L9), or a zero FileInfo when neither level has a file.
+// Use this for durable replica position rather than sync resume position (calcPos).
+func (r *Replica) remoteHead(ctx context.Context) (info ltx.FileInfo, level int, err error) {
+	l0, err := r.MaxLTXFileInfo(ctx, 0)
+	if err != nil {
+		return info, 0, fmt.Errorf("max l0 ltx file: %w", err)
+	}
+	snap, err := r.MaxLTXFileInfo(ctx, SnapshotLevel)
+	if err != nil {
+		return info, 0, fmt.Errorf("max snapshot ltx file: %w", err)
+	}
+	info, level = l0, 0
+	if snap.MaxTXID > info.MaxTXID {
+		info, level = snap, SnapshotLevel
+	}
+	return info, level, nil
 }
 
 // MaxLTXFileInfo returns metadata about the last LTX file for a given level.
@@ -970,7 +1064,7 @@ func (r *Replica) restore(ctx context.Context, opt RestoreOptions, restoredTXID 
 			}
 
 			r.Logger().Info("resuming follow mode from crash recovery", "txid", txid, "output", opt.OutputPath)
-			return r.follow(ctx, opt.OutputPath, txid, opt.FollowInterval, opt.FollowLockTimeout)
+			return r.followWithCallback(ctx, opt.OutputPath, txid, opt.FollowInterval, opt.FollowLockTimeout, opt.OnRestored)
 		}
 	}
 
@@ -1077,6 +1171,17 @@ func (r *Replica) restore(ctx context.Context, opt RestoreOptions, restoredTXID 
 		return err
 	}
 
+	if opt.IntegrityCheck != IntegrityCheckNone {
+		if err := checkIntegrity(ctx, tmpOutputPath, opt.IntegrityCheck); err != nil {
+			_ = os.Remove(tmpOutputPath + "-shm")
+			_ = os.Remove(tmpOutputPath + "-wal")
+			return fmt.Errorf("post-restore integrity check: %w", err)
+		}
+		_ = os.Remove(tmpOutputPath + "-shm")
+		_ = os.Remove(tmpOutputPath + "-wal")
+		r.Logger().Info("post-restore integrity check passed")
+	}
+
 	// Copy file to final location.
 	r.Logger().Debug("renaming database from temporary location")
 	if err := os.Rename(tmpOutputPath, opt.OutputPath); err != nil {
@@ -1086,25 +1191,13 @@ func (r *Replica) restore(ctx context.Context, opt RestoreOptions, restoredTXID 
 		return fmt.Errorf("sync restore output dir: %w", err)
 	}
 
-	if opt.IntegrityCheck != IntegrityCheckNone {
-		if err := checkIntegrity(ctx, opt.OutputPath, opt.IntegrityCheck); err != nil {
-			if ctx.Err() == nil {
-				_ = os.Remove(opt.OutputPath)
-				_ = os.Remove(opt.OutputPath + "-shm")
-				_ = os.Remove(opt.OutputPath + "-wal")
-			}
-			return fmt.Errorf("post-restore integrity check: %w", err)
-		}
-		r.Logger().Info("post-restore integrity check passed")
-	}
-
 	// Enter follow mode if enabled, continuously applying new LTX files.
 	if opt.Follow {
 		maxTXID := infos[len(infos)-1].MaxTXID
 		if err := WriteTXIDFile(opt.OutputPath, maxTXID); err != nil {
 			return fmt.Errorf("write initial txid file: %w", err)
 		}
-		return r.follow(ctx, opt.OutputPath, maxTXID, opt.FollowInterval, opt.FollowLockTimeout)
+		return r.followWithCallback(ctx, opt.OutputPath, maxTXID, opt.FollowInterval, opt.FollowLockTimeout, opt.OnRestored)
 	}
 
 	if restoredTXID != nil {
@@ -1264,6 +1357,10 @@ func sweepFollowSpools(outputPath string) error {
 // applying them to the restored database. It blocks until the context is
 // cancelled (e.g. Ctrl+C). Returns nil on clean shutdown.
 func (r *Replica) follow(ctx context.Context, outputPath string, lastTXID ltx.TXID, interval, lockTimeout time.Duration) error {
+	return r.followWithCallback(ctx, outputPath, lastTXID, interval, lockTimeout, nil)
+}
+
+func (r *Replica) followWithCallback(ctx context.Context, outputPath string, lastTXID ltx.TXID, interval, lockTimeout time.Duration, onRestored func() error) error {
 	walPath := outputPath + "-wal"
 	if info, err := os.Stat(walPath); err == nil {
 		if info.Size() > 0 {
@@ -1306,6 +1403,17 @@ func (r *Replica) follow(ctx context.Context, outputPath string, lastTXID ltx.TX
 	if hdr[2] != 0x01 || hdr[3] != 0x01 {
 		if err := ensureFollowDeleteJournalMode(ctx, f, lockTimeout); err != nil {
 			return err
+		}
+	}
+
+	if ctx.Err() != nil {
+		r.Logger().Info("follow mode stopped")
+		return nil
+	}
+
+	if onRestored != nil {
+		if err := onRestored(); err != nil {
+			return fmt.Errorf("on restored: %w", err)
 		}
 	}
 
@@ -1610,6 +1718,9 @@ func (r *Replica) applyLTXFile(ctx context.Context, f *os.File, info *ltx.FileIn
 func (r *Replica) fillFollowGap(ctx context.Context, f *os.File, afterTXID ltx.TXID, gapMinTXID ltx.TXID, pageSize uint32, lockTimeout time.Duration) (ltx.TXID, error) {
 	currentTXID := afterTXID
 
+	// Track whether data exists past currentTXID so we warn if the follower stalls.
+	sawAhead := gapMinTXID > afterTXID+1
+
 	for level := 1; level < SnapshotLevel; level++ {
 		itr, err := r.Client.LTXFiles(ctx, level, 0, false)
 		if err != nil {
@@ -1631,6 +1742,9 @@ func (r *Replica) fillFollowGap(ctx context.Context, f *os.File, afterTXID ltx.T
 
 			// Skip if there's a gap at this level too.
 			if info.MinTXID > currentTXID+1 {
+				if info.MaxTXID > currentTXID {
+					sawAhead = true
+				}
 				break
 			}
 
@@ -1666,23 +1780,41 @@ func (r *Replica) fillFollowGap(ctx context.Context, f *os.File, afterTXID ltx.T
 		}
 	}
 
-	if gapMinTXID > currentTXID+1 {
-		snapshot, err := r.MaxLTXFileInfo(ctx, SnapshotLevel)
-		if err != nil {
-			return currentTXID, fmt.Errorf("max snapshot ltx file: %w", err)
-		}
-		if snapshot.MaxTXID > currentTXID && snapshot.MaxTXID >= gapMinTXID-1 {
-			if err := r.applyLTXFile(ctx, f, &snapshot, pageSize, lockTimeout); err != nil {
-				return currentTXID, fmt.Errorf(
-					"apply snapshot gap-fill ltx file (level=%d, min=%s, max=%s): %w",
-					snapshot.Level, snapshot.MinTXID, snapshot.MaxTXID, err,
-				)
-			}
-			return snapshot.MaxTXID, nil
-		}
+	if !sawAhead {
+		return currentTXID, nil
+	}
+	bridgedTXID, err := r.fillFollowGapFromSnapshot(ctx, f, currentTXID, pageSize, lockTimeout)
+	if err != nil {
+		return currentTXID, err
+	}
+	currentTXID = bridgedTXID
+
+	if currentTXID == afterTXID {
+		r.Logger().Warn("follow: unable to bridge gap; follower stalled",
+			"current_txid", currentTXID, "gap_min_txid", gapMinTXID)
 	}
 
 	return currentTXID, nil
+}
+
+// fillFollowGapFromSnapshot bridges a follow-mode gap by applying the newest L9
+// snapshot past afterTXID (full-DB image write), returning the TXID reached.
+func (r *Replica) fillFollowGapFromSnapshot(ctx context.Context, f *os.File, afterTXID ltx.TXID, pageSize uint32, lockTimeout time.Duration) (ltx.TXID, error) {
+	snapshot, err := r.MaxLTXFileInfo(ctx, SnapshotLevel)
+	if err != nil {
+		return afterTXID, fmt.Errorf("max snapshot ltx file: %w", err)
+	}
+	if snapshot.MaxTXID <= afterTXID {
+		return afterTXID, nil
+	}
+
+	if err := r.applyLTXFile(ctx, f, &snapshot, pageSize, lockTimeout); err != nil {
+		return afterTXID, fmt.Errorf(
+			"apply gap-fill snapshot (level=%d, min=%s, max=%s): %w",
+			snapshot.Level, snapshot.MinTXID, snapshot.MaxTXID, err,
+		)
+	}
+	return snapshot.MaxTXID, nil
 }
 
 // RestoreV3 restores from a v0.3.x format backup.
@@ -1774,24 +1906,23 @@ func (r *Replica) RestoreV3(ctx context.Context, opt RestoreOptions) error {
 		return fmt.Errorf("apply WAL segments: %w", err)
 	}
 
+	if opt.IntegrityCheck != IntegrityCheckNone {
+		if err := checkIntegrity(ctx, tmpPath, opt.IntegrityCheck); err != nil {
+			_ = os.Remove(tmpPath + "-shm")
+			_ = os.Remove(tmpPath + "-wal")
+			return fmt.Errorf("post-restore integrity check: %w", err)
+		}
+		_ = os.Remove(tmpPath + "-shm")
+		_ = os.Remove(tmpPath + "-wal")
+		r.Logger().Info("post-restore integrity check passed")
+	}
+
 	// Rename to final path.
 	if err := os.Rename(tmpPath, opt.OutputPath); err != nil {
 		return fmt.Errorf("rename to output path: %w", err)
 	}
 	if err := internal.FsyncDir(filepath.Dir(opt.OutputPath)); err != nil {
 		return fmt.Errorf("sync restore output dir: %w", err)
-	}
-
-	if opt.IntegrityCheck != IntegrityCheckNone {
-		if err := checkIntegrity(ctx, opt.OutputPath, opt.IntegrityCheck); err != nil {
-			if ctx.Err() == nil {
-				_ = os.Remove(opt.OutputPath)
-				_ = os.Remove(opt.OutputPath + "-shm")
-				_ = os.Remove(opt.OutputPath + "-wal")
-			}
-			return fmt.Errorf("post-restore integrity check: %w", err)
-		}
-		r.Logger().Info("post-restore integrity check passed")
 	}
 
 	return nil
