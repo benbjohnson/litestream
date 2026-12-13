@@ -180,8 +180,14 @@ func readWALFileAt(filename string, offset, n int64) ([]byte, error) {
 }
 
 // removeTmpFiles recursively finds and removes .tmp files.
-func removeTmpFiles(root string) error {
-	return filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+func removeTmpFiles(root string) error { return removeTmpFilesWith(root, os.Remove) }
+
+// removeTmpFilesWith is removeTmpFiles with the removal step injected so tests
+// can force failures. A removal error is collected and the walk continues so
+// one undeletable file (e.g. an open page-index spill on Windows) does not
+// block cleanup of the remaining stale files.
+func removeTmpFilesWith(root string, remove func(string) error) (removeErr error) {
+	walkErr := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
 		switch {
 		case err != nil:
 			return nil // skip errored files
@@ -190,9 +196,13 @@ func removeTmpFiles(root string) error {
 		case !strings.HasSuffix(path, ".tmp"):
 			return nil // skip non-temp files
 		default:
-			return os.Remove(path)
+			if err := remove(path); err != nil {
+				removeErr = errors.Join(removeErr, err)
+			}
+			return nil
 		}
 	})
+	return errors.Join(walkErr, removeErr)
 }
 
 // LTXDir returns the path to an LTX directory.
