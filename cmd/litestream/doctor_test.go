@@ -134,13 +134,17 @@ func TestDoctorCommand_CheckS3AndFix(t *testing.T) {
 	t.Setenv("MY_SECRET", "super-secret")
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !r.URL.Query().Has("location") {
-			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
-			w.WriteHeader(http.StatusBadRequest)
+		w.Header().Set("Content-Type", "application/xml")
+		if r.URL.Query().Has("location") {
+			fmt.Fprint(w, `<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">eu-west-1</LocationConstraint>`)
 			return
 		}
-		w.Header().Set("Content-Type", "application/xml")
-		fmt.Fprint(w, `<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">eu-west-1</LocationConstraint>`)
+		if r.URL.Query().Get("list-type") == "2" {
+			fmt.Fprint(w, `<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>dr-bucket</Name><KeyCount>0</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>`)
+			return
+		}
+		t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+		w.WriteHeader(http.StatusBadRequest)
 	}))
 	defer server.Close()
 	t.Setenv("AWS_ENDPOINT_URL_S3", server.URL)
@@ -747,8 +751,8 @@ func TestDoctorCommand_ARNsDirectoryBucketsAndMRAPs(t *testing.T) {
 			t.Fatalf("findings = %+v", report.Findings)
 		}
 		f := report.Findings[0]
-		if f.Status != "ok" || f.EffectiveRegion != "eu-west-1" || f.BucketRegion != "" {
-			t.Errorf("finding = %+v, want ok/eu-west-1 with empty BucketRegion", f)
+		if f.Status != "ok" || f.EffectiveRegion != "eu-west-1" || f.BucketRegion != "" || f.ListAccess != "skipped" {
+			t.Errorf("finding = %+v, want ok/eu-west-1 with empty BucketRegion and ListAccess=skipped", f)
 		}
 		if !strings.Contains(f.Message, "skipped") {
 			t.Errorf("message = %q, want mention of skipped live lookup", f.Message)
@@ -762,7 +766,14 @@ func TestDoctorCommand_ARNsDirectoryBucketsAndMRAPs(t *testing.T) {
 		var requests int
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			requests++
+			if !strings.Contains(r.URL.Path, "ordinary-bucket") {
+				t.Errorf("unexpected request for non-ordinary bucket: %s %s", r.Method, r.URL)
+			}
 			w.Header().Set("Content-Type", "application/xml")
+			if r.URL.Query().Get("list-type") == "2" {
+				fmt.Fprint(w, `<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>ordinary-bucket</Name><KeyCount>0</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>`)
+				return
+			}
 			fmt.Fprint(w, `<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">eu-west-1</LocationConstraint>`)
 		}))
 		defer server.Close()
@@ -802,8 +813,8 @@ func TestDoctorCommand_ARNsDirectoryBucketsAndMRAPs(t *testing.T) {
 		if err := (&DoctorCommand{stdout: &stdout, stderr: &stderr}).Run(t.Context(), []string{"-config", cfgPath, "-fix", "-json"}); err != nil {
 			t.Fatalf("Run(-fix): %v\nstdout: %s", err, stdout.String())
 		}
-		if requests != 1 {
-			t.Errorf("requests = %d, want 1 (only ordinary bucket queried)", requests)
+		if requests != 3 {
+			t.Errorf("requests = %d, want 3 (only ordinary bucket queried for GetBucketLocation + effective/target ListObjectsV2)", requests)
 		}
 
 		var report DoctorReport
@@ -818,6 +829,9 @@ func TestDoctorCommand_ARNsDirectoryBucketsAndMRAPs(t *testing.T) {
 			f := report.Findings[i]
 			if f.BucketRegion != "" {
 				t.Errorf("finding[%d].BucketRegion = %q, want empty", i, f.BucketRegion)
+			}
+			if f.ListAccess != "skipped" {
+				t.Errorf("finding[%d].ListAccess = %q, want skipped", i, f.ListAccess)
 			}
 			if f.Fixed {
 				t.Errorf("finding[%d].Fixed = true, want false", i)
@@ -1140,6 +1154,12 @@ dbs:
 		if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
 			t.Fatal(err)
 		}
+		// All custom endpoints report list_access=skipped under -check-s3.
+		for i, f := range report.Findings {
+			if f.ListAccess != "skipped" {
+				t.Errorf("finding[%d].ListAccess = %q, want skipped", i, f.ListAccess)
+			}
+		}
 		// Neon override must not emit false inherited-conflict warning.
 		if f := report.Findings[4]; f.Status != "ok" {
 			t.Errorf("neon-override finding = %+v, want status=ok", f)
@@ -1295,4 +1315,498 @@ func TestDoctorCommand_FixYAMLTrickySyntaxEdgeCases(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDoctorCommand_CheckS3ListAccess(t *testing.T) {
+	t.Run("SCPDeniedGetBucketLocationListSucceedsPinned", func(t *testing.T) {
+		dir := isolateAWSEnv(t)
+		t.Setenv("AWS_REGION", "us-east-1")
+
+		var gotLocation, gotList bool
+		var gotPrefix, gotMaxKeys, gotAuth string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Has("location") || r.Method == http.MethodHead {
+				gotLocation = true
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusForbidden)
+				fmt.Fprint(w, `<Error><Code>AccessDenied</Code><Message>GetBucketLocation denied by SCP</Message></Error>`)
+				return
+			}
+			if r.URL.Query().Get("list-type") == "2" {
+				gotList = true
+				gotPrefix = r.URL.Query().Get("prefix")
+				gotMaxKeys = r.URL.Query().Get("max-keys")
+				gotAuth = r.Header.Get("Authorization")
+				w.Header().Set("Content-Type", "application/xml")
+				fmt.Fprint(w, `<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>scp-bucket</Name><KeyCount>0</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>`)
+				return
+			}
+			w.WriteHeader(http.StatusBadRequest)
+		}))
+		defer server.Close()
+		t.Setenv("AWS_ENDPOINT_URL_S3", server.URL)
+
+		cfgPath := filepath.Join(dir, "scp.yml")
+		cfgYAML := `dbs:
+  - path: /tmp/app.db
+    replica:
+      type: s3
+      bucket: scp-bucket
+      path: prod/app
+      region: eu-west-1
+`
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// JSON output
+		var stdout, stderr bytes.Buffer
+		cmd := &DoctorCommand{stdout: &stdout, stderr: &stderr}
+		if err := cmd.Run(t.Context(), []string{"-config", cfgPath, "-check-s3", "-json"}); err != nil {
+			t.Fatalf("Run(-check-s3 -json): %v\nstdout: %s", err, stdout.String())
+		}
+		if !gotLocation || !gotList {
+			t.Fatalf("expected both location (%v) and list (%v) requests", gotLocation, gotList)
+		}
+		if gotMaxKeys != "1" || gotPrefix != "prod/app/" {
+			t.Errorf("ListObjectsV2 max-keys=%q prefix=%q, want 1 and prod/app/", gotMaxKeys, gotPrefix)
+		}
+		if !strings.Contains(gotAuth, "/eu-west-1/s3/aws4_request") {
+			t.Errorf("ListObjectsV2 Authorization = %q, want eu-west-1 signing scope", gotAuth)
+		}
+
+		var report DoctorReport
+		if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+			t.Fatalf("unmarshal report: %v\nstdout: %s", err, stdout.String())
+		}
+		if len(report.Findings) != 1 {
+			t.Fatalf("findings = %+v", report.Findings)
+		}
+		f := report.Findings[0]
+		if f.Status != "ok" || f.ListAccess != "ok" || f.EffectiveRegion != "eu-west-1" {
+			t.Errorf("finding = %+v, want status=ok list_access=ok effective_region=eu-west-1", f)
+		}
+		if !strings.Contains(f.Message, "GetBucketLocation denied") || !strings.Contains(f.Message, "ListObjectsV2 succeeded") {
+			t.Errorf("message = %q, want SCP GetBucketLocation denied + ListObjectsV2 succeeded note", f.Message)
+		}
+
+		// Static table output omits the list_access column.
+		stdout.Reset()
+		stderr.Reset()
+		if err := cmd.Run(t.Context(), []string{"-config", cfgPath}); err != nil {
+			t.Fatalf("Run(static table): %v", err)
+		}
+		staticTable := stdout.String()
+		if strings.Contains(staticTable, "list_access") {
+			t.Errorf("static table output unexpectedly included list_access column:\n%s", staticTable)
+		}
+
+		// -check-s3 table output includes the list_access column.
+		stdout.Reset()
+		stderr.Reset()
+		if err := cmd.Run(t.Context(), []string{"-config", cfgPath, "-check-s3"}); err != nil {
+			t.Fatalf("Run(-check-s3 table): %v", err)
+		}
+		table := stdout.String()
+		if !strings.Contains(table, "list_access") || !strings.Contains(table, "OK") || !strings.Contains(table, "ok") {
+			t.Errorf("table output missing list_access column or ok status:\n%s", table)
+		}
+	})
+
+	t.Run("SCPDeniedGetBucketLocationListSucceedsUnpinnedStaysWarn", func(t *testing.T) {
+		dir := isolateAWSEnv(t)
+		t.Setenv("AWS_REGION", "eu-west-1")
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Has("location") || r.Method == http.MethodHead {
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusForbidden)
+				fmt.Fprint(w, `<Error><Code>AccessDenied</Code><Message>denied</Message></Error>`)
+				return
+			}
+			w.Header().Set("Content-Type", "application/xml")
+			fmt.Fprint(w, `<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>scp-bucket</Name><KeyCount>0</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>`)
+		}))
+		defer server.Close()
+		t.Setenv("AWS_ENDPOINT_URL_S3", server.URL)
+
+		cfgPath := filepath.Join(dir, "scp-unpinned.yml")
+		cfgYAML := "dbs:\n  - path: /tmp/app.db\n    replica:\n      url: s3://scp-bucket/app\n"
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		if err := (&DoctorCommand{stdout: &stdout, stderr: &stderr}).Run(t.Context(), []string{"-config", cfgPath, "-check-s3", "-json"}); err != nil {
+			t.Fatalf("Run(-check-s3): %v\nstdout: %s", err, stdout.String())
+		}
+		var report DoctorReport
+		if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+			t.Fatal(err)
+		}
+		f := report.Findings[0]
+		if f.Status != "warn" || f.ListAccess != "ok" {
+			t.Errorf("finding = %+v, want status=warn list_access=ok", f)
+		}
+	})
+
+	t.Run("ActualFailuresReportErrorAndListAccessError", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			locStatus    int
+			locBody      string
+			listStatus   int
+			listBody     string
+			wantSubstr   string
+			wantFixable  bool
+			bucketRegion string
+		}{
+			{
+				name:       "403AccessDeniedOnBoth",
+				locStatus:  http.StatusForbidden,
+				locBody:    `<Error><Code>AccessDenied</Code><Message>denied</Message></Error>`,
+				listStatus: http.StatusForbidden,
+				listBody:   `<Error><Code>AccessDenied</Code><Message>denied</Message></Error>`,
+				wantSubstr: "AccessDenied (HTTP 403)",
+			},
+			{
+				name:       "404NoSuchBucket",
+				locStatus:  http.StatusNotFound,
+				locBody:    `<Error><Code>NoSuchBucket</Code><Message>missing</Message></Error>`,
+				listStatus: http.StatusNotFound,
+				listBody:   `<Error><Code>NoSuchBucket</Code><Message>missing</Message></Error>`,
+				wantSubstr: "NoSuchBucket (HTTP 404)",
+			},
+			{
+				name:       "IncorrectEndpoint400",
+				locStatus:  http.StatusForbidden,
+				locBody:    `<Error><Code>AccessDenied</Code><Message>denied</Message></Error>`,
+				listStatus: http.StatusBadRequest,
+				listBody:   `<Error><Code>IncorrectEndpoint</Code><Message>wrong endpoint</Message></Error>`,
+				wantSubstr: "IncorrectEndpoint (HTTP 400)",
+			},
+			{
+				name:       "GetBucketLocationOKButList403",
+				locStatus:  http.StatusOK,
+				locBody:    `<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">eu-west-1</LocationConstraint>`,
+				listStatus: http.StatusForbidden,
+				listBody:   `<Error><Code>AccessDenied</Code><Message>no list perm</Message></Error>`,
+				wantSubstr: "AccessDenied (HTTP 403)",
+			},
+			{
+				name:         "LocationDeniedListRedirectRevealsRegion",
+				locStatus:    http.StatusForbidden,
+				locBody:      `<Error><Code>AccessDenied</Code><Message>denied</Message></Error>`,
+				listStatus:   http.StatusMovedPermanently,
+				listBody:     `<Error><Code>PermanentRedirect</Code><Message>use eu-central-1</Message></Error>`,
+				bucketRegion: "eu-central-1",
+				wantSubstr:   "region mismatch",
+				wantFixable:  true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := isolateAWSEnv(t)
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/xml")
+					if r.URL.Query().Has("location") || r.Method == http.MethodHead {
+						w.WriteHeader(tc.locStatus)
+						fmt.Fprint(w, tc.locBody)
+						return
+					}
+					if tc.bucketRegion != "" {
+						w.Header().Set("X-Amz-Bucket-Region", tc.bucketRegion)
+					}
+					w.WriteHeader(tc.listStatus)
+					fmt.Fprint(w, tc.listBody)
+				}))
+				defer server.Close()
+				t.Setenv("AWS_ENDPOINT_URL_S3", server.URL)
+
+				cfgPath := filepath.Join(dir, "fail.yml")
+				cfgYAML := "dbs:\n  - path: /tmp/app.db\n    replica:\n      type: s3\n      bucket: my-bucket\n      region: eu-west-1\n"
+				if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				var stdout, stderr bytes.Buffer
+				err := (&DoctorCommand{stdout: &stdout, stderr: &stderr}).Run(t.Context(), []string{"-config", cfgPath, "-check-s3", "-json"})
+				if err == nil {
+					t.Fatalf("expected error for %s, stdout:\n%s", tc.name, stdout.String())
+				}
+				var report DoctorReport
+				if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+					t.Fatalf("unmarshal report: %v\nstdout: %s", err, stdout.String())
+				}
+				f := report.Findings[0]
+				if f.Status != "error" || f.ListAccess != "error" {
+					t.Errorf("finding = %+v, want status=error list_access=error", f)
+				}
+				if !strings.Contains(f.Message, tc.wantSubstr) {
+					t.Errorf("message = %q, want substring %q", f.Message, tc.wantSubstr)
+				}
+				if tc.bucketRegion != "" && f.BucketRegion != tc.bucketRegion {
+					t.Errorf("BucketRegion = %q, want %q", f.BucketRegion, tc.bucketRegion)
+				}
+				if tc.wantFixable {
+					// Redirect-only server also returns 301 for target region, so
+					// -fix should abort unless target region listing succeeds.
+					stdout.Reset()
+					stderr.Reset()
+					if err := (&DoctorCommand{stdout: &stdout, stderr: &stderr}).Run(t.Context(), []string{"-config", cfgPath, "-fix", "-json"}); err == nil {
+						t.Fatalf("expected -fix to abort when target region ListObjectsV2 also fails, stdout:\n%s", stdout.String())
+					}
+					gotBytes, err := os.ReadFile(cfgPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if string(gotBytes) != cfgYAML {
+						t.Errorf("config file was modified despite target region list failure:\n%s", string(gotBytes))
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("CrossRegionMismatchWithListRedirectStillAllowsFix", func(t *testing.T) {
+		dir := isolateAWSEnv(t)
+		t.Setenv("AWS_REGION", "us-east-1")
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/xml")
+			if r.URL.Query().Has("location") {
+				fmt.Fprint(w, `<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">eu-west-1</LocationConstraint>`)
+				return
+			}
+			if r.URL.Query().Get("list-type") == "2" {
+				if strings.Contains(r.Header.Get("Authorization"), "/us-east-1/s3/aws4_request") {
+					w.Header().Set("X-Amz-Bucket-Region", "eu-west-1")
+					w.WriteHeader(http.StatusMovedPermanently)
+					fmt.Fprint(w, `<Error><Code>PermanentRedirect</Code><Message>wrong region</Message></Error>`)
+					return
+				}
+				fmt.Fprint(w, `<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>dr-bucket</Name><KeyCount>0</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>`)
+				return
+			}
+			w.WriteHeader(http.StatusBadRequest)
+		}))
+		defer server.Close()
+		t.Setenv("AWS_ENDPOINT_URL_S3", server.URL)
+
+		cfgPath := filepath.Join(dir, "mismatch.yml")
+		cfgYAML := "dbs:\n  - path: /tmp/app.db\n    replica:\n      url: s3://dr-bucket/app\n"
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// -check-s3 reports both mismatch and list_access error
+		var stdout, stderr bytes.Buffer
+		cmd := &DoctorCommand{stdout: &stdout, stderr: &stderr}
+		if err := cmd.Run(t.Context(), []string{"-config", cfgPath, "-check-s3", "-json"}); err == nil {
+			t.Fatal("expected error for cross-region mismatch")
+		}
+		var checkReport DoctorReport
+		if err := json.Unmarshal(stdout.Bytes(), &checkReport); err != nil {
+			t.Fatal(err)
+		}
+		f := checkReport.Findings[0]
+		if f.Status != "error" || f.BucketRegion != "eu-west-1" || f.ListAccess != "error" {
+			t.Fatalf("unexpected check finding: %+v", f)
+		}
+
+		// -fix pins eu-west-1 cleanly
+		stdout.Reset()
+		stderr.Reset()
+		if err := cmd.Run(t.Context(), []string{"-config", cfgPath, "-fix", "-json"}); err != nil {
+			t.Fatalf("Run(-fix): %v\nstdout: %s", err, stdout.String())
+		}
+		var fixReport DoctorReport
+		if err := json.Unmarshal(stdout.Bytes(), &fixReport); err != nil {
+			t.Fatal(err)
+		}
+		if !fixReport.Fixed || fixReport.Findings[0].Status != "ok" || fixReport.Findings[0].ListAccess != "ok" {
+			t.Fatalf("unexpected fix report: %+v", fixReport)
+		}
+
+		// Re-running -check-s3 now succeeds with list_access=ok
+		stdout.Reset()
+		stderr.Reset()
+		if err := cmd.Run(t.Context(), []string{"-config", cfgPath, "-check-s3", "-json"}); err != nil {
+			t.Fatalf("Run(-check-s3 after fix): %v\nstdout: %s", err, stdout.String())
+		}
+		var afterReport DoctorReport
+		if err := json.Unmarshal(stdout.Bytes(), &afterReport); err != nil {
+			t.Fatal(err)
+		}
+		if afterReport.Findings[0].Status != "ok" || afterReport.Findings[0].ListAccess != "ok" {
+			t.Fatalf("unexpected after-fix finding: %+v", afterReport.Findings[0])
+		}
+	})
+
+	t.Run("FixAbortsWhenTargetRegionListReturns403", func(t *testing.T) {
+		dir := isolateAWSEnv(t)
+		t.Setenv("AWS_REGION", "us-east-1")
+
+		var listedUSEast1, listedEUWest1 bool
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/xml")
+			if r.URL.Query().Has("location") {
+				fmt.Fprint(w, `<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">eu-west-1</LocationConstraint>`)
+				return
+			}
+			if r.URL.Query().Get("list-type") == "2" {
+				auth := r.Header.Get("Authorization")
+				if strings.Contains(auth, "/us-east-1/s3/aws4_request") {
+					listedUSEast1 = true
+					w.Header().Set("X-Amz-Bucket-Region", "eu-west-1")
+					w.WriteHeader(http.StatusMovedPermanently)
+					fmt.Fprint(w, `<Error><Code>PermanentRedirect</Code><Message>wrong region</Message></Error>`)
+					return
+				}
+				if strings.Contains(auth, "/eu-west-1/s3/aws4_request") {
+					listedEUWest1 = true
+					w.WriteHeader(http.StatusForbidden)
+					fmt.Fprint(w, `<Error><Code>AccessDenied</Code><Message>no list permission in eu-west-1</Message></Error>`)
+					return
+				}
+			}
+			w.WriteHeader(http.StatusBadRequest)
+		}))
+		defer server.Close()
+		t.Setenv("AWS_ENDPOINT_URL_S3", server.URL)
+
+		cfgPath := filepath.Join(dir, "fix-403.yml")
+		cfgYAML := "dbs:\n  - path: /tmp/app.db\n    replica:\n      type: s3\n      bucket: dr-bucket\n      region: us-east-1\n"
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		err := (&DoctorCommand{stdout: &stdout, stderr: &stderr}).Run(t.Context(), []string{"-config", cfgPath, "-fix", "-json"})
+		if err == nil {
+			t.Fatalf("expected -fix to fail when target region ListObjectsV2 returns 403, stdout:\n%s", stdout.String())
+		}
+		if !listedUSEast1 || !listedEUWest1 {
+			t.Errorf("expected ListObjectsV2 in both us-east-1 (%v) and eu-west-1 (%v)", listedUSEast1, listedEUWest1)
+		}
+		gotBytes, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotBytes) != cfgYAML {
+			t.Errorf("config file was modified despite target region 403:\n%s", string(gotBytes))
+		}
+		var report DoctorReport
+		if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+			t.Fatalf("unmarshal report: %v\nstdout: %s", err, stdout.String())
+		}
+		if report.Fixed || len(report.Findings) != 1 {
+			t.Fatalf("unexpected report: %+v", report)
+		}
+		f := report.Findings[0]
+		if f.Status != "error" || f.ListAccess != "error" || !strings.Contains(f.Message, "AccessDenied (HTTP 403)") {
+			t.Errorf("finding = %+v, want status=error list_access=error with AccessDenied (HTTP 403)", f)
+		}
+	})
+
+	t.Run("BucketDiscoveryFailureNotMaskedByFallbackList", func(t *testing.T) {
+		t.Run("NoHeaderFallbackListSucceedsStillErrors", func(t *testing.T) {
+			dir := isolateAWSEnv(t)
+			// Intentionally leave AWS_REGION unset so runtime requires GetBucketLocation discovery.
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/xml")
+				if r.URL.Query().Has("location") || r.Method == http.MethodHead {
+					w.WriteHeader(http.StatusForbidden)
+					fmt.Fprint(w, `<Error><Code>AccessDenied</Code><Message>GetBucketLocation denied</Message></Error>`)
+					return
+				}
+				fmt.Fprint(w, `<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>disc-bucket</Name><KeyCount>0</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>`)
+			}))
+			defer server.Close()
+			t.Setenv("AWS_ENDPOINT_URL_S3", server.URL)
+
+			cfgPath := filepath.Join(dir, "disc.yml")
+			cfgYAML := "dbs:\n  - path: /tmp/app.db\n    replica:\n      url: s3://disc-bucket/app\n"
+			if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			var stdout, stderr bytes.Buffer
+			err := (&DoctorCommand{stdout: &stdout, stderr: &stderr}).Run(t.Context(), []string{"-config", cfgPath, "-check-s3", "-json"})
+			if err == nil {
+				t.Fatalf("expected error when runtime bucket-discovery GetBucketLocation is denied, stdout:\n%s", stdout.String())
+			}
+			var report DoctorReport
+			if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+				t.Fatal(err)
+			}
+			f := report.Findings[0]
+			if f.Status != "error" || f.ListAccess != "ok" || f.RegionSource != "bucket-discovery" {
+				t.Errorf("finding = %+v, want status=error list_access=ok region_source=bucket-discovery", f)
+			}
+		})
+
+		t.Run("HeadFallbackSuppliesRegionStillErrorsUntilPinned", func(t *testing.T) {
+			dir := isolateAWSEnv(t)
+			// Intentionally leave AWS_REGION unset so runtime requires GetBucketLocation discovery.
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/xml")
+				if r.URL.Query().Has("location") {
+					w.WriteHeader(http.StatusForbidden)
+					fmt.Fprint(w, `<Error><Code>AccessDenied</Code><Message>GetBucketLocation denied</Message></Error>`)
+					return
+				}
+				if r.Method == http.MethodHead {
+					w.Header().Set("X-Amz-Bucket-Region", "eu-west-1")
+					w.WriteHeader(http.StatusMovedPermanently)
+					return
+				}
+				fmt.Fprint(w, `<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>disc-bucket</Name><KeyCount>0</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>`)
+			}))
+			defer server.Close()
+			t.Setenv("AWS_ENDPOINT_URL_S3", server.URL)
+
+			cfgPath := filepath.Join(dir, "disc-head.yml")
+			cfgYAML := "dbs:\n  - path: /tmp/app.db\n    replica:\n      url: s3://disc-bucket/app\n"
+			if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			var stdout, stderr bytes.Buffer
+			cmd := &DoctorCommand{stdout: &stdout, stderr: &stderr}
+			err := cmd.Run(t.Context(), []string{"-config", cfgPath, "-check-s3", "-json"})
+			if err == nil {
+				t.Fatalf("expected error when runtime bucket-discovery GetBucketLocation is denied despite HeadBucket header, stdout:\n%s", stdout.String())
+			}
+			var report DoctorReport
+			if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+				t.Fatal(err)
+			}
+			f := report.Findings[0]
+			if f.Status != "error" || f.ListAccess != "ok" || f.BucketRegion != "eu-west-1" {
+				t.Errorf("finding = %+v, want status=error list_access=ok bucket_region=eu-west-1", f)
+			}
+
+			// -fix pins eu-west-1 cleanly and subsequent -check-s3 succeeds with the HEAD denial note preserved.
+			stdout.Reset()
+			stderr.Reset()
+			if err := cmd.Run(t.Context(), []string{"-config", cfgPath, "-fix", "-json"}); err != nil {
+				t.Fatalf("Run(-fix): %v\nstdout: %s", err, stdout.String())
+			}
+			stdout.Reset()
+			stderr.Reset()
+			if err := cmd.Run(t.Context(), []string{"-config", cfgPath, "-check-s3", "-json"}); err != nil {
+				t.Fatalf("Run(-check-s3 after fix): %v\nstdout: %s", err, stdout.String())
+			}
+			var afterReport DoctorReport
+			if err := json.Unmarshal(stdout.Bytes(), &afterReport); err != nil {
+				t.Fatal(err)
+			}
+			af := afterReport.Findings[0]
+			if af.Status != "ok" || af.ListAccess != "ok" || !strings.Contains(af.Message, "GetBucketLocation denied") {
+				t.Errorf("after-fix finding = %+v, want status=ok list_access=ok with GetBucketLocation denied note", af)
+			}
+		})
+	})
 }
