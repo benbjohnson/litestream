@@ -50,6 +50,7 @@ type DoctorFinding struct {
 	EffectiveRegion string `json:"effective_region,omitempty"`
 	RegionSource    string `json:"region_source,omitempty"`
 	BucketRegion    string `json:"bucket_region,omitempty"`
+	ListAccess      string `json:"list_access,omitempty"` // "ok", "error", "skipped" (populated under -check-s3)
 	Message         string `json:"message,omitempty"`
 	Suggestion      string `json:"suggestion,omitempty"`
 	Fixed           bool   `json:"fixed,omitempty"`
@@ -97,7 +98,7 @@ func (c *DoctorCommand) Run(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("litestream-doctor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	configPath, noExpandEnv := registerConfigFlag(fs)
-	checkS3 := fs.Bool("check-s3", false, "query S3 GetBucketLocation to verify actual bucket regions")
+	checkS3 := fs.Bool("check-s3", false, "query S3 GetBucketLocation and ListObjectsV2 to verify bucket regions and access")
 	fix := fs.Bool("fix", false, "write discovered explicit region: entries into the config file (implies -check-s3)")
 	jsonOutput := fs.Bool("json", false, "output raw JSON")
 	fs.Usage = c.Usage
@@ -298,6 +299,9 @@ func (c *DoctorCommand) Run(ctx context.Context, args []string) error {
 			f.Status = "ok"
 			f.EffectiveRegion = fx.targetRegion
 			f.RegionSource = "replica"
+			if f.ListAccess == "error" {
+				f.ListAccess = ""
+			}
 			f.Message = fmt.Sprintf("pinned region: %s in %s", fx.targetRegion, resolvedPath)
 			f.Suggestion = ""
 		}
@@ -366,6 +370,9 @@ func diagnoseS3Replica(
 		finding.EffectiveRegion = s3.DefaultRegion
 		finding.RegionSource = "custom-endpoint-default"
 		finding.Message = "custom endpoint defaults to us-east-1"
+		if checkS3 {
+			finding.ListAccess = "skipped"
+		}
 		return finding, nil
 	default:
 		sdkRegion, sdkSource, sdkErr := client.ResolveSDKRegion(ctx)
@@ -399,6 +406,7 @@ func diagnoseS3Replica(
 	}
 	if isS3DirectoryBucket(client.Bucket) {
 		if checkS3 {
+			finding.ListAccess = "skipped"
 			finding.Message = appendDoctorNote(finding.Message, "live S3 lookup skipped for S3 Express directory bucket")
 		}
 		if finding.Status == "warn" {
@@ -407,31 +415,110 @@ func diagnoseS3Replica(
 		return finding, nil
 	}
 
-	if !checkS3 || client.Endpoint != "" {
+	if !checkS3 {
+		return finding, nil
+	}
+	if client.Endpoint != "" {
+		finding.ListAccess = "skipped"
 		return finding, nil
 	}
 
-	bucketRegion, err := client.LookupBucketRegion(ctx)
-	if err != nil {
+	return diagnoseS3Live(ctx, client, finding, findingIndex, dbIndex, legacyIndex)
+}
+
+func diagnoseS3Live(
+	ctx context.Context,
+	client *s3.ReplicaClient,
+	finding DoctorFinding,
+	findingIndex, dbIndex, legacyIndex int,
+) (DoctorFinding, *replicaFix) {
+	bucketRegion, lookupErr := client.LookupBucketRegion(ctx)
+	if lookupErr == nil {
+		finding.BucketRegion = bucketRegion
+		listRegion := finding.EffectiveRegion
+		if listRegion == "" {
+			listRegion = bucketRegion
+		}
+		listRes := client.CheckBucketListAccess(ctx, listRegion)
+
+		if finding.EffectiveRegion != "" && finding.EffectiveRegion != bucketRegion {
+			finding.Status = "error"
+			finding.Message = fmt.Sprintf("region mismatch: effective %q (%s) != bucket %q", finding.EffectiveRegion, finding.RegionSource, bucketRegion)
+			finding.Suggestion = fmt.Sprintf("set 'region: %s' on the replica", bucketRegion)
+			if listRes.OK {
+				finding.ListAccess = "ok"
+			} else {
+				finding.ListAccess = "error"
+				finding.Message = appendDoctorNote(finding.Message, "ListObjectsV2 failed: "+s3.FormatAccessError(listRes))
+			}
+			return finding, &replicaFix{findingIndex: findingIndex, dbIndex: dbIndex, legacyIndex: legacyIndex, targetRegion: bucketRegion}
+		}
+
+		if !listRes.OK {
+			finding.ListAccess = "error"
+			finding.Status = "error"
+			finding.Message = fmt.Sprintf("S3 ListObjectsV2 failed in %s: %s", listRes.Region, s3.FormatAccessError(listRes))
+			finding.Suggestion = ""
+			return finding, nil
+		}
+
+		finding.ListAccess = "ok"
+		if finding.Status == "warn" {
+			finding.Suggestion = fmt.Sprintf("set 'region: %s' on the replica", bucketRegion)
+			return finding, &replicaFix{findingIndex: findingIndex, dbIndex: dbIndex, legacyIndex: legacyIndex, targetRegion: bucketRegion}
+		}
+		return finding, nil
+	}
+
+	if ctx.Err() != nil {
 		finding.Status = "error"
-		finding.Message = fmt.Sprintf("cannot verify bucket region via S3 lookup: %v", err)
+		finding.ListAccess = "error"
+		finding.Message = fmt.Sprintf("cannot verify bucket region via S3 lookup: %v", lookupErr)
 		finding.Suggestion = ""
 		return finding, nil
 	}
-	finding.BucketRegion = bucketRegion
 
-	if finding.EffectiveRegion != "" && finding.EffectiveRegion != bucketRegion {
+	listRes := client.CheckBucketListAccess(ctx, finding.EffectiveRegion)
+	if listRes.BucketRegion != "" && finding.BucketRegion == "" {
+		finding.BucketRegion = listRes.BucketRegion
+	}
+
+	if s3.IsAccessDeniedError(lookupErr) && listRes.OK {
+		finding.ListAccess = "ok"
+		if finding.BucketRegion != "" && finding.EffectiveRegion != "" && finding.EffectiveRegion != finding.BucketRegion {
+			finding.Status = "error"
+			finding.Message = fmt.Sprintf("region mismatch: effective %q (%s) != bucket %q", finding.EffectiveRegion, finding.RegionSource, finding.BucketRegion)
+			finding.Suggestion = fmt.Sprintf("set 'region: %s' on the replica", finding.BucketRegion)
+			return finding, &replicaFix{findingIndex: findingIndex, dbIndex: dbIndex, legacyIndex: legacyIndex, targetRegion: finding.BucketRegion}
+		}
+		finding.Message = appendDoctorNote(finding.Message, fmt.Sprintf("GetBucketLocation denied; ListObjectsV2 succeeded in %s", listRes.Region))
+		if finding.Status == "warn" && finding.BucketRegion != "" {
+			finding.Suggestion = fmt.Sprintf("set 'region: %s' on the replica", finding.BucketRegion)
+			return finding, &replicaFix{findingIndex: findingIndex, dbIndex: dbIndex, legacyIndex: legacyIndex, targetRegion: finding.BucketRegion}
+		}
+		return finding, nil
+	}
+
+	if !listRes.OK && listRes.BucketRegion != "" && finding.EffectiveRegion != "" && finding.EffectiveRegion != listRes.BucketRegion {
+		finding.ListAccess = "error"
 		finding.Status = "error"
-		finding.Message = fmt.Sprintf("region mismatch: effective %q (%s) != bucket %q", finding.EffectiveRegion, finding.RegionSource, bucketRegion)
-		finding.Suggestion = fmt.Sprintf("set 'region: %s' on the replica", bucketRegion)
-		return finding, &replicaFix{findingIndex: findingIndex, dbIndex: dbIndex, legacyIndex: legacyIndex, targetRegion: bucketRegion}
+		finding.Message = fmt.Sprintf("region mismatch: effective %q (%s) != bucket %q (%s)", finding.EffectiveRegion, finding.RegionSource, listRes.BucketRegion, s3.FormatAccessError(listRes))
+		finding.Suggestion = fmt.Sprintf("set 'region: %s' on the replica", listRes.BucketRegion)
+		return finding, &replicaFix{findingIndex: findingIndex, dbIndex: dbIndex, legacyIndex: legacyIndex, targetRegion: listRes.BucketRegion}
 	}
 
-	if finding.Status == "warn" {
-		finding.Suggestion = fmt.Sprintf("set 'region: %s' on the replica", bucketRegion)
-		return finding, &replicaFix{findingIndex: findingIndex, dbIndex: dbIndex, legacyIndex: legacyIndex, targetRegion: bucketRegion}
+	if !listRes.OK {
+		finding.ListAccess = "error"
+		finding.Status = "error"
+		finding.Message = fmt.Sprintf("S3 ListObjectsV2 failed in %s: %s (GetBucketLocation: %v)", listRes.Region, s3.FormatAccessError(listRes), lookupErr)
+		finding.Suggestion = ""
+		return finding, nil
 	}
 
+	finding.ListAccess = "ok"
+	finding.Status = "error"
+	finding.Message = fmt.Sprintf("cannot verify bucket region via S3 lookup: %v (ListObjectsV2 succeeded in %s)", lookupErr, listRes.Region)
+	finding.Suggestion = ""
 	return finding, nil
 }
 
@@ -441,6 +528,9 @@ func diagnoseS3ARNBucket(
 	checkS3 bool,
 	findingIndex, dbIndex, legacyIndex int,
 ) (DoctorFinding, *replicaFix) {
+	if checkS3 {
+		finding.ListAccess = "skipped"
+	}
 	arnRegion := litestream.RegionFromS3ARN(bucketARN)
 	if arnRegion == "" {
 		// Regionless ARN (e.g. Multi-Region Access Point): never pin a
@@ -1181,17 +1271,18 @@ func printDoctorReport(w io.Writer, report DoctorReport) error {
 	}
 
 	tw := tabwriter.NewWriter(w, 0, 8, 2, ' ', 0)
-	if _, err := fmt.Fprintln(tw, "status\tpath\tbucket\tregion\tsource\tbucket_region\tnotes"); err != nil {
+	if _, err := fmt.Fprintln(tw, "status\tpath\tbucket\tregion\tsource\tbucket_region\tlist_access\tnotes"); err != nil {
 		return err
 	}
 	for _, f := range replicaFindings {
-		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			strings.ToUpper(f.Status),
 			f.DBPath,
 			f.Bucket,
 			f.EffectiveRegion,
 			f.RegionSource,
 			f.BucketRegion,
+			f.ListAccess,
 			formatDoctorNotes(f),
 		); err != nil {
 			return err
@@ -1226,8 +1317,8 @@ Arguments:
 	    Defaults to %s
 
 	-check-s3
-	    Query S3 GetBucketLocation to verify actual bucket regions and detect
-	    cross-region mismatches.
+	    Query S3 GetBucketLocation and ListObjectsV2 (MaxKeys=1) to verify
+	    actual bucket regions, credentials, and regional access.
 
 	-fix
 	    Pin discovered regions directly in the configuration file (implies
