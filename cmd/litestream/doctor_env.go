@@ -82,9 +82,6 @@ func diagnoseLegacyEnvVars(copied copiedLitestreamEnv, configRefs map[string]boo
 		}
 
 		switch {
-		case inConfig && standardUserSet:
-			referencedCount++
-			details = append(details, fmt.Sprintf("%s (referenced in config; takes precedence over AWS SDK env chain)", entry.legacy))
 		case inConfig:
 			referencedCount++
 			details = append(details, fmt.Sprintf("%s (referenced in config)", entry.legacy))
@@ -121,9 +118,9 @@ func diagnoseLegacyEnvVars(copied copiedLitestreamEnv, configRefs map[string]boo
 	case referencedCount == 0:
 		message = fmt.Sprintf("non-standard credential environment %s set: %s", noun, strings.Join(details, ", "))
 		suggestion = fmt.Sprintf("use %s or IAM role/profile credentials instead", standardList)
-	case referencedCount == len(legacyNames) && standardSetCount == len(legacyNames):
+	case referencedCount == len(legacyCredentialEnvs) && standardSetCount == len(legacyCredentialEnvs):
 		message = fmt.Sprintf(
-			"non-standard credential environment %s set alongside standard %s (explicit config references take precedence over the AWS SDK env chain): %s",
+			"non-standard credential environment %s set alongside standard %s (complete explicit S3 credential pairs in config take precedence over the AWS SDK env chain): %s",
 			noun, standardList, legacyList,
 		)
 		suggestion = fmt.Sprintf("migrate explicit config references to %s or IAM role/profile credentials before unsetting %s", standardList, legacyList)
@@ -182,15 +179,52 @@ func findLegacyCredentialEnvRefs(rawConfig []byte) map[string]bool {
 		return found
 	}
 	if err != nil {
-		// Fall back to scanning raw text if yaml.v3 cannot decode a config
-		// that yaml.v2 already accepted.
-		collectLegacyEnvRefsInText(string(rawConfig), found)
+		// Fall back to scanning the first document's raw text if yaml.v3
+		// cannot decode an unexpanded config that yaml.v2 accepts after
+		// environment expansion.
+		collectLegacyEnvRefsInText(firstYAMLDocumentRaw(rawConfig), found)
 		return found
 	}
 	walkYAMLScalars(&doc, func(val string) {
 		collectLegacyEnvRefsInText(val, found)
 	})
 	return found
+}
+
+func firstYAMLDocumentRaw(raw []byte) string {
+	s := strings.TrimPrefix(string(raw), string(utf8BOM))
+	var (
+		lines        []string
+		seenDocStart bool
+		seenContent  bool
+	)
+	for line := range strings.SplitSeq(s, "\n") {
+		if isYAMLDocMarker(line) {
+			if strings.HasPrefix(line, "---") && !seenDocStart && !seenContent {
+				seenDocStart = true
+				continue
+			}
+			break
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || (!seenContent && !seenDocStart && strings.HasPrefix(line, "%")) {
+			continue
+		}
+		seenContent = true
+		lines = append(lines, line)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func isYAMLDocMarker(line string) bool {
+	if len(line) < 3 {
+		return false
+	}
+	prefix := line[:3]
+	if prefix != "---" && prefix != "..." {
+		return false
+	}
+	return len(line) == 3 || line[3] == ' ' || line[3] == '\t' || line[3] == '\r'
 }
 
 func walkYAMLScalars(node *yaml.Node, fn func(string)) {

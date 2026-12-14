@@ -429,7 +429,7 @@ dbs:
 					"LITESTREAM_SECRET_ACCESS_KEY",
 					"AWS_ACCESS_KEY_ID",
 					"AWS_SECRET_ACCESS_KEY",
-					"explicit config references take precedence",
+					"complete explicit S3 credential pairs in config take precedence over the AWS SDK env chain",
 				},
 				wantNotEnvMsg: []string{
 					"AWS_* takes precedence",
@@ -454,11 +454,39 @@ dbs:
       access-key-id: $LITESTREAM_ACCESS_KEY_ID
 `,
 				wantEnvMsg: []string{
-					"LITESTREAM_ACCESS_KEY_ID (referenced in config; takes precedence over AWS SDK env chain)",
+					"LITESTREAM_ACCESS_KEY_ID (referenced in config)",
 					"LITESTREAM_SECRET_ACCESS_KEY (shadowed by AWS_SECRET_ACCESS_KEY for startup fallback)",
 				},
 				wantNotEnvMsg: []string{
 					"AWS_* takes precedence",
+					"takes precedence over AWS SDK env chain",
+				},
+				wantEnvSuggest: []string{
+					"migrate explicit config references before unsetting",
+					"LITESTREAM_ACCESS_KEY_ID",
+					"LITESTREAM_SECRET_ACCESS_KEY",
+					"AWS_ACCESS_KEY_ID",
+					"AWS_SECRET_ACCESS_KEY",
+					"IAM",
+				},
+			},
+			{
+				name: "MixedOverlapOnlySecretKeyReferenced",
+				cfgYAML: `dbs:
+  - path: /tmp/app.db
+    replica:
+      type: s3
+      bucket: my-bucket
+      region: us-east-1
+      secret-access-key: ${LITESTREAM_SECRET_ACCESS_KEY}
+`,
+				wantEnvMsg: []string{
+					"LITESTREAM_ACCESS_KEY_ID (shadowed by AWS_ACCESS_KEY_ID for startup fallback)",
+					"LITESTREAM_SECRET_ACCESS_KEY (referenced in config)",
+				},
+				wantNotEnvMsg: []string{
+					"AWS_* takes precedence",
+					"takes precedence over AWS SDK env chain",
 				},
 				wantEnvSuggest: []string{
 					"migrate explicit config references before unsetting",
@@ -548,9 +576,13 @@ dbs:
 	})
 
 	t.Run("IgnoresLegacyReferencesInSecondYAMLDocument", func(t *testing.T) {
-		dir := isolateDoctorCredentialEnv(t)
-		cfgPath := filepath.Join(dir, "multidoc.yml")
-		cfgYAML := `dbs:
+		for _, tc := range []struct {
+			name    string
+			cfgYAML string
+		}{
+			{
+				name: "StandardMultiDocumentYAML",
+				cfgYAML: `dbs:
   - path: /tmp/app.db
     replica:
       type: s3
@@ -560,29 +592,43 @@ dbs:
 unused:
   access-key-id: $LITESTREAM_ACCESS_KEY_ID
   secret-access-key: ${LITESTREAM_SECRET_ACCESS_KEY}
-`
-		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
-			t.Fatal(err)
-		}
+`,
+			},
+			{
+				name: "RawFallbackFlowMappingDefaultMultiDocumentYAML",
+				cfgYAML: `dbs: [{path: /tmp/example.db, replica: {type: s3, bucket: example, region: ${REGION:-us-east-1}}}]
+---
+unused: $LITESTREAM_SECRET_ACCESS_KEY
+`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := isolateDoctorCredentialEnv(t)
+				cfgPath := filepath.Join(dir, tc.name+".yml")
+				if err := os.WriteFile(cfgPath, []byte(tc.cfgYAML), 0o600); err != nil {
+					t.Fatal(err)
+				}
 
-		var jsonOut, jsonErr bytes.Buffer
-		if err := (&DoctorCommand{stdout: &jsonOut, stderr: &jsonErr}).Run(t.Context(), []string{"-config", cfgPath, "-json"}); err != nil {
-			t.Fatalf("DoctorCommand.Run(-json): %v", err)
-		}
-		var report DoctorReport
-		if err := json.Unmarshal(jsonOut.Bytes(), &report); err != nil {
-			t.Fatal(err)
-		}
-		if len(report.Findings) != 1 || report.Findings[0].Status != "ok" {
-			t.Fatalf("expected no warning for second YAML document, got: %+v", report.Findings)
-		}
+				var jsonOut, jsonErr bytes.Buffer
+				if err := (&DoctorCommand{stdout: &jsonOut, stderr: &jsonErr}).Run(t.Context(), []string{"-config", cfgPath, "-json"}); err != nil {
+					t.Fatalf("DoctorCommand.Run(-json): %v", err)
+				}
+				var report DoctorReport
+				if err := json.Unmarshal(jsonOut.Bytes(), &report); err != nil {
+					t.Fatal(err)
+				}
+				if len(report.Findings) != 1 || report.Findings[0].Status != "ok" {
+					t.Fatalf("expected no warning for second YAML document, got: %+v", report.Findings)
+				}
 
-		var tableOut, tableErr bytes.Buffer
-		if err := (&DoctorCommand{stdout: &tableOut, stderr: &tableErr}).Run(t.Context(), []string{"-config", cfgPath}); err != nil {
-			t.Fatalf("DoctorCommand.Run(table): %v", err)
-		}
-		if strings.Contains(tableOut.String(), "WARN") {
-			t.Errorf("table output unexpectedly warned on second YAML document:\n%s", tableOut.String())
+				var tableOut, tableErr bytes.Buffer
+				if err := (&DoctorCommand{stdout: &tableOut, stderr: &tableErr}).Run(t.Context(), []string{"-config", cfgPath}); err != nil {
+					t.Fatalf("DoctorCommand.Run(table): %v", err)
+				}
+				if strings.Contains(tableOut.String(), "WARN") {
+					t.Errorf("table output unexpectedly warned on second YAML document:\n%s", tableOut.String())
+				}
+			})
 		}
 	})
 }
