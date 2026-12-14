@@ -26,6 +26,7 @@ import (
 	"github.com/benbjohnson/litestream/nats"
 	"github.com/benbjohnson/litestream/s3"
 	"github.com/benbjohnson/litestream/sftp"
+	"github.com/benbjohnson/litestream/webdav"
 )
 
 func TestMain_RunHelp(t *testing.T) {
@@ -875,6 +876,50 @@ dbs:
 			}
 			if client.SignAcceptEncoding != tt.want {
 				t.Fatalf("SignAcceptEncoding=%v, want %v", client.SignAcceptEncoding, tt.want)
+			}
+		})
+	}
+}
+
+func TestNewWebDAVReplicaFromConfig_Timeout(t *testing.T) {
+	config, err := main.ParseConfig(strings.NewReader(`
+timeout: 2m
+dbs:
+  - path: /tmp/db
+    replica:
+      type: webdav
+      webdav-url: https://example.com/webdav
+      timeout: 5m
+  - path: /tmp/db-inherits
+    replica:
+      type: webdav
+      webdav-url: https://example.com/webdav
+`), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name   string
+		config *main.ReplicaConfig
+		want   time.Duration
+	}{
+		{name: "Explicit", config: config.DBs[0].Replica, want: 5 * time.Minute},
+		{name: "InheritedDefault", config: config.DBs[1].Replica, want: 2 * time.Minute},
+		{name: "Unset", config: &main.ReplicaConfig{URL: "webdav://example.com/foo"}, want: webdav.DefaultTimeout},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			r, err := main.NewReplicaFromConfig(test.config, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client, ok := r.Client.(*webdav.ReplicaClient)
+			if !ok {
+				t.Fatal("unexpected replica type")
+			}
+			if client.Timeout != test.want {
+				t.Fatalf("Timeout=%v, want %v", client.Timeout, test.want)
 			}
 		})
 	}

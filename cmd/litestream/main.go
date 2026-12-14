@@ -1307,7 +1307,7 @@ type ReplicaSettings struct {
 	ClientKey     string         `yaml:"client-key"`
 	MaxReconnects *int           `yaml:"max-reconnects"`
 	ReconnectWait *time.Duration `yaml:"reconnect-wait"`
-	Timeout       *time.Duration `yaml:"timeout"`
+	Timeout       *time.Duration `yaml:"timeout"` // also used by WebDAV
 
 	// Encryption identities and recipients
 	Age struct {
@@ -2085,6 +2085,9 @@ func newWebDAVReplicaClientFromConfig(c *ReplicaConfig, _ *litestream.Replica) (
 	client.Username = username
 	client.Password = password
 	client.Path = path
+	if c.Timeout != nil {
+		client.Timeout = *c.Timeout
+	}
 
 	return client, nil
 }
