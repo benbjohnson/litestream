@@ -103,11 +103,17 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 		opt.Follow = true
 	}
 
+	if opt.TXID != 0 && !opt.Timestamp.IsZero() {
+		return fmt.Errorf("cannot specify index & timestamp to restore")
+	}
 	if opt.Follow && opt.TXID != 0 {
 		return fmt.Errorf("cannot use follow mode with -txid")
 	}
 	if opt.Follow && !opt.Timestamp.IsZero() {
 		return fmt.Errorf("cannot use follow mode with -timestamp")
+	}
+	if *dryRun && opt.Follow {
+		return fmt.Errorf("cannot use -dry-run with -f")
 	}
 
 	var (
@@ -206,6 +212,9 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 		}
 		if r, err = c.loadFromURL(ctx, fs.Arg(0), *ifDBNotExists, &opt); errors.Is(err, errSkipDBExists) {
 			slog.Info("database already exists, skipping")
+			return nil
+		} else if *ifReplicaExists && !*dryRun && errors.Is(err, litestream.ErrTxNotAvailable) {
+			slog.Info("no matching backups found")
 			return nil
 		} else if err != nil {
 			mu.Lock()
