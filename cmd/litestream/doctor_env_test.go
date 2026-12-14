@@ -130,8 +130,8 @@ func TestDoctorCommand_LegacyCredentialEnvVars(t *testing.T) {
 				"LITESTREAM_ACCESS_KEY_ID":     legacyKeyID,
 				"LITESTREAM_SECRET_ACCESS_KEY": legacySecret,
 			},
-			wantMessage:    []string{"LITESTREAM_ACCESS_KEY_ID", "LITESTREAM_SECRET_ACCESS_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "precedence"},
-			wantSuggestion: []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "IAM"},
+			wantMessage:    []string{"LITESTREAM_ACCESS_KEY_ID", "LITESTREAM_SECRET_ACCESS_KEY", "AWS_* takes precedence for startup fallback"},
+			wantSuggestion: []string{"unset the legacy vars", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "IAM"},
 			wantSecrets:    []string{legacyKeyID, legacySecret, awsKeyID, awsSecret},
 		},
 		{
@@ -203,14 +203,14 @@ func TestDoctorCommand_LegacyCredentialEnvVars(t *testing.T) {
 				t.Errorf("env warning JSON unexpectedly includes db_path: %v", rawReport.Findings[1])
 			}
 
-			// Verify table output and clean exit (nil error).
+			// Verify table output renders non-replica findings in the compact section and returns nil error.
 			var tableOut, tableErr bytes.Buffer
 			if err := (&DoctorCommand{stdout: &tableOut, stderr: &tableErr}).Run(t.Context(), []string{"-config", cfgPath}); err != nil {
 				t.Fatalf("DoctorCommand.Run(table): %v", err)
 			}
 			tableStr := tableOut.String()
-			if !strings.Contains(tableStr, "WARN") {
-				t.Errorf("table output missing WARN:\n%s", tableStr)
+			if !strings.Contains(tableStr, "status  scope") || !strings.Contains(tableStr, "WARN    (env)") || !strings.Contains(tableStr, "\n\nstatus  path") {
+				t.Errorf("table output missing compact (env) section:\n%s", tableStr)
 			}
 			for _, sub := range tc.wantMessage {
 				if !strings.Contains(tableStr, sub) {
@@ -467,8 +467,11 @@ unused: ignored
 				if !strings.Contains(tableStr, "migrate explicit config references") || !strings.Contains(tableStr, "before unsetting") {
 					t.Errorf("table output missing migrate-before-unsetting guidance:\n%s", tableStr)
 				}
-				if !strings.Contains(tableStr, "config references non-standard credential environment variables") {
+				if !strings.Contains(tableStr, "config references legacy env vars") {
 					t.Errorf("table output missing config reference warning:\n%s", tableStr)
+				}
+				if !strings.Contains(tableStr, "status  scope") || !strings.Contains(tableStr, "WARN    (env)") || !strings.Contains(tableStr, "WARN    (config)") || !strings.Contains(tableStr, "\n\nstatus  path") {
+					t.Errorf("table output missing compact (env)/(config) section:\n%s", tableStr)
 				}
 
 				combined := jsonOut.String() + jsonErr.String() + tableStr + tableErr.String()
@@ -507,8 +510,7 @@ unused: ignored
 				wantEnvMsg: []string{
 					"LITESTREAM_ACCESS_KEY_ID",
 					"LITESTREAM_SECRET_ACCESS_KEY",
-					"AWS_ACCESS_KEY_ID",
-					"AWS_SECRET_ACCESS_KEY",
+					"AWS_*",
 					"complete explicit S3 credential pairs in config take precedence over the AWS SDK env chain",
 				},
 				wantNotEnvMsg: []string{
@@ -517,9 +519,9 @@ unused: ignored
 				},
 				wantEnvSuggest: []string{
 					"migrate explicit config references",
+					"AWS_ACCESS_KEY_ID",
+					"AWS_SECRET_ACCESS_KEY",
 					"before unsetting",
-					"LITESTREAM_ACCESS_KEY_ID",
-					"LITESTREAM_SECRET_ACCESS_KEY",
 					"IAM",
 				},
 			},
@@ -542,9 +544,8 @@ unused: ignored
 					"takes precedence over AWS SDK env chain",
 				},
 				wantEnvSuggest: []string{
-					"migrate explicit config references before unsetting",
-					"LITESTREAM_ACCESS_KEY_ID",
-					"LITESTREAM_SECRET_ACCESS_KEY",
+					"migrate explicit config references",
+					"before unsetting",
 					"AWS_ACCESS_KEY_ID",
 					"AWS_SECRET_ACCESS_KEY",
 					"IAM",
@@ -569,9 +570,8 @@ unused: ignored
 					"takes precedence over AWS SDK env chain",
 				},
 				wantEnvSuggest: []string{
-					"migrate explicit config references before unsetting",
-					"LITESTREAM_ACCESS_KEY_ID",
-					"LITESTREAM_SECRET_ACCESS_KEY",
+					"migrate explicit config references",
+					"before unsetting",
 					"AWS_ACCESS_KEY_ID",
 					"AWS_SECRET_ACCESS_KEY",
 					"IAM",

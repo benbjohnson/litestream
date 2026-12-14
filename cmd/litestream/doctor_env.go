@@ -97,9 +97,9 @@ func diagnoseLegacyEnvVars(copied copiedLitestreamEnv, configRefs map[string]boo
 		return DoctorFinding{}, false
 	}
 
-	noun := "variable"
+	noun := "var"
 	if len(legacyNames) > 1 {
-		noun = "variables"
+		noun = "vars"
 	}
 	legacyList := strings.Join(legacyNames, ", ")
 	standardList := strings.Join(standardNames, ", ")
@@ -108,25 +108,25 @@ func diagnoseLegacyEnvVars(copied copiedLitestreamEnv, configRefs map[string]boo
 	switch {
 	case referencedCount == 0 && shadowedCount == len(legacyNames):
 		message = fmt.Sprintf(
-			"non-standard credential environment %s set alongside standard %s (AWS_* takes precedence for startup fallback): %s",
-			noun, standardList, legacyList,
+			"legacy env %s set alongside AWS_* (AWS_* takes precedence for startup fallback): %s",
+			noun, legacyList,
 		)
-		suggestion = fmt.Sprintf("unset %s and use %s or IAM role/profile credentials", legacyList, standardList)
+		suggestion = fmt.Sprintf("unset the legacy %s and use %s or IAM role/profile credentials", noun, standardList)
 	case referencedCount == 0 && shadowedCount == 0:
-		message = fmt.Sprintf("non-standard credential environment %s set: %s", noun, legacyList)
-		suggestion = fmt.Sprintf("use %s or IAM role/profile credentials instead", standardList)
+		message = fmt.Sprintf("legacy env %s set: %s", noun, legacyList)
+		suggestion = fmt.Sprintf("use %s or IAM role/profile credentials", standardList)
 	case referencedCount == 0:
-		message = fmt.Sprintf("non-standard credential environment %s set: %s", noun, strings.Join(details, ", "))
-		suggestion = fmt.Sprintf("use %s or IAM role/profile credentials instead", standardList)
+		message = fmt.Sprintf("legacy env %s set: %s", noun, strings.Join(details, ", "))
+		suggestion = fmt.Sprintf("use %s or IAM role/profile credentials", standardList)
 	case referencedCount == len(legacyCredentialEnvs) && standardSetCount == len(legacyCredentialEnvs):
 		message = fmt.Sprintf(
-			"non-standard credential environment %s set alongside standard %s (complete explicit S3 credential pairs in config take precedence over the AWS SDK env chain): %s",
-			noun, standardList, legacyList,
+			"legacy env %s set alongside AWS_* (complete explicit S3 credential pairs in config take precedence over the AWS SDK env chain): %s",
+			noun, legacyList,
 		)
-		suggestion = fmt.Sprintf("migrate explicit config references to %s or IAM role/profile credentials before unsetting %s", standardList, legacyList)
+		suggestion = fmt.Sprintf("migrate explicit config references to %s or IAM role/profile credentials before unsetting", standardList)
 	default:
-		message = fmt.Sprintf("non-standard credential environment %s set: %s", noun, strings.Join(details, ", "))
-		suggestion = fmt.Sprintf("migrate explicit config references before unsetting %s; use %s or IAM role/profile credentials", legacyList, standardList)
+		message = fmt.Sprintf("legacy env %s set: %s", noun, strings.Join(details, ", "))
+		suggestion = fmt.Sprintf("migrate explicit config references to %s or IAM role/profile credentials before unsetting", standardList)
 	}
 
 	return DoctorFinding{
@@ -152,13 +152,13 @@ func diagnoseLegacyConfigEnvRefs(found map[string]bool) (DoctorFinding, bool) {
 		return DoctorFinding{}, false
 	}
 
-	noun := "variable"
+	noun := "var"
 	if len(legacyNames) > 1 {
-		noun = "variables"
+		noun = "vars"
 	}
 	return DoctorFinding{
 		Status:     "warn",
-		Message:    fmt.Sprintf("config references non-standard credential environment %s: %s", noun, strings.Join(legacyNames, ", ")),
+		Message:    fmt.Sprintf("config references legacy env %s: %s", noun, strings.Join(legacyNames, ", ")),
 		Suggestion: fmt.Sprintf("switch to %s or IAM role/profile credentials", strings.Join(standardNames, ", ")),
 	}, true
 }
