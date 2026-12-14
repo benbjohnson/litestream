@@ -43,26 +43,29 @@ var legacyCredentialEnvs = []legacyCredentialEnv{
 // in the environment or referenced in the configuration file. Only variable
 // names (never values) are included in findings.
 func diagnoseLegacyCredentialEnv(rawConfig []byte, expandEnv bool, copied copiedLitestreamEnv) []DoctorFinding {
-	var findings []DoctorFinding
+	var configRefs map[string]bool
+	if expandEnv {
+		configRefs = findLegacyCredentialEnvRefs(rawConfig)
+	}
 
-	if f, ok := diagnoseLegacyEnvVars(copied); ok {
+	var findings []DoctorFinding
+	if f, ok := diagnoseLegacyEnvVars(copied, configRefs); ok {
 		findings = append(findings, f)
 	}
-	if expandEnv {
-		if f, ok := diagnoseLegacyConfigEnvRefs(rawConfig); ok {
-			findings = append(findings, f)
-		}
+	if f, ok := diagnoseLegacyConfigEnvRefs(configRefs); ok {
+		findings = append(findings, f)
 	}
-
 	return findings
 }
 
-func diagnoseLegacyEnvVars(copied copiedLitestreamEnv) (DoctorFinding, bool) {
+func diagnoseLegacyEnvVars(copied copiedLitestreamEnv, configRefs map[string]bool) (DoctorFinding, bool) {
 	var (
-		legacyNames   []string
-		standardNames []string
-		shadowedCount int
-		mixedDetails  []string
+		legacyNames      []string
+		standardNames    []string
+		shadowedCount    int
+		referencedCount  int
+		standardSetCount int
+		details          []string
 	)
 
 	for _, entry := range legacyCredentialEnvs {
@@ -72,12 +75,24 @@ func diagnoseLegacyEnvVars(copied copiedLitestreamEnv) (DoctorFinding, bool) {
 		legacyNames = append(legacyNames, entry.legacy)
 		standardNames = append(standardNames, entry.standard)
 
+		inConfig := configRefs[entry.legacy]
 		standardUserSet := os.Getenv(entry.standard) != "" && !entry.isCopied(copied)
 		if standardUserSet {
+			standardSetCount++
+		}
+
+		switch {
+		case inConfig && standardUserSet:
+			referencedCount++
+			details = append(details, fmt.Sprintf("%s (referenced in config; takes precedence over AWS SDK env chain)", entry.legacy))
+		case inConfig:
+			referencedCount++
+			details = append(details, fmt.Sprintf("%s (referenced in config)", entry.legacy))
+		case standardUserSet:
 			shadowedCount++
-			mixedDetails = append(mixedDetails, fmt.Sprintf("%s (shadowed by %s)", entry.legacy, entry.standard))
-		} else {
-			mixedDetails = append(mixedDetails, entry.legacy)
+			details = append(details, fmt.Sprintf("%s (shadowed by %s for startup fallback)", entry.legacy, entry.standard))
+		default:
+			details = append(details, entry.legacy)
 		}
 	}
 
@@ -93,19 +108,28 @@ func diagnoseLegacyEnvVars(copied copiedLitestreamEnv) (DoctorFinding, bool) {
 	standardList := strings.Join(standardNames, ", ")
 
 	var message, suggestion string
-	switch shadowedCount {
-	case len(legacyNames):
+	switch {
+	case referencedCount == 0 && shadowedCount == len(legacyNames):
 		message = fmt.Sprintf(
-			"non-standard credential environment %s set alongside standard %s (AWS_* takes precedence): %s",
+			"non-standard credential environment %s set alongside standard %s (AWS_* takes precedence for startup fallback): %s",
 			noun, standardList, legacyList,
 		)
 		suggestion = fmt.Sprintf("unset %s and use %s or IAM role/profile credentials", legacyList, standardList)
-	case 0:
+	case referencedCount == 0 && shadowedCount == 0:
 		message = fmt.Sprintf("non-standard credential environment %s set: %s", noun, legacyList)
 		suggestion = fmt.Sprintf("use %s or IAM role/profile credentials instead", standardList)
-	default:
-		message = fmt.Sprintf("non-standard credential environment %s set: %s", noun, strings.Join(mixedDetails, ", "))
+	case referencedCount == 0:
+		message = fmt.Sprintf("non-standard credential environment %s set: %s", noun, strings.Join(details, ", "))
 		suggestion = fmt.Sprintf("use %s or IAM role/profile credentials instead", standardList)
+	case referencedCount == len(legacyNames) && standardSetCount == len(legacyNames):
+		message = fmt.Sprintf(
+			"non-standard credential environment %s set alongside standard %s (explicit config references take precedence over the AWS SDK env chain): %s",
+			noun, standardList, legacyList,
+		)
+		suggestion = fmt.Sprintf("migrate explicit config references to %s or IAM role/profile credentials before unsetting %s", standardList, legacyList)
+	default:
+		message = fmt.Sprintf("non-standard credential environment %s set: %s", noun, strings.Join(details, ", "))
+		suggestion = fmt.Sprintf("migrate explicit config references before unsetting %s; use %s or IAM role/profile credentials", legacyList, standardList)
 	}
 
 	return DoctorFinding{
@@ -115,8 +139,7 @@ func diagnoseLegacyEnvVars(copied copiedLitestreamEnv) (DoctorFinding, bool) {
 	}, true
 }
 
-func diagnoseLegacyConfigEnvRefs(rawConfig []byte) (DoctorFinding, bool) {
-	found := findLegacyCredentialEnvRefs(rawConfig)
+func diagnoseLegacyConfigEnvRefs(found map[string]bool) (DoctorFinding, bool) {
 	if len(found) == 0 {
 		return DoctorFinding{}, false
 	}
@@ -143,26 +166,31 @@ func diagnoseLegacyConfigEnvRefs(rawConfig []byte) (DoctorFinding, bool) {
 	}, true
 }
 
+// findLegacyCredentialEnvRefs inspects only the first YAML document (matching
+// yaml.v2.Unmarshal in parseConfig) and skips YAML decoding altogether when
+// rawConfig contains no '$'.
 func findLegacyCredentialEnvRefs(rawConfig []byte) map[string]bool {
+	if !bytes.ContainsRune(rawConfig, '$') {
+		return nil
+	}
+
 	found := make(map[string]bool)
 	dec := yaml.NewDecoder(bytes.NewReader(rawConfig))
-	for {
-		var doc yaml.Node
-		err := dec.Decode(&doc)
-		if errors.Is(err, io.EOF) {
-			return found
-		}
-		if err != nil {
-			// Fall back to scanning raw text if yaml.v3 cannot decode a config
-			// that yaml.v2 already accepted.
-			clear(found)
-			collectLegacyEnvRefsInText(string(rawConfig), found)
-			return found
-		}
-		walkYAMLScalars(&doc, func(val string) {
-			collectLegacyEnvRefsInText(val, found)
-		})
+	var doc yaml.Node
+	err := dec.Decode(&doc)
+	if errors.Is(err, io.EOF) {
+		return found
 	}
+	if err != nil {
+		// Fall back to scanning raw text if yaml.v3 cannot decode a config
+		// that yaml.v2 already accepted.
+		collectLegacyEnvRefsInText(string(rawConfig), found)
+		return found
+	}
+	walkYAMLScalars(&doc, func(val string) {
+		collectLegacyEnvRefsInText(val, found)
+	})
+	return found
 }
 
 func walkYAMLScalars(node *yaml.Node, fn func(string)) {

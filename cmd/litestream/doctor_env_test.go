@@ -400,6 +400,191 @@ dbs:
 			t.Errorf("secret leaked in output:\n%s", combined)
 		}
 	})
+
+	t.Run("BothPairsSetWithExplicitConfigReferencesDoesNotClaimAWSPrecedence", func(t *testing.T) {
+		const (
+			awsKeyID  = "AKIA_AWS_OVERLAP_KEY_DO_NOT_LEAK"
+			awsSecret = "AWS_OVERLAP_SECRET_DO_NOT_LEAK"
+		)
+		for _, tc := range []struct {
+			name           string
+			cfgYAML        string
+			wantEnvMsg     []string
+			wantNotEnvMsg  []string
+			wantEnvSuggest []string
+		}{
+			{
+				name: "FullOverlapBothReferenced",
+				cfgYAML: `dbs:
+  - path: /tmp/app.db
+    replica:
+      type: s3
+      bucket: my-bucket
+      region: us-east-1
+      access-key-id: $LITESTREAM_ACCESS_KEY_ID
+      secret-access-key: ${LITESTREAM_SECRET_ACCESS_KEY}
+`,
+				wantEnvMsg: []string{
+					"LITESTREAM_ACCESS_KEY_ID",
+					"LITESTREAM_SECRET_ACCESS_KEY",
+					"AWS_ACCESS_KEY_ID",
+					"AWS_SECRET_ACCESS_KEY",
+					"explicit config references take precedence",
+				},
+				wantNotEnvMsg: []string{
+					"AWS_* takes precedence",
+					"shadowed",
+				},
+				wantEnvSuggest: []string{
+					"migrate explicit config references",
+					"before unsetting",
+					"LITESTREAM_ACCESS_KEY_ID",
+					"LITESTREAM_SECRET_ACCESS_KEY",
+					"IAM",
+				},
+			},
+			{
+				name: "MixedOverlapOnlyAccessKeyReferenced",
+				cfgYAML: `dbs:
+  - path: /tmp/app.db
+    replica:
+      type: s3
+      bucket: my-bucket
+      region: us-east-1
+      access-key-id: $LITESTREAM_ACCESS_KEY_ID
+`,
+				wantEnvMsg: []string{
+					"LITESTREAM_ACCESS_KEY_ID (referenced in config; takes precedence over AWS SDK env chain)",
+					"LITESTREAM_SECRET_ACCESS_KEY (shadowed by AWS_SECRET_ACCESS_KEY for startup fallback)",
+				},
+				wantNotEnvMsg: []string{
+					"AWS_* takes precedence",
+				},
+				wantEnvSuggest: []string{
+					"migrate explicit config references before unsetting",
+					"LITESTREAM_ACCESS_KEY_ID",
+					"LITESTREAM_SECRET_ACCESS_KEY",
+					"AWS_ACCESS_KEY_ID",
+					"AWS_SECRET_ACCESS_KEY",
+					"IAM",
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := isolateDoctorCredentialEnv(t)
+				t.Setenv("AWS_ACCESS_KEY_ID", awsKeyID)
+				t.Setenv("AWS_SECRET_ACCESS_KEY", awsSecret)
+				t.Setenv("LITESTREAM_ACCESS_KEY_ID", legacyKeyID)
+				t.Setenv("LITESTREAM_SECRET_ACCESS_KEY", legacySecret)
+
+				cfgPath := filepath.Join(dir, "litestream.yml")
+				if err := os.WriteFile(cfgPath, []byte(tc.cfgYAML), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				// Verify JSON mode.
+				var jsonOut, jsonErr bytes.Buffer
+				if err := (&DoctorCommand{stdout: &jsonOut, stderr: &jsonErr}).Run(t.Context(), []string{"-config", cfgPath, "-json"}); err != nil {
+					t.Fatalf("DoctorCommand.Run(-json): %v", err)
+				}
+				var report DoctorReport
+				if err := json.Unmarshal(jsonOut.Bytes(), &report); err != nil {
+					t.Fatalf("unmarshal report: %v\noutput: %s", err, jsonOut.String())
+				}
+				if len(report.Findings) != 3 {
+					t.Fatalf("findings count = %d, want 3 (1 replica + 1 env + 1 config): %+v", len(report.Findings), report.Findings)
+				}
+				envWarn := report.Findings[1]
+				if envWarn.Status != "warn" {
+					t.Errorf("envWarn.Status = %q, want warn", envWarn.Status)
+				}
+				for _, sub := range tc.wantEnvMsg {
+					if !strings.Contains(envWarn.Message, sub) {
+						t.Errorf("envWarn.Message = %q, want substring %q", envWarn.Message, sub)
+					}
+				}
+				for _, sub := range tc.wantNotEnvMsg {
+					if strings.Contains(envWarn.Message, sub) {
+						t.Errorf("envWarn.Message = %q, must not contain %q", envWarn.Message, sub)
+					}
+				}
+				for _, sub := range tc.wantEnvSuggest {
+					if !strings.Contains(envWarn.Suggestion, sub) {
+						t.Errorf("envWarn.Suggestion = %q, want substring %q", envWarn.Suggestion, sub)
+					}
+				}
+
+				// Verify table mode.
+				var tableOut, tableErr bytes.Buffer
+				if err := (&DoctorCommand{stdout: &tableOut, stderr: &tableErr}).Run(t.Context(), []string{"-config", cfgPath}); err != nil {
+					t.Fatalf("DoctorCommand.Run(table): %v", err)
+				}
+				tableStr := tableOut.String()
+				for _, sub := range tc.wantEnvMsg {
+					if !strings.Contains(tableStr, sub) {
+						t.Errorf("table output missing %q:\n%s", sub, tableStr)
+					}
+				}
+				for _, sub := range tc.wantNotEnvMsg {
+					if strings.Contains(tableStr, sub) {
+						t.Errorf("table output must not contain %q:\n%s", sub, tableStr)
+					}
+				}
+				for _, sub := range tc.wantEnvSuggest {
+					if !strings.Contains(tableStr, sub) {
+						t.Errorf("table output missing suggestion %q:\n%s", sub, tableStr)
+					}
+				}
+
+				// Verify no secrets leaked in any output stream.
+				combined := jsonOut.String() + jsonErr.String() + tableStr + tableErr.String()
+				for _, secret := range []string{legacyKeyID, legacySecret, awsKeyID, awsSecret} {
+					if strings.Contains(combined, secret) {
+						t.Errorf("secret %q leaked in output", secret)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("IgnoresLegacyReferencesInSecondYAMLDocument", func(t *testing.T) {
+		dir := isolateDoctorCredentialEnv(t)
+		cfgPath := filepath.Join(dir, "multidoc.yml")
+		cfgYAML := `dbs:
+  - path: /tmp/app.db
+    replica:
+      type: s3
+      bucket: my-bucket
+      region: us-east-1
+---
+unused:
+  access-key-id: $LITESTREAM_ACCESS_KEY_ID
+  secret-access-key: ${LITESTREAM_SECRET_ACCESS_KEY}
+`
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var jsonOut, jsonErr bytes.Buffer
+		if err := (&DoctorCommand{stdout: &jsonOut, stderr: &jsonErr}).Run(t.Context(), []string{"-config", cfgPath, "-json"}); err != nil {
+			t.Fatalf("DoctorCommand.Run(-json): %v", err)
+		}
+		var report DoctorReport
+		if err := json.Unmarshal(jsonOut.Bytes(), &report); err != nil {
+			t.Fatal(err)
+		}
+		if len(report.Findings) != 1 || report.Findings[0].Status != "ok" {
+			t.Fatalf("expected no warning for second YAML document, got: %+v", report.Findings)
+		}
+
+		var tableOut, tableErr bytes.Buffer
+		if err := (&DoctorCommand{stdout: &tableOut, stderr: &tableErr}).Run(t.Context(), []string{"-config", cfgPath}); err != nil {
+			t.Fatalf("DoctorCommand.Run(table): %v", err)
+		}
+		if strings.Contains(tableOut.String(), "WARN") {
+			t.Errorf("table output unexpectedly warned on second YAML document:\n%s", tableOut.String())
+		}
+	})
 }
 
 func TestDoctorCommand_ApplyLitestreamEnvDistinguishesCopiedAWSVars(t *testing.T) {
