@@ -202,9 +202,10 @@ func firstYAMLDocumentRaw(raw []byte) string {
 		if isYAMLDocMarker(line) {
 			if strings.HasPrefix(line, "---") && !seenDocStart && !seenContent {
 				seenDocStart = true
-				continue
+				line = line[3:]
+			} else {
+				break
 			}
-			break
 		}
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") || (!seenContent && !seenDocStart && strings.HasPrefix(line, "%")) {

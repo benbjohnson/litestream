@@ -401,6 +401,86 @@ dbs:
 		}
 	})
 
+	t.Run("LeadingDocumentMarkerWithInlineRawFallbackConfig", func(t *testing.T) {
+		const (
+			awsKeyID  = "AKIA_AWS_INLINE_DOC_KEY_DO_NOT_LEAK"
+			awsSecret = "AWS_INLINE_DOC_SECRET_DO_NOT_LEAK"
+		)
+		for _, tc := range []struct {
+			name    string
+			cfgYAML string
+		}{
+			{
+				name:    "InlineContentAfterLeadingMarker",
+				cfgYAML: "--- {dbs: [{path: /tmp/example.db, replica: {type: s3, bucket: example, region: ${REGION:-us-east-1}, access-key-id: $LITESTREAM_ACCESS_KEY_ID, secret-access-key: $LITESTREAM_SECRET_ACCESS_KEY}}]}\n",
+			},
+			{
+				name: "NewlineAfterLeadingMarkerAndIgnoredSecondDoc",
+				cfgYAML: `---
+dbs: [{path: /tmp/example.db, replica: {type: s3, bucket: example, region: ${REGION:-us-east-1}, access-key-id: $LITESTREAM_ACCESS_KEY_ID, secret-access-key: $LITESTREAM_SECRET_ACCESS_KEY}}]
+---
+unused: ignored
+`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				isolateDoctorCredentialEnv(t)
+				t.Setenv("REGION", "")
+				t.Setenv("AWS_ACCESS_KEY_ID", awsKeyID)
+				t.Setenv("AWS_SECRET_ACCESS_KEY", awsSecret)
+				t.Setenv("LITESTREAM_ACCESS_KEY_ID", legacyKeyID)
+				t.Setenv("LITESTREAM_SECRET_ACCESS_KEY", legacySecret)
+
+				// JSON mode via stdin.
+				var jsonOut, jsonErr bytes.Buffer
+				if err := (&DoctorCommand{stdin: strings.NewReader(tc.cfgYAML), stdout: &jsonOut, stderr: &jsonErr}).Run(t.Context(), []string{"-config", "-", "-json"}); err != nil {
+					t.Fatalf("DoctorCommand.Run(-json): %v", err)
+				}
+				var report DoctorReport
+				if err := json.Unmarshal(jsonOut.Bytes(), &report); err != nil {
+					t.Fatalf("unmarshal report: %v\noutput: %s", err, jsonOut.String())
+				}
+				if len(report.Findings) != 3 {
+					t.Fatalf("findings count = %d, want 3 (1 replica + 1 env + 1 config): %+v", len(report.Findings), report.Findings)
+				}
+				envWarn := report.Findings[1]
+				cfgWarn := report.Findings[2]
+				if envWarn.Status != "warn" || cfgWarn.Status != "warn" {
+					t.Fatalf("expected warn statuses: env=%+v cfg=%+v", envWarn, cfgWarn)
+				}
+				if !strings.Contains(envWarn.Suggestion, "migrate explicit config references") || !strings.Contains(envWarn.Suggestion, "before unsetting") {
+					t.Errorf("envWarn.Suggestion = %q, want migrate-before-unsetting guidance", envWarn.Suggestion)
+				}
+				if strings.Contains(envWarn.Message, "AWS_* takes precedence") {
+					t.Errorf("envWarn.Message = %q, must not claim AWS_* takes precedence", envWarn.Message)
+				}
+				if !strings.Contains(cfgWarn.Message, "LITESTREAM_ACCESS_KEY_ID") || !strings.Contains(cfgWarn.Message, "LITESTREAM_SECRET_ACCESS_KEY") {
+					t.Errorf("cfgWarn.Message = %q, want both legacy variable names", cfgWarn.Message)
+				}
+
+				// Table mode via stdin.
+				var tableOut, tableErr bytes.Buffer
+				if err := (&DoctorCommand{stdin: strings.NewReader(tc.cfgYAML), stdout: &tableOut, stderr: &tableErr}).Run(t.Context(), []string{"-config", "-"}); err != nil {
+					t.Fatalf("DoctorCommand.Run(table): %v", err)
+				}
+				tableStr := tableOut.String()
+				if !strings.Contains(tableStr, "migrate explicit config references") || !strings.Contains(tableStr, "before unsetting") {
+					t.Errorf("table output missing migrate-before-unsetting guidance:\n%s", tableStr)
+				}
+				if !strings.Contains(tableStr, "config references non-standard credential environment variables") {
+					t.Errorf("table output missing config reference warning:\n%s", tableStr)
+				}
+
+				combined := jsonOut.String() + jsonErr.String() + tableStr + tableErr.String()
+				for _, secret := range []string{legacyKeyID, legacySecret, awsKeyID, awsSecret} {
+					if strings.Contains(combined, secret) {
+						t.Errorf("secret %q leaked in output", secret)
+					}
+				}
+			})
+		}
+	})
+
 	t.Run("BothPairsSetWithExplicitConfigReferencesDoesNotClaimAWSPrecedence", func(t *testing.T) {
 		const (
 			awsKeyID  = "AKIA_AWS_OVERLAP_KEY_DO_NOT_LEAK"
