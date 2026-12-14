@@ -16,7 +16,8 @@ func isolateAWSEnv(t *testing.T) string {
 	t.Helper()
 	for _, env := range os.Environ() {
 		name, _, _ := strings.Cut(env, "=")
-		if strings.HasPrefix(name, "AWS_") || name == "LITESTREAM_S3_ENDPOINT" || name == "LITESTREAM_CONFIG" {
+		if strings.HasPrefix(name, "AWS_") || name == "LITESTREAM_S3_ENDPOINT" || name == "LITESTREAM_CONFIG" ||
+			name == "LITESTREAM_ACCESS_KEY_ID" || name == "LITESTREAM_SECRET_ACCESS_KEY" {
 			t.Setenv(name, "")
 		}
 	}
