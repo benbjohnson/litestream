@@ -1390,7 +1390,18 @@ func TestDoctorCommand_CheckS3ListAccess(t *testing.T) {
 			t.Errorf("message = %q, want SCP GetBucketLocation denied + ListObjectsV2 succeeded note", f.Message)
 		}
 
-		// Table output
+		// Static table output omits the list_access column.
+		stdout.Reset()
+		stderr.Reset()
+		if err := cmd.Run(t.Context(), []string{"-config", cfgPath}); err != nil {
+			t.Fatalf("Run(static table): %v", err)
+		}
+		staticTable := stdout.String()
+		if strings.Contains(staticTable, "list_access") {
+			t.Errorf("static table output unexpectedly included list_access column:\n%s", staticTable)
+		}
+
+		// -check-s3 table output includes the list_access column.
 		stdout.Reset()
 		stderr.Reset()
 		if err := cmd.Run(t.Context(), []string{"-config", cfgPath, "-check-s3"}); err != nil {

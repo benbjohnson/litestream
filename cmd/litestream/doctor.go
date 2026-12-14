@@ -1375,21 +1375,47 @@ func printDoctorReport(w io.Writer, report DoctorReport) error {
 		}
 	}
 
+	showListAccess := false
+	for _, f := range replicaFindings {
+		if f.ListAccess != "" {
+			showListAccess = true
+			break
+		}
+	}
+
 	tw := tabwriter.NewWriter(w, 0, 8, 2, ' ', 0)
-	if _, err := fmt.Fprintln(tw, "status\tpath\tbucket\tregion\tsource\tbucket_region\tlist_access\tnotes"); err != nil {
+	header := "status\tpath\tbucket\tregion\tsource\tbucket_region\tnotes"
+	if showListAccess {
+		header = "status\tpath\tbucket\tregion\tsource\tbucket_region\tlist_access\tnotes"
+	}
+	if _, err := fmt.Fprintln(tw, header); err != nil {
 		return err
 	}
 	for _, f := range replicaFindings {
-		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			strings.ToUpper(f.Status),
-			f.DBPath,
-			f.Bucket,
-			f.EffectiveRegion,
-			f.RegionSource,
-			f.BucketRegion,
-			f.ListAccess,
-			formatDoctorNotes(f),
-		); err != nil {
+		var err error
+		if showListAccess {
+			_, err = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+				strings.ToUpper(f.Status),
+				f.DBPath,
+				f.Bucket,
+				f.EffectiveRegion,
+				f.RegionSource,
+				f.BucketRegion,
+				f.ListAccess,
+				formatDoctorNotes(f),
+			)
+		} else {
+			_, err = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+				strings.ToUpper(f.Status),
+				f.DBPath,
+				f.Bucket,
+				f.EffectiveRegion,
+				f.RegionSource,
+				f.BucketRegion,
+				formatDoctorNotes(f),
+			)
+		}
+		if err != nil {
 			return err
 		}
 	}
