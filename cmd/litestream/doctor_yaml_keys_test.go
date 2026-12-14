@@ -36,53 +36,80 @@ dbs:
 			t.Fatalf("DoctorCommand.Run(-json): %v", err)
 		}
 
+		// Verify raw JSON omits empty db_path on config-level findings.
+		var rawReport struct {
+			Findings []map[string]any `json:"findings"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &rawReport); err != nil {
+			t.Fatalf("unmarshal raw report: %v\noutput: %s", err, stdout.String())
+		}
+		if len(rawReport.Findings) != 3 {
+			t.Fatalf("raw findings count = %d, want 3:\n%s", len(rawReport.Findings), stdout.String())
+		}
+		for i := range 2 {
+			if _, hasDBPath := rawReport.Findings[i]["db_path"]; hasDBPath {
+				t.Errorf("config-level finding[%d] unexpectedly includes db_path in JSON: %v", i, rawReport.Findings[i])
+			}
+		}
+		if _, hasDBPath := rawReport.Findings[2]["db_path"]; !hasDBPath {
+			t.Errorf("replica finding[2] missing db_path in JSON: %v", rawReport.Findings[2])
+		}
+
 		var report DoctorReport
 		if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
 			t.Fatalf("unmarshal report: %v\noutput: %s", err, stdout.String())
 		}
 
-		// Expect 2 YAML key warn findings (sync_interval + regin) + 1 replica finding.
-		if len(report.Findings) != 3 {
-			t.Fatalf("findings count = %d, want 3:\n%+v", len(report.Findings), report.Findings)
+		wantMessages := []string{
+			`unrecognized YAML key "sync_interval" (line 1)`,
+			`unrecognized YAML key "regin" (line 7)`,
 		}
-
-		var keyFindings []DoctorFinding
-		for _, f := range report.Findings {
-			if f.DBPath == "" {
-				keyFindings = append(keyFindings, f)
-			}
-		}
-		if len(keyFindings) != 2 {
-			t.Fatalf("yaml key findings = %d, want 2: %+v", len(keyFindings), report.Findings)
-		}
-		for i, f := range keyFindings {
+		for i, wantMsg := range wantMessages {
+			f := report.Findings[i]
 			if f.Status != "warn" {
-				t.Errorf("keyFinding[%d].Status = %q, want warn", i, f.Status)
+				t.Errorf("finding[%d].Status = %q, want warn", i, f.Status)
 			}
-			if !strings.Contains(f.Message, "unrecognized YAML key") {
-				t.Errorf("keyFinding[%d].Message = %q, want unrecognized YAML key prefix", i, f.Message)
+			if f.DBPath != "" {
+				t.Errorf("finding[%d].DBPath = %q, want empty", i, f.DBPath)
+			}
+			if f.Message != wantMsg {
+				t.Errorf("finding[%d].Message = %q, want %q", i, f.Message, wantMsg)
+			}
+			if strings.Contains(f.Message, "main.") || strings.Contains(f.Message, "type ") {
+				t.Errorf("finding[%d].Message leaks internal Go type: %q", i, f.Message)
 			}
 			if f.Suggestion == "" {
-				t.Errorf("keyFinding[%d].Suggestion is empty", i)
+				t.Errorf("finding[%d].Suggestion is empty", i)
 			}
 		}
-		if !strings.Contains(keyFindings[0].Message, "sync_interval") {
-			t.Errorf("keyFinding[0].Message = %q, want sync_interval", keyFindings[0].Message)
-		}
-		if !strings.Contains(keyFindings[1].Message, "regin") {
-			t.Errorf("keyFinding[1].Message = %q, want regin", keyFindings[1].Message)
-		}
 
-		// Table output.
+		// Table output: compact config section separated by a blank line from replica table.
 		stdout.Reset()
 		stderr.Reset()
 		if err := cmd.Run(t.Context(), []string{"-config", cfgPath}); err != nil {
 			t.Fatalf("DoctorCommand.Run(table): %v", err)
 		}
 		tableOut := stdout.String()
-		for _, want := range []string{"WARN", "sync_interval", "regin", "unrecognized YAML key"} {
-			if !strings.Contains(tableOut, want) {
-				t.Errorf("table output missing %q:\n%s", want, tableOut)
+		configSection, replicaSection, hasBlankSep := strings.Cut(tableOut, "\n\n")
+		if !hasBlankSep {
+			t.Fatalf("expected blank line separating config and replica sections:\n%s", tableOut)
+		}
+		for _, want := range []string{
+			"status", "scope", "notes",
+			"(config)",
+			`unrecognized YAML key "sync_interval" (line 1)`,
+			`unrecognized YAML key "regin" (line 7)`,
+		} {
+			if !strings.Contains(configSection, want) {
+				t.Errorf("config section missing %q:\n%s", want, configSection)
+			}
+		}
+		if strings.Contains(configSection, "bucket_region") {
+			t.Errorf("config section should not contain replica columns:\n%s", configSection)
+		}
+		for _, want := range []string{"status", "path", "bucket", "region", "source", "bucket_region", "/tmp/app.db", "my-bucket"} {
+			if !strings.Contains(replicaSection, want) {
+				t.Errorf("replica section missing %q:\n%s", want, replicaSection)
 			}
 		}
 	})
@@ -124,8 +151,9 @@ dbs:
 		if dup.DBPath != "" {
 			t.Errorf("dup.DBPath = %q, want empty", dup.DBPath)
 		}
-		if !strings.Contains(dup.Message, "duplicate YAML key") || !strings.Contains(dup.Message, "field path already set") {
-			t.Errorf("dup.Message = %q, want duplicate YAML key detail", dup.Message)
+		wantMsg := `duplicate YAML key "path" (line 6)`
+		if dup.Message != wantMsg {
+			t.Errorf("dup.Message = %q, want %q", dup.Message, wantMsg)
 		}
 		if dup.Suggestion == "" {
 			t.Errorf("dup.Suggestion is empty")
@@ -138,10 +166,34 @@ dbs:
 			t.Fatalf("DoctorCommand.Run(table): %v", err)
 		}
 		tableOut := stdout.String()
-		for _, want := range []string{"WARN", "duplicate YAML key", "field path already set"} {
+		for _, want := range []string{"WARN", "(config)", wantMsg} {
 			if !strings.Contains(tableOut, want) {
 				t.Errorf("table output missing %q:\n%s", want, tableOut)
 			}
+		}
+	})
+
+	t.Run("ConfigOnlyFindingsOmitEmptyReplicaTable", func(t *testing.T) {
+		dir := isolateAWSEnv(t)
+
+		cfgPath := filepath.Join(dir, "litestream.yml")
+		cfgYAML := "sync_interval: 5s\ndbs: []\n"
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		if err := (&DoctorCommand{stdout: &stdout, stderr: &stderr}).Run(t.Context(), []string{"-config", cfgPath}); err != nil {
+			t.Fatalf("DoctorCommand.Run(): %v", err)
+		}
+		tableOut := stdout.String()
+		for _, want := range []string{"status", "scope", "notes", "(config)", `unrecognized YAML key "sync_interval" (line 1)`} {
+			if !strings.Contains(tableOut, want) {
+				t.Errorf("table output missing %q:\n%s", want, tableOut)
+			}
+		}
+		if strings.Contains(tableOut, "bucket_region") {
+			t.Errorf("expected no empty replica table when only config findings exist:\n%s", tableOut)
 		}
 	})
 
@@ -190,6 +242,16 @@ dbs:
 		}
 		if report.Findings[0].Status != "ok" || report.Findings[0].DBPath != "/tmp/x.db" {
 			t.Errorf("finding[0] = %+v, want ok for /tmp/x.db", report.Findings[0])
+		}
+
+		// Table output for clean config should not include the (config) section.
+		stdout.Reset()
+		stderr.Reset()
+		if err := cmd.Run(t.Context(), []string{"-config", cfgPath}); err != nil {
+			t.Fatalf("DoctorCommand.Run(table): %v", err)
+		}
+		if strings.Contains(stdout.String(), "(config)") {
+			t.Errorf("clean config table output should not contain (config):\n%s", stdout.String())
 		}
 	})
 
@@ -267,8 +329,8 @@ dbs:
 		if len(report.Findings) != 2 {
 			t.Fatalf("findings count = %d, want 2: %+v", len(report.Findings), report.Findings)
 		}
-		if report.Findings[0].Status != "warn" || !strings.Contains(report.Findings[0].Message, "regin") {
-			t.Errorf("finding[0] = %+v, want warn mentioning regin", report.Findings[0])
+		if report.Findings[0].Status != "warn" || report.Findings[0].Message != `unrecognized YAML key "regin" (line 7)` {
+			t.Errorf("finding[0] = %+v, want clean warn for regin", report.Findings[0])
 		}
 		if report.Findings[1].Bucket != "$MY_BUCKET" {
 			t.Errorf("finding[1].Bucket = %q, want literal $MY_BUCKET", report.Findings[1].Bucket)
@@ -308,10 +370,15 @@ dbs:
 		if len(report.Findings) != 4 {
 			t.Fatalf("findings count = %d, want 4: %+v", len(report.Findings), report.Findings)
 		}
-		for i, wantField := range []string{"retention", "lvl", "intervall"} {
+		wantMsgs := []string{
+			`unrecognized YAML key "retention" (line 3)`,
+			`unrecognized YAML key "lvl" (line 5)`,
+			`unrecognized YAML key "intervall" (line 9)`,
+		}
+		for i, wantMsg := range wantMsgs {
 			f := report.Findings[i]
-			if f.Status != "warn" || !strings.Contains(f.Message, wantField) {
-				t.Errorf("finding[%d] = %+v, want warn mentioning %q", i, f, wantField)
+			if f.Status != "warn" || f.Message != wantMsg {
+				t.Errorf("finding[%d] = %+v, want warn with message %q", i, f, wantMsg)
 			}
 		}
 		if report.Findings[3].Status != "ok" || report.Findings[3].DBPath != "/tmp/x.db" {
@@ -357,8 +424,8 @@ dbs:
 		if len(report.Findings) != 2 {
 			t.Fatalf("findings count = %d, want 2: %+v", len(report.Findings), report.Findings)
 		}
-		if report.Findings[0].Status != "warn" || !strings.Contains(report.Findings[0].Message, "regin") {
-			t.Errorf("finding[0] = %+v, want warn mentioning regin", report.Findings[0])
+		if report.Findings[0].Status != "warn" || report.Findings[0].Message != `unrecognized YAML key "regin" (line 6)` {
+			t.Errorf("finding[0] = %+v, want clean warn for regin", report.Findings[0])
 		}
 		if !report.Findings[1].Fixed || report.Findings[1].Status != "ok" || report.Findings[1].EffectiveRegion != "eu-west-1" {
 			t.Errorf("finding[1] = %+v, want fixed/ok/eu-west-1", report.Findings[1])

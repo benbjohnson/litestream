@@ -36,21 +36,57 @@ func diagnoseYAMLConfigKeys(raw []byte, expandEnv bool) ([]DoctorFinding, error)
 }
 
 func doctorFindingFromStrictDetail(detail string) DoctorFinding {
-	msg := "unrecognized or duplicate YAML key: " + detail
-	suggestion := "check YAML config key spelling and remove duplicate keys"
+	linePart, rest := splitStrictLinePrefix(detail)
 
-	switch {
-	case strings.Contains(detail, " not found in type "):
-		msg = "unrecognized YAML key: " + detail
-		suggestion = "remove or fix the unrecognized YAML key"
-	case strings.Contains(detail, " already set in "):
-		msg = "duplicate YAML key: " + detail
-		suggestion = "remove the duplicate YAML key"
+	// Unrecognized struct field: "field <key> not found in type <GoType>"
+	if afterField, ok := strings.CutPrefix(rest, "field "); ok {
+		if key, _, ok := strings.Cut(afterField, " not found in type "); ok {
+			return DoctorFinding{
+				Status:     "warn",
+				Message:    formatYAMLKeyMessage("unrecognized YAML key", key, linePart),
+				Suggestion: "remove or fix the unrecognized YAML key",
+			}
+		}
+		// Duplicate struct field: "field <key> already set in type <GoType>"
+		if key, _, ok := strings.Cut(afterField, " already set in "); ok {
+			return DoctorFinding{
+				Status:     "warn",
+				Message:    formatYAMLKeyMessage("duplicate YAML key", key, linePart),
+				Suggestion: "remove the duplicate YAML key",
+			}
+		}
+	}
+
+	// Duplicate map key: "key <key> already set in map"
+	if afterKey, ok := strings.CutPrefix(rest, "key "); ok {
+		if key, _, ok := strings.Cut(afterKey, " already set in "); ok {
+			return DoctorFinding{
+				Status:     "warn",
+				Message:    formatYAMLKeyMessage("duplicate YAML key", key, linePart),
+				Suggestion: "remove the duplicate YAML key",
+			}
+		}
 	}
 
 	return DoctorFinding{
 		Status:     "warn",
-		Message:    msg,
-		Suggestion: suggestion,
+		Message:    "unrecognized or duplicate YAML key: " + detail,
+		Suggestion: "check YAML config key spelling and remove duplicate keys",
 	}
+}
+
+func splitStrictLinePrefix(detail string) (linePart, rest string) {
+	if strings.HasPrefix(detail, "line ") {
+		if prefix, after, ok := strings.Cut(detail, ": "); ok {
+			return prefix, after
+		}
+	}
+	return "", detail
+}
+
+func formatYAMLKeyMessage(kind, key, linePart string) string {
+	if linePart != "" {
+		return fmt.Sprintf("%s %q (%s)", kind, key, linePart)
+	}
+	return fmt.Sprintf("%s %q", kind, key)
 }

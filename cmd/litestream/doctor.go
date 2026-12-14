@@ -42,7 +42,7 @@ type DoctorReport struct {
 
 // DoctorFinding describes the S3 region diagnosis for one configured replica.
 type DoctorFinding struct {
-	DBPath          string `json:"db_path"`
+	DBPath          string `json:"db_path,omitempty"`
 	ReplicaType     string `json:"replica_type,omitempty"`
 	Bucket          string `json:"bucket,omitempty"`
 	Status          string `json:"status"` // "ok", "warn", "error"
@@ -1130,20 +1130,57 @@ func writeDoctorOutput(w io.Writer, report DoctorReport, jsonOutput bool) error 
 	return printDoctorReport(w, report)
 }
 
+func formatDoctorNotes(f DoctorFinding) string {
+	notes := f.Message
+	if f.Suggestion != "" {
+		if notes != "" {
+			notes += " — " + f.Suggestion
+		} else {
+			notes = f.Suggestion
+		}
+	}
+	return notes
+}
+
 func printDoctorReport(w io.Writer, report DoctorReport) error {
+	var configFindings, replicaFindings []DoctorFinding
+	for _, f := range report.Findings {
+		if f.DBPath == "" && f.Bucket == "" {
+			configFindings = append(configFindings, f)
+		} else {
+			replicaFindings = append(replicaFindings, f)
+		}
+	}
+
+	if len(configFindings) > 0 {
+		tw := tabwriter.NewWriter(w, 0, 8, 2, ' ', 0)
+		if _, err := fmt.Fprintln(tw, "status\tscope\tnotes"); err != nil {
+			return err
+		}
+		for _, f := range configFindings {
+			if _, err := fmt.Fprintf(tw, "%s\t(config)\t%s\n",
+				strings.ToUpper(f.Status),
+				formatDoctorNotes(f),
+			); err != nil {
+				return err
+			}
+		}
+		if err := tw.Flush(); err != nil {
+			return err
+		}
+		if len(replicaFindings) == 0 {
+			return nil
+		}
+		if _, err := fmt.Fprintln(w); err != nil {
+			return err
+		}
+	}
+
 	tw := tabwriter.NewWriter(w, 0, 8, 2, ' ', 0)
 	if _, err := fmt.Fprintln(tw, "status\tpath\tbucket\tregion\tsource\tbucket_region\tnotes"); err != nil {
 		return err
 	}
-	for _, f := range report.Findings {
-		notes := f.Message
-		if f.Suggestion != "" {
-			if notes != "" {
-				notes += " — " + f.Suggestion
-			} else {
-				notes = f.Suggestion
-			}
-		}
+	for _, f := range replicaFindings {
 		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			strings.ToUpper(f.Status),
 			f.DBPath,
@@ -1151,7 +1188,7 @@ func printDoctorReport(w io.Writer, report DoctorReport) error {
 			f.EffectiveRegion,
 			f.RegionSource,
 			f.BucketRegion,
-			notes,
+			formatDoctorNotes(f),
 		); err != nil {
 			return err
 		}
