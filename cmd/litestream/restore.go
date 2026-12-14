@@ -103,11 +103,17 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 		opt.Follow = true
 	}
 
+	if opt.TXID != 0 && !opt.Timestamp.IsZero() {
+		return fmt.Errorf("cannot specify index & timestamp to restore")
+	}
 	if opt.Follow && opt.TXID != 0 {
 		return fmt.Errorf("cannot use follow mode with -txid")
 	}
 	if opt.Follow && !opt.Timestamp.IsZero() {
 		return fmt.Errorf("cannot use follow mode with -timestamp")
+	}
+	if *dryRun && opt.Follow {
+		return fmt.Errorf("cannot use -dry-run with -f")
 	}
 
 	var (

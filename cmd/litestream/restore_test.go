@@ -526,12 +526,18 @@ func TestRestoreCommand_RunIfReplicaExists(t *testing.T) {
 	for _, tt := range []struct {
 		name            string
 		ifReplicaExists bool
+		dryRun          bool
+		extraArgs       []string
 		hasBackup       bool
 		wantErr         string
+		wantIs          error
 	}{
 		{name: "EmptyReplicaWithTimestamp", ifReplicaExists: true},
-		{name: "EmptyReplicaWithTimestampWithoutFlag", wantErr: "no backups found"},
+		{name: "EmptyReplicaWithTimestampWithoutFlag", wantErr: "no backups found", wantIs: litestream.ErrTxNotAvailable},
+		{name: "DryRunEmptyReplicaWithTimestamp", ifReplicaExists: true, dryRun: true, wantErr: "no backups found", wantIs: litestream.ErrTxNotAvailable},
 		{name: "TimestampOutsideBackupRange", ifReplicaExists: true, hasBackup: true, wantErr: "timestamp does not exist"},
+		{name: "FollowWithTimestampRejected", ifReplicaExists: true, extraArgs: []string{"-f"}, wantErr: "cannot use follow mode with -timestamp"},
+		{name: "TXIDWithTimestampRejected", ifReplicaExists: true, extraArgs: []string{"-txid", "0000000000000001"}, wantErr: "cannot specify index & timestamp to restore"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			replicaPath := t.TempDir()
@@ -548,6 +554,10 @@ func TestRestoreCommand_RunIfReplicaExists(t *testing.T) {
 			if tt.ifReplicaExists {
 				args = append(args, "-if-replica-exists")
 			}
+			if tt.dryRun {
+				args = append(args, "-dry-run")
+			}
+			args = append(args, tt.extraArgs...)
 			err := (&RestoreCommand{}).Run(t.Context(), append(args, "file://"+replicaPath))
 			if tt.wantErr == "" {
 				if err != nil {
@@ -555,6 +565,9 @@ func TestRestoreCommand_RunIfReplicaExists(t *testing.T) {
 				}
 			} else if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Errorf("restore error = %v, want %q", err, tt.wantErr)
+			}
+			if tt.wantIs != nil && !errors.Is(err, tt.wantIs) {
+				t.Errorf("restore error = %v, want errors.Is(_, %v)", err, tt.wantIs)
 			}
 			if _, err := os.Stat(outputPath); !errors.Is(err, os.ErrNotExist) {
 				t.Errorf("output file stat error = %v, want %v", err, os.ErrNotExist)
