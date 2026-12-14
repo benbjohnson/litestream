@@ -143,6 +143,12 @@ func (c *DoctorCommand) Run(ctx context.Context, args []string) error {
 		hasUnfixableError bool
 	)
 
+	yamlKeyFindings, err := diagnoseYAMLConfigKeys(rawBytes, expandEnv)
+	if err != nil {
+		return err
+	}
+	report.Findings = append(report.Findings, yamlKeyFindings...)
+
 	for dbIdx, dbCfg := range cfg.DBs {
 		if dbCfg == nil {
 			continue
