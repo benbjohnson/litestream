@@ -28,9 +28,10 @@ import (
 // YAML-vs-URL region conflicts, and optional live S3 bucket region mismatches)
 // and can optionally pin discovered regions in place with -fix.
 type DoctorCommand struct {
-	stdin  io.Reader
-	stdout io.Writer
-	stderr io.Writer
+	stdin           io.Reader
+	stdout          io.Writer
+	stderr          io.Writer
+	copiedLegacyEnv copiedLitestreamEnv
 }
 
 // DoctorReport is the structured output of `litestream doctor -json`.
@@ -254,6 +255,8 @@ func (c *DoctorCommand) Run(ctx context.Context, args []string) error {
 			hasUnfixableError = true
 		}
 	}
+
+	report.Findings = append(report.Findings, diagnoseLegacyCredentialEnv(rawBytes, expandEnv, c.copiedLegacyEnv)...)
 
 	if *fix && len(fixes) > 0 {
 		if err := ctx.Err(); err != nil {

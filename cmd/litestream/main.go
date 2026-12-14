@@ -130,8 +130,8 @@ func (m *Main) Run(ctx context.Context, args []string) (err error) {
 		return runWindowsService(ctx)
 	}
 
-	// Copy "LITESTEAM" environment credentials.
-	applyLitestreamEnv()
+	// Copy "LITESTREAM" environment credentials.
+	copiedLegacyEnv := applyLitestreamEnv()
 
 	// Extract command name.
 	var cmd string
@@ -146,7 +146,7 @@ func (m *Main) Run(ctx context.Context, args []string) (err error) {
 	case cmd == "databases":
 		return (&DatabasesCommand{}).Run(ctx, args)
 	case cmd == "doctor":
-		return (&DoctorCommand{}).Run(ctx, args)
+		return (&DoctorCommand{copiedLegacyEnv: copiedLegacyEnv}).Run(ctx, args)
 	case cmd == "replicate":
 		return m.runReplicate(ctx, args)
 
@@ -2244,18 +2244,22 @@ func newOSSReplicaClientFromConfig(c *ReplicaConfig, _ *litestream.Replica) (_ *
 
 // applyLitestreamEnv copies "LITESTREAM" prefixed environment variables to
 // their AWS counterparts as the "AWS" prefix can be confusing when using a
-// non-AWS S3-compatible service.
-func applyLitestreamEnv() {
+// non-AWS S3-compatible service. It returns which AWS variables were copied.
+func applyLitestreamEnv() copiedLitestreamEnv {
+	var copied copiedLitestreamEnv
 	if v, ok := os.LookupEnv("LITESTREAM_ACCESS_KEY_ID"); ok {
 		if _, ok := os.LookupEnv("AWS_ACCESS_KEY_ID"); !ok {
 			os.Setenv("AWS_ACCESS_KEY_ID", v)
+			copied.accessKeyID = true
 		}
 	}
 	if v, ok := os.LookupEnv("LITESTREAM_SECRET_ACCESS_KEY"); ok {
 		if _, ok := os.LookupEnv("AWS_SECRET_ACCESS_KEY"); !ok {
 			os.Setenv("AWS_SECRET_ACCESS_KEY", v)
+			copied.secretAccessKey = true
 		}
 	}
+	return copied
 }
 
 type boolSetting struct {
