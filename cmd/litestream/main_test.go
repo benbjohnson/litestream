@@ -4286,6 +4286,12 @@ dbs:
       - type: s3
         bucket: my-bucket-3
         # Should inherit all other global settings
+
+  # Database 4: URL region is overridden by inherited global region
+  - path: /tmp/db4.sqlite
+    replica:
+      type: s3
+      url: s3://my-bucket-4?region=eu-west-1
 `[1:]), 0666); err != nil {
 			t.Fatal(err)
 		}
@@ -4399,6 +4405,22 @@ dbs:
 		}
 		if got, want := replica3.Bucket, "my-bucket-3"; got != want {
 			t.Errorf("replica3.Bucket=%v, want %v", got, want)
+		}
+
+		// Test Database 4: Inherited global YAML region overrides URL ?region=
+		db4 := config.DBs[3]
+		if db4.Replica == nil {
+			t.Fatal("db4.Replica is nil")
+		}
+		client4, err := main.NewS3ReplicaClientFromConfig(db4.Replica, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := client4.Region, "us-west-2"; got != want {
+			t.Errorf("client4.Region=%v, want %v from global config", got, want)
+		}
+		if got, want := client4.Bucket, "my-bucket-4"; got != want {
+			t.Errorf("client4.Bucket=%v, want %v", got, want)
 		}
 	})
 
