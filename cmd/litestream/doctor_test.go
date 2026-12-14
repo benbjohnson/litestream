@@ -573,3 +573,598 @@ func TestDoctorCommand_InvalidShapesAndEmptyConfig(t *testing.T) {
 		}
 	})
 }
+
+func TestDoctorCommand_FixPreservesEscapedDollarPaths(t *testing.T) {
+	dir := isolateAWSEnv(t)
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("SUFFIX", "expanded")
+	t.Setenv("MY_SECRET", "top-secret")
+	// UNSET_VAR intentionally unset.
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		fmt.Fprint(w, `<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">eu-west-1</LocationConstraint>`)
+	}))
+	defer server.Close()
+	t.Setenv("AWS_ENDPOINT_URL_S3", server.URL)
+
+	for _, tc := range []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "FlowMappingWithHexAndUnicodeDollarEscapes",
+			yaml: "dbs: [{path: \"/a-\\x24SUFFIX.db\", replica: {url: \"s3://bucket-a/archive/\\x24SUFFIX\", secret-access-key: $MY_SECRET}}, {path: \"/b-\\u0024SUFFIX.db\", replica: {url: \"s3://bucket-b/archive/\\u0024UNSET_VAR\"}}]\n",
+		},
+		{
+			name: "BlockMappingWithEscapedDollarAndPlaceholders",
+			yaml: "dbs:\n  - path: \"/a-\\x24SUFFIX.db\"\n    replica:\n      url: \"s3://bucket-a/archive/\\x24SUFFIX\"\n      secret-access-key: $MY_SECRET\n  - path: \"/b-\\u0024SUFFIX.db\"\n    replica:\n      url: \"s3://bucket-b/archive/\\u0024UNSET_VAR\"\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfgPath := filepath.Join(dir, tc.name+".yml")
+			if err := os.WriteFile(cfgPath, []byte(tc.yaml), 0o640); err != nil {
+				t.Fatal(err)
+			}
+
+			beforeCfg, err := ParseConfigNoLog(strings.NewReader(tc.yaml), true)
+			if err != nil {
+				t.Fatalf("ParseConfigNoLog(before): %v", err)
+			}
+
+			var stdout, stderr bytes.Buffer
+			if err := (&DoctorCommand{stdout: &stdout, stderr: &stderr}).Run(t.Context(), []string{"-config", cfgPath, "-fix", "-json"}); err != nil {
+				t.Fatalf("Run(-fix): %v", err)
+			}
+
+			updatedBytes, err := os.ReadFile(cfgPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			updated := string(updatedBytes)
+			if !strings.Contains(updated, `\x24SUFFIX`) || !strings.Contains(updated, `\u0024SUFFIX`) || !strings.Contains(updated, `\u0024UNSET_VAR`) {
+				t.Errorf("escaped dollar literals were rewritten:\n%s", updated)
+			}
+			if !strings.Contains(updated, "$MY_SECRET") {
+				t.Errorf("$MY_SECRET placeholder was not preserved:\n%s", updated)
+			}
+
+			// Verify parsed semantics match under current environment.
+			afterCfg, err := ParseConfigNoLog(bytes.NewReader(updatedBytes), true)
+			if err != nil {
+				t.Fatalf("ParseConfigNoLog(after): %v", err)
+			}
+			for i := range beforeCfg.DBs {
+				if afterCfg.DBs[i].Path != beforeCfg.DBs[i].Path {
+					t.Errorf("db[%d].Path = %q, want %q", i, afterCfg.DBs[i].Path, beforeCfg.DBs[i].Path)
+				}
+				beforeClient, err := NewS3ReplicaClientFromConfig(beforeCfg.DBs[i].Replica, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				afterClient, err := NewS3ReplicaClientFromConfig(afterCfg.DBs[i].Replica, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if afterClient.Path != beforeClient.Path {
+					t.Errorf("db[%d] client.Path = %q, want %q", i, afterClient.Path, beforeClient.Path)
+				}
+				if afterClient.Region != "eu-west-1" {
+					t.Errorf("db[%d] client.Region = %q, want eu-west-1", i, afterClient.Region)
+				}
+			}
+
+			// Reload under a second environment (changing SUFFIX and setting UNSET_VAR)
+			// and verify literal paths still never expand.
+			t.Setenv("SUFFIX", "changed-in-second-env")
+			t.Setenv("UNSET_VAR", "now-set")
+			reloadCfg, err := ParseConfigNoLog(bytes.NewReader(updatedBytes), true)
+			if err != nil {
+				t.Fatalf("ParseConfigNoLog(reload): %v", err)
+			}
+			if reloadCfg.DBs[0].Path != "/a-$SUFFIX.db" {
+				t.Errorf("reload db[0].Path = %q, want /a-$SUFFIX.db", reloadCfg.DBs[0].Path)
+			}
+			c0, err := NewS3ReplicaClientFromConfig(reloadCfg.DBs[0].Replica, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c0.Path != "archive/$SUFFIX" {
+				t.Errorf("reload db[0] client.Path = %q, want archive/$SUFFIX", c0.Path)
+			}
+			c1, err := NewS3ReplicaClientFromConfig(reloadCfg.DBs[1].Replica, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c1.Path != "archive/$UNSET_VAR" {
+				t.Errorf("reload db[1] client.Path = %q, want archive/$UNSET_VAR", c1.Path)
+			}
+
+			// Second -fix must be a no-op leaving bytes untouched.
+			stdout.Reset()
+			stderr.Reset()
+			if err := (&DoctorCommand{stdout: &stdout, stderr: &stderr}).Run(t.Context(), []string{"-config", cfgPath, "-fix", "-json"}); err != nil {
+				t.Fatalf("second Run(-fix): %v", err)
+			}
+			var secondReport DoctorReport
+			if err := json.Unmarshal(stdout.Bytes(), &secondReport); err != nil {
+				t.Fatal(err)
+			}
+			if secondReport.Fixed {
+				t.Errorf("second -fix unexpectedly rewrote config: %+v", secondReport)
+			}
+			secondBytes, err := os.ReadFile(cfgPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(secondBytes, updatedBytes) {
+				t.Errorf("second -fix modified file bytes")
+			}
+		})
+	}
+}
+
+func TestDoctorCommand_ARNsDirectoryBucketsAndMRAPs(t *testing.T) {
+	t.Run("RegionalARNAloneSkipsLiveLookup", func(t *testing.T) {
+		dir := isolateAWSEnv(t)
+		t.Setenv("AWS_REGION", "us-east-1")
+
+		var requests int
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests++
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer server.Close()
+		t.Setenv("AWS_ENDPOINT_URL_S3", server.URL)
+
+		cfgPath := filepath.Join(dir, "arn.yml")
+		cfgYAML := `dbs:
+  - path: /tmp/ap.db
+    replica:
+      url: s3://arn:aws:s3:eu-west-1:123456789012:accesspoint/my-ap/db
+`
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		if err := (&DoctorCommand{stdout: &stdout, stderr: &stderr}).Run(t.Context(), []string{"-config", cfgPath, "-check-s3", "-json"}); err != nil {
+			t.Fatalf("Run(-check-s3): %v", err)
+		}
+		if requests != 0 {
+			t.Errorf("requests = %d, want 0 (live lookup skipped for ARN)", requests)
+		}
+		var report DoctorReport
+		if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+			t.Fatal(err)
+		}
+		if len(report.Findings) != 1 {
+			t.Fatalf("findings = %+v", report.Findings)
+		}
+		f := report.Findings[0]
+		if f.Status != "ok" || f.EffectiveRegion != "eu-west-1" || f.BucketRegion != "" {
+			t.Errorf("finding = %+v, want ok/eu-west-1 with empty BucketRegion", f)
+		}
+		if !strings.Contains(f.Message, "skipped") {
+			t.Errorf("message = %q, want mention of skipped live lookup", f.Message)
+		}
+	})
+
+	t.Run("RegionalARNAlongsideFixableBucketAndSpecialBuckets", func(t *testing.T) {
+		dir := isolateAWSEnv(t)
+		t.Setenv("AWS_REGION", "us-east-1")
+
+		var requests int
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests++
+			w.Header().Set("Content-Type", "application/xml")
+			fmt.Fprint(w, `<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">eu-west-1</LocationConstraint>`)
+		}))
+		defer server.Close()
+		t.Setenv("AWS_ENDPOINT_URL_S3", server.URL)
+
+		cfgPath := filepath.Join(dir, "mixed-special.yml")
+		cfgYAML := `dbs:
+  - path: /tmp/ap-url.db
+    replica:
+      url: s3://arn:aws:s3:eu-west-1:123456789012:accesspoint/my-ap/db
+  - path: /tmp/ap-bucket.db
+    replica:
+      type: s3
+      bucket: arn:aws:s3:eu-west-1:123456789012:accesspoint/my-ap
+      region: eu-west-1
+  - path: /tmp/dir-bucket.db
+    replica:
+      type: s3
+      bucket: fast-bucket--use1-az4--x-s3
+      region: us-east-1
+  - path: /tmp/mrap-url.db
+    replica:
+      url: s3://arn:aws:s3::123456789012:accesspoint/mfzwi23gnjvgw.mrap/db
+  - path: /tmp/mrap-bucket.db
+    replica:
+      type: s3
+      bucket: arn:aws:s3::123456789012:accesspoint/mfzwi23gnjvgw.mrap
+  - path: /tmp/ordinary.db
+    replica:
+      url: s3://ordinary-bucket/db
+`
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		if err := (&DoctorCommand{stdout: &stdout, stderr: &stderr}).Run(t.Context(), []string{"-config", cfgPath, "-fix", "-json"}); err != nil {
+			t.Fatalf("Run(-fix): %v\nstdout: %s", err, stdout.String())
+		}
+		if requests != 1 {
+			t.Errorf("requests = %d, want 1 (only ordinary bucket queried)", requests)
+		}
+
+		var report DoctorReport
+		if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+			t.Fatal(err)
+		}
+		if !report.Fixed || len(report.Findings) != 6 {
+			t.Fatalf("unexpected report: %+v", report)
+		}
+		// Special targets must not claim live verification or be fixed with a made-up region.
+		for i := 0; i < 5; i++ {
+			f := report.Findings[i]
+			if f.BucketRegion != "" {
+				t.Errorf("finding[%d].BucketRegion = %q, want empty", i, f.BucketRegion)
+			}
+			if f.Fixed {
+				t.Errorf("finding[%d].Fixed = true, want false", i)
+			}
+		}
+		// Ordinary bucket must be pinned.
+		if f := report.Findings[5]; !f.Fixed || f.Status != "ok" || f.EffectiveRegion != "eu-west-1" || f.BucketRegion != "eu-west-1" {
+			t.Errorf("finding[5] = %+v, want fixed ok/eu-west-1", f)
+		}
+	})
+}
+
+func TestDoctorCommand_StaticCredsBypassWebIdentityInMixedConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "StaticOnlySucceeds",
+			yaml: `dbs:
+  - path: /tmp/static.db
+    replica:
+      type: s3
+      bucket: my-bucket
+      access-key-id: static-key
+      secret-access-key: static-secret
+`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := isolateAWSEnv(t)
+			t.Setenv("AWS_ACCESS_KEY_ID", "")
+			t.Setenv("AWS_SECRET_ACCESS_KEY", "")
+			tokenFile := filepath.Join(dir, "token")
+			if err := os.WriteFile(tokenFile, []byte("jwt"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("AWS_REGION", "us-west-2")
+			t.Setenv("AWS_WEB_IDENTITY_TOKEN_FILE", tokenFile)
+			// AWS_ROLE_ARN intentionally unset.
+
+			cfgPath := filepath.Join(dir, "litestream.yml")
+			if err := os.WriteFile(cfgPath, []byte(tc.yaml), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			var stdout, stderr bytes.Buffer
+			if err := (&DoctorCommand{stdout: &stdout, stderr: &stderr}).Run(t.Context(), []string{"-config", cfgPath, "-json"}); err != nil {
+				t.Fatalf("Run(): %v\nstdout: %s", err, stdout.String())
+			}
+			var report DoctorReport
+			if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+				t.Fatal(err)
+			}
+			if len(report.Findings) != 1 || report.Findings[0].Status != "warn" || report.Findings[0].EffectiveRegion != "us-west-2" || report.Findings[0].RegionSource != "AWS_REGION" {
+				t.Fatalf("unexpected findings: %+v", report.Findings)
+			}
+		})
+	}
+
+	// Mixed credential sources in both orders: static-cred DB succeeds while
+	// ambient-cred DB reports the SDK error, regardless of DB order.
+	for _, tc := range []struct {
+		name       string
+		yaml       string
+		staticIdx  int
+		ambientIdx int
+	}{
+		{
+			name: "StaticFirstThenAmbient",
+			yaml: `dbs:
+  - path: /tmp/static.db
+    replica:
+      type: s3
+      bucket: b1
+      access-key-id: k1
+      secret-access-key: s1
+  - path: /tmp/ambient.db
+    replica:
+      type: s3
+      bucket: b2
+`,
+			staticIdx:  0,
+			ambientIdx: 1,
+		},
+		{
+			name: "AmbientFirstThenStatic",
+			yaml: `dbs:
+  - path: /tmp/ambient.db
+    replica:
+      type: s3
+      bucket: b2
+  - path: /tmp/static.db
+    replica:
+      type: s3
+      bucket: b1
+      access-key-id: k1
+      secret-access-key: s1
+`,
+			staticIdx:  1,
+			ambientIdx: 0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := isolateAWSEnv(t)
+			t.Setenv("AWS_ACCESS_KEY_ID", "")
+			t.Setenv("AWS_SECRET_ACCESS_KEY", "")
+			tokenFile := filepath.Join(dir, "token")
+			if err := os.WriteFile(tokenFile, []byte("jwt"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("AWS_REGION", "us-west-2")
+			t.Setenv("AWS_WEB_IDENTITY_TOKEN_FILE", tokenFile)
+
+			cfgPath := filepath.Join(dir, "litestream.yml")
+			if err := os.WriteFile(cfgPath, []byte(tc.yaml), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			var stdout, stderr bytes.Buffer
+			err := (&DoctorCommand{stdout: &stdout, stderr: &stderr}).Run(t.Context(), []string{"-config", cfgPath, "-json"})
+			if err == nil {
+				t.Fatal("expected error for ambient DB with missing AWS_ROLE_ARN")
+			}
+			var report DoctorReport
+			if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+				t.Fatal(err)
+			}
+			if got := report.Findings[tc.staticIdx]; got.Status != "warn" || got.EffectiveRegion != "us-west-2" {
+				t.Errorf("static finding = %+v, want warn/us-west-2", got)
+			}
+			if got := report.Findings[tc.ambientIdx]; got.Status != "error" {
+				t.Errorf("ambient finding = %+v, want error", got)
+			}
+		})
+	}
+}
+
+func TestDoctorCommand_LegacyReplicasPartialFailureAndCustomEndpoints(t *testing.T) {
+	t.Run("LegacyPluralReplicasBlockAndFlowWithCommentsAndDoubleFix", func(t *testing.T) {
+		dir := isolateAWSEnv(t)
+		t.Setenv("AWS_REGION", "us-east-1")
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/xml")
+			fmt.Fprint(w, `<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">eu-west-1</LocationConstraint>`)
+		}))
+		defer server.Close()
+		t.Setenv("AWS_ENDPOINT_URL_S3", server.URL)
+
+		cfgPath := filepath.Join(dir, "legacy.yml")
+		cfgYAML := `# Legacy plural replicas config
+dbs:
+  - path: /tmp/block.db
+    replicas:
+      # Block-style legacy replica
+      - url: s3://legacy-block/db
+  - path: /tmp/flow.db
+    replicas: [{url: s3://legacy-flow/db}]
+`
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o640); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		cmd := &DoctorCommand{stdout: &stdout, stderr: &stderr}
+		if err := cmd.Run(t.Context(), []string{"-config", cfgPath, "-fix", "-json"}); err != nil {
+			t.Fatalf("first Run(-fix): %v", err)
+		}
+
+		firstBytes, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		firstInfo, err := os.Lstat(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if firstInfo.Mode().Perm() != 0o640 {
+			t.Errorf("mode = %o, want 0640 preserved", firstInfo.Mode().Perm())
+		}
+		if !strings.Contains(string(firstBytes), "# Legacy plural replicas config") || !strings.Contains(string(firstBytes), "# Block-style legacy replica") {
+			t.Errorf("comments lost:\n%s", string(firstBytes))
+		}
+
+		// Idempotent double -fix leaves inode and bytes untouched.
+		stdout.Reset()
+		stderr.Reset()
+		if err := cmd.Run(t.Context(), []string{"-config", cfgPath, "-fix", "-json"}); err != nil {
+			t.Fatalf("second Run(-fix): %v", err)
+		}
+		var secondReport DoctorReport
+		if err := json.Unmarshal(stdout.Bytes(), &secondReport); err != nil {
+			t.Fatal(err)
+		}
+		if secondReport.Fixed {
+			t.Errorf("second -fix set Fixed=true")
+		}
+		secondInfo, err := os.Lstat(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !os.SameFile(firstInfo, secondInfo) {
+			t.Errorf("second -fix replaced file inode")
+		}
+	})
+
+	t.Run("MixedPartialFailure403SCPAbortsFixAtomically", func(t *testing.T) {
+		for _, reverse := range []bool{false, true} {
+			name := "FixableThenDenied"
+			if reverse {
+				name = "DeniedThenFixable"
+			}
+			t.Run(name, func(t *testing.T) {
+				dir := isolateAWSEnv(t)
+				t.Setenv("AWS_REGION", "us-east-1")
+
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if strings.Contains(r.URL.Path, "denied-bucket") {
+						w.WriteHeader(http.StatusForbidden)
+						fmt.Fprint(w, `<Error><Code>AccessDenied</Code><Message>denied by SCP</Message></Error>`)
+						return
+					}
+					w.Header().Set("Content-Type", "application/xml")
+					fmt.Fprint(w, `<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">eu-west-1</LocationConstraint>`)
+				}))
+				defer server.Close()
+				t.Setenv("AWS_ENDPOINT_URL_S3", server.URL)
+
+				var cfgYAML string
+				if !reverse {
+					cfgYAML = "dbs:\n  - path: /tmp/ok.db\n    replica:\n      url: s3://fixable-bucket/db\n  - path: /tmp/denied.db\n    replica:\n      url: s3://denied-bucket/db\n"
+				} else {
+					cfgYAML = "dbs:\n  - path: /tmp/denied.db\n    replica:\n      url: s3://denied-bucket/db\n  - path: /tmp/ok.db\n    replica:\n      url: s3://fixable-bucket/db\n"
+				}
+				cfgPath := filepath.Join(dir, "partial.yml")
+				if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				var stdout, stderr bytes.Buffer
+				err := (&DoctorCommand{stdout: &stdout, stderr: &stderr}).Run(t.Context(), []string{"-config", cfgPath, "-fix", "-json"})
+				if err == nil {
+					t.Fatal("expected error when one bucket returns 403 AccessDenied")
+				}
+				gotBytes, err := os.ReadFile(cfgPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(gotBytes) != cfgYAML {
+					t.Errorf("config file was modified despite partial failure:\n%s", string(gotBytes))
+				}
+				var report DoctorReport
+				if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+					t.Fatalf("unmarshal report: %v\nstdout: %s", err, stdout.String())
+				}
+				if report.Fixed || len(report.Findings) != 2 {
+					t.Fatalf("unexpected report: %+v", report)
+				}
+				for _, f := range report.Findings {
+					if f.Bucket == "denied-bucket" && f.Suggestion != "" {
+						t.Errorf("denied finding kept stale suggestion %q", f.Suggestion)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("CustomEndpointsSkipLookupAndNeonOverrideNoFalseWarning", func(t *testing.T) {
+		dir := isolateAWSEnv(t)
+		var requests int
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests++
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer server.Close()
+		t.Setenv("AWS_ENDPOINT_URL_S3", server.URL)
+
+		cfgPath := filepath.Join(dir, "endpoints.yml")
+		cfgYAML := `region: us-west-2
+dbs:
+  - path: /tmp/r2.db
+    replica:
+      type: s3
+      bucket: r2-bucket
+      endpoint: https://acct.r2.cloudflarestorage.com
+  - path: /tmp/minio.db
+    replica:
+      url: s3://minio-bucket.localhost:9000/db
+  - path: /tmp/tigris.db
+    replica:
+      type: s3
+      bucket: tigris-bucket
+      endpoint: https://fly.storage.tigris.dev
+  - path: /tmp/b2.db
+    replica:
+      url: s3://b2-bucket.s3.us-west-004.backblazeb2.com/db
+      region: us-west-004
+  - path: /tmp/neon-override.db
+    replica:
+      url: s3://bucket-a.br-abc.storage.c-1.eu-west-1.aws.neon.tech/db
+      endpoint: https://custom.example.com
+`
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		if err := (&DoctorCommand{stdout: &stdout, stderr: &stderr}).Run(t.Context(), []string{"-config", cfgPath, "-check-s3", "-json"}); err != nil {
+			t.Fatalf("Run(-check-s3): %v", err)
+		}
+		if requests != 0 {
+			t.Errorf("requests = %d, want 0 (all custom endpoints skip lookup)", requests)
+		}
+		var report DoctorReport
+		if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+			t.Fatal(err)
+		}
+		// Neon override must not emit false inherited-conflict warning.
+		if f := report.Findings[4]; f.Status != "ok" {
+			t.Errorf("neon-override finding = %+v, want status=ok", f)
+		}
+	})
+
+	t.Run("DuplicateRegionKeyRejectedWithJSONOutput", func(t *testing.T) {
+		dir := isolateAWSEnv(t)
+		t.Setenv("AWS_REGION", "us-east-1")
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/xml")
+			fmt.Fprint(w, `<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">eu-west-1</LocationConstraint>`)
+		}))
+		defer server.Close()
+		t.Setenv("AWS_ENDPOINT_URL_S3", server.URL)
+
+		cfgPath := filepath.Join(dir, "dup.yml")
+		cfgYAML := "dbs:\n  - path: /tmp/app.db\n    replica:\n      type: s3\n      bucket: dr-bucket\n      region: us-east-1\n      region: us-west-2\n"
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		err := (&DoctorCommand{stdout: &stdout, stderr: &stderr}).Run(t.Context(), []string{"-config", cfgPath, "-fix", "-json"})
+		if err == nil || !strings.Contains(err.Error(), "duplicate") {
+			t.Fatalf("Run(-fix) error = %v, want duplicate key error", err)
+		}
+		var report DoctorReport
+		if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+			t.Fatalf("expected valid JSON report on stdout even when -fix fails: %v\nstdout: %s", err, stdout.String())
+		}
+		if report.Fixed {
+			t.Errorf("report.Fixed = true, want false")
+		}
+	})
+}

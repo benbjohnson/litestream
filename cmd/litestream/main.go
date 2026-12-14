@@ -689,18 +689,22 @@ func ParseConfigNoLog(r io.Reader, expandEnv bool) (Config, error) {
 }
 
 func expandConfigEnv(s string) string {
+	return expandConfigEnvWithLookup(s, os.Getenv)
+}
+
+func expandConfigEnvWithLookup(s string, getenv func(string) string) string {
 	return os.Expand(s, func(key string) string {
 		// ${VAR:-default} takes the default when VAR is unset or empty,
 		// as in a POSIX shell. os.Expand passes the whole "VAR:-default"
 		// as the key, so it has to be split here.
 		name, def, hasDefault := strings.Cut(key, ":-")
 		if name == "" {
-			return os.Getenv(key)
+			return getenv(key)
 		}
 		if name == "PID" {
 			return strconv.Itoa(os.Getpid())
 		}
-		value := os.Getenv(name)
+		value := getenv(name)
 		if hasDefault && value == "" {
 			return def
 		}
