@@ -225,3 +225,351 @@ func TestDoctorCommand_FixRejectsStdin(t *testing.T) {
 		t.Fatalf("expected stdin error with -fix, got %v", err)
 	}
 }
+
+func TestDoctorCommand_StdinMatchesFile(t *testing.T) {
+	dir := isolateAWSEnv(t)
+	t.Setenv("AWS_REGION", "us-east-1")
+
+	cfgYAML := `region: us-west-2
+dbs:
+  - path: /tmp/pinned.db
+    replica:
+      type: s3
+      bucket: pinned-bucket
+      region: eu-west-1
+
+  - path: /tmp/global-conflict.db
+    replica:
+      type: s3
+      url: s3://conflict-bucket?region=eu-west-1
+`
+	cfgPath := filepath.Join(dir, "litestream.yml")
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var fileOut, stdinOut, stderr bytes.Buffer
+	if err := (&DoctorCommand{stdout: &fileOut, stderr: &stderr}).Run(t.Context(), []string{"-config", cfgPath, "-json"}); err != nil {
+		t.Fatalf("file run: %v", err)
+	}
+	if err := (&DoctorCommand{stdin: strings.NewReader(cfgYAML), stdout: &stdinOut, stderr: &stderr}).Run(t.Context(), []string{"-config", "-", "-json"}); err != nil {
+		t.Fatalf("stdin run: %v", err)
+	}
+
+	var fileReport, stdinReport DoctorReport
+	if err := json.Unmarshal(fileOut.Bytes(), &fileReport); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(stdinOut.Bytes(), &stdinReport); err != nil {
+		t.Fatal(err)
+	}
+	if len(fileReport.Findings) != len(stdinReport.Findings) || len(fileReport.Findings) != 2 {
+		t.Fatalf("findings mismatch: file=%+v stdin=%+v", fileReport.Findings, stdinReport.Findings)
+	}
+	for i := range fileReport.Findings {
+		if fileReport.Findings[i] != stdinReport.Findings[i] {
+			t.Errorf("finding[%d] mismatch:\n  file:  %+v\n  stdin: %+v", i, fileReport.Findings[i], stdinReport.Findings[i])
+		}
+	}
+
+	// Unpinned stdin config must not suggest "-config - -fix".
+	unpinnedYAML := `dbs:
+  - path: /tmp/unpinned.db
+    replica:
+      url: s3://unpinned-bucket/db
+`
+	stdinOut.Reset()
+	if err := (&DoctorCommand{stdin: strings.NewReader(unpinnedYAML), stdout: &stdinOut, stderr: &stderr}).Run(t.Context(), []string{"-config", "-", "-json"}); err != nil {
+		t.Fatalf("unpinned stdin run: %v", err)
+	}
+	if strings.Contains(stdinOut.String(), "-config - -fix") {
+		t.Errorf("stdin suggestion must not recommend -config - -fix:\n%s", stdinOut.String())
+	}
+}
+
+func TestDoctorCommand_FixSafetyGuards(t *testing.T) {
+	newMockLocationServer := func(t *testing.T, onLookup func()) *httptest.Server {
+		t.Helper()
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if onLookup != nil {
+				onLookup()
+			}
+			w.Header().Set("Content-Type", "application/xml")
+			fmt.Fprint(w, `<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">eu-west-1</LocationConstraint>`)
+		}))
+	}
+
+	for _, tc := range []struct {
+		name    string
+		yaml    string
+		envKey  string
+		envVal  string
+		wantErr string
+	}{
+		{
+			name: "MultiDocumentYAMLRejected",
+			yaml: `dbs:
+  - path: /tmp/app.db
+    replica:
+      url: s3://dr-bucket/app
+---
+extra: keep-me
+`,
+			wantErr: "multi-document",
+		},
+		{
+			name: "AliasedReplicaRejected",
+			yaml: `x-s3: &shared
+  url: s3://dr-bucket/app
+dbs:
+  - path: /tmp/app.db
+    replica: *shared
+`,
+			wantErr: "non-mapping replica",
+		},
+		{
+			name: "AnchoredRegionRejected",
+			yaml: `dbs:
+  - path: /tmp/app.db
+    replica:
+      type: s3
+      bucket: dr-bucket
+      region: &reg us-east-1
+  - path: /tmp/other.db
+    replica:
+      type: s3
+      bucket: other-bucket
+      endpoint: https://acct.r2.cloudflarestorage.com
+      region: *reg
+`,
+			wantErr: "anchored region",
+		},
+		{
+			name: "TemplatedRegionRejected",
+			yaml: `dbs:
+  - path: /tmp/app.db
+    replica:
+      type: s3
+      bucket: dr-bucket
+      region: $CUSTOM_REGION
+`,
+			envKey:  "CUSTOM_REGION",
+			envVal:  "us-east-1",
+			wantErr: "templated region",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := isolateAWSEnv(t)
+			t.Setenv("AWS_REGION", "us-east-1")
+			if tc.envKey != "" {
+				t.Setenv(tc.envKey, tc.envVal)
+			}
+			server := newMockLocationServer(t, nil)
+			defer server.Close()
+			t.Setenv("AWS_ENDPOINT_URL_S3", server.URL)
+
+			cfgPath := filepath.Join(dir, "litestream.yml")
+			if err := os.WriteFile(cfgPath, []byte(tc.yaml), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			var stdout, stderr bytes.Buffer
+			err := (&DoctorCommand{stdout: &stdout, stderr: &stderr}).Run(t.Context(), []string{"-config", cfgPath, "-fix", "-json"})
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Run(-fix) error = %v, want substring %q", err, tc.wantErr)
+			}
+			// Original file must remain byte-for-byte intact.
+			gotBytes, err := os.ReadFile(cfgPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(gotBytes) != tc.yaml {
+				t.Errorf("config file was modified on rejected -fix:\ngot:\n%s\nwant:\n%s", string(gotBytes), tc.yaml)
+			}
+		})
+	}
+
+	t.Run("SymlinkConfigRejected", func(t *testing.T) {
+		dir := isolateAWSEnv(t)
+		t.Setenv("AWS_REGION", "us-east-1")
+		targetPath := filepath.Join(dir, "real.yml")
+		linkPath := filepath.Join(dir, "link.yml")
+		if err := os.WriteFile(targetPath, []byte("dbs:\n  - path: /tmp/app.db\n    replica:\n      url: s3://dr-bucket/app\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(targetPath, linkPath); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		err := (&DoctorCommand{stdout: &stdout, stderr: &stderr}).Run(t.Context(), []string{"-config", linkPath, "-fix"})
+		if err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("Run(-fix) on symlink error = %v, want symlink error", err)
+		}
+		info, err := os.Lstat(linkPath)
+		if err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("symlink was not preserved: info=%v err=%v", info, err)
+		}
+	})
+
+	t.Run("ConcurrentEditAbortsFix", func(t *testing.T) {
+		dir := isolateAWSEnv(t)
+		t.Setenv("AWS_REGION", "us-east-1")
+		cfgPath := filepath.Join(dir, "litestream.yml")
+		origYAML := "dbs:\n  - path: /tmp/app.db\n    replica:\n      url: s3://dr-bucket/app\n"
+		concurrentYAML := "dbs:\n  - path: /tmp/app.db\n    replica:\n      url: s3://other-bucket/app\n"
+		if err := os.WriteFile(cfgPath, []byte(origYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		server := newMockLocationServer(t, func() {
+			_ = os.WriteFile(cfgPath, []byte(concurrentYAML), 0o600)
+		})
+		defer server.Close()
+		t.Setenv("AWS_ENDPOINT_URL_S3", server.URL)
+
+		var stdout, stderr bytes.Buffer
+		err := (&DoctorCommand{stdout: &stdout, stderr: &stderr}).Run(t.Context(), []string{"-config", cfgPath, "-fix"})
+		if err == nil || !strings.Contains(err.Error(), "changed during doctor run") {
+			t.Fatalf("Run(-fix) error = %v, want concurrent edit error", err)
+		}
+		gotBytes, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotBytes) != concurrentYAML {
+			t.Errorf("concurrent edit was overwritten:\ngot:\n%s\nwant:\n%s", string(gotBytes), concurrentYAML)
+		}
+	})
+
+	t.Run("ConcurrentSymlinkSwapAbortsFix", func(t *testing.T) {
+		dir := isolateAWSEnv(t)
+		t.Setenv("AWS_REGION", "us-east-1")
+		cfgPath := filepath.Join(dir, "litestream.yml")
+		movedPath := filepath.Join(dir, "moved.yml")
+		origYAML := "dbs:\n  - path: /tmp/app.db\n    replica:\n      url: s3://dr-bucket/app\n"
+		if err := os.WriteFile(cfgPath, []byte(origYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		server := newMockLocationServer(t, func() {
+			_ = os.Rename(cfgPath, movedPath)
+			_ = os.Symlink(movedPath, cfgPath)
+		})
+		defer server.Close()
+		t.Setenv("AWS_ENDPOINT_URL_S3", server.URL)
+
+		var stdout, stderr bytes.Buffer
+		err := (&DoctorCommand{stdout: &stdout, stderr: &stderr}).Run(t.Context(), []string{"-config", cfgPath, "-fix"})
+		if err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("Run(-fix) error = %v, want symlink abort error", err)
+		}
+		info, err := os.Lstat(cfgPath)
+		if err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("symlink was overwritten: info=%v err=%v", info, err)
+		}
+	})
+
+	t.Run("ConcurrentChmodAbortsFix", func(t *testing.T) {
+		dir := isolateAWSEnv(t)
+		t.Setenv("AWS_REGION", "us-east-1")
+		cfgPath := filepath.Join(dir, "litestream.yml")
+		origYAML := "dbs:\n  - path: /tmp/app.db\n    replica:\n      url: s3://dr-bucket/app\n"
+		if err := os.WriteFile(cfgPath, []byte(origYAML), 0o640); err != nil {
+			t.Fatal(err)
+		}
+
+		server := newMockLocationServer(t, func() {
+			_ = os.Chmod(cfgPath, 0o600)
+		})
+		defer server.Close()
+		t.Setenv("AWS_ENDPOINT_URL_S3", server.URL)
+
+		var stdout, stderr bytes.Buffer
+		err := (&DoctorCommand{stdout: &stdout, stderr: &stderr}).Run(t.Context(), []string{"-config", cfgPath, "-fix"})
+		if err == nil || !strings.Contains(err.Error(), "permissions changed") {
+			t.Fatalf("Run(-fix) error = %v, want permissions changed error", err)
+		}
+		info, err := os.Lstat(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Errorf("mode = %o, want 0600 preserved", info.Mode().Perm())
+		}
+	})
+}
+
+func TestDoctorCommand_InvalidShapesAndEmptyConfig(t *testing.T) {
+	t.Run("EmptyConfigReturnsEmptyArray", func(t *testing.T) {
+		dir := isolateAWSEnv(t)
+		cfgPath := filepath.Join(dir, "empty.yml")
+		if err := os.WriteFile(cfgPath, []byte("dbs: []\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		if err := (&DoctorCommand{stdout: &stdout, stderr: &stderr}).Run(t.Context(), []string{"-config", cfgPath, "-json"}); err != nil {
+			t.Fatalf("Run(): %v", err)
+		}
+		if !strings.Contains(stdout.String(), `"findings": []`) {
+			t.Errorf("expected empty findings array, got:\n%s", stdout.String())
+		}
+	})
+
+	t.Run("InvalidReplicaURLReportsError", func(t *testing.T) {
+		dir := isolateAWSEnv(t)
+		cfgPath := filepath.Join(dir, "bad-url.yml")
+		if err := os.WriteFile(cfgPath, []byte("dbs:\n  - path: /tmp/app.db\n    replica:\n      url: s3://wrong%zz\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		err := (&DoctorCommand{stdout: &stdout, stderr: &stderr}).Run(t.Context(), []string{"-config", cfgPath, "-json"})
+		if err == nil {
+			t.Fatal("expected error for malformed replica URL")
+		}
+		var report DoctorReport
+		if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+			t.Fatal(err)
+		}
+		if len(report.Findings) != 1 || report.Findings[0].Status != "error" {
+			t.Fatalf("unexpected findings: %+v", report.Findings)
+		}
+	})
+
+	t.Run("MultipleReplicasAndMissingReplicaReportErrors", func(t *testing.T) {
+		dir := isolateAWSEnv(t)
+		cfgPath := filepath.Join(dir, "shapes.yml")
+		cfgYAML := `dbs:
+  - path: /tmp/missing.db
+  - path: /tmp/both.db
+    replica:
+      url: s3://b1/p
+    replicas:
+      - url: s3://b2/p
+  - path: /tmp/multi.db
+    replicas:
+      - url: s3://b1/p
+      - url: s3://b2/p
+`
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		err := (&DoctorCommand{stdout: &stdout, stderr: &stderr}).Run(t.Context(), []string{"-config", cfgPath, "-json"})
+		if err == nil {
+			t.Fatal("expected error for invalid replica shapes")
+		}
+		var report DoctorReport
+		if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+			t.Fatal(err)
+		}
+		if len(report.Findings) != 3 {
+			t.Fatalf("findings count = %d, want 3", len(report.Findings))
+		}
+		for i, f := range report.Findings {
+			if f.Status != "error" {
+				t.Errorf("finding[%d] = %+v, want status=error", i, f)
+			}
+		}
+	})
+}

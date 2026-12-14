@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"text/tabwriter"
 
 	"go.yaml.in/yaml/v3"
+	yamlv2 "gopkg.in/yaml.v2"
 
 	"github.com/benbjohnson/litestream"
 	"github.com/benbjohnson/litestream/s3"
@@ -23,6 +25,7 @@ import (
 // YAML-vs-URL region conflicts, and optional live S3 bucket region mismatches)
 // and can optionally pin discovered regions in place with -fix.
 type DoctorCommand struct {
+	stdin  io.Reader
 	stdout io.Writer
 	stderr io.Writer
 }
@@ -37,7 +40,7 @@ type DoctorReport struct {
 // DoctorFinding describes the S3 region diagnosis for one configured replica.
 type DoctorFinding struct {
 	DBPath          string `json:"db_path"`
-	ReplicaType     string `json:"replica_type"`
+	ReplicaType     string `json:"replica_type,omitempty"`
 	Bucket          string `json:"bucket,omitempty"`
 	Status          string `json:"status"` // "ok", "warn", "error"
 	EffectiveRegion string `json:"effective_region,omitempty"`
@@ -48,14 +51,27 @@ type DoctorFinding struct {
 	Fixed           bool   `json:"fixed,omitempty"`
 }
 
-type replicaLocation struct {
+type replicaFix struct {
+	findingIndex int
 	dbIndex      int
 	legacyIndex  int // -1 for singular `replica`, >=0 for `replicas[i]`
 	targetRegion string
 }
 
+type replicaSnapshot struct {
+	dbIndex     int
+	legacyIndex int
+	bucket      string
+	region      string
+	endpoint    string
+}
+
 // Run executes the doctor command.
 func (c *DoctorCommand) Run(ctx context.Context, args []string) error {
+	stdin := c.stdin
+	if stdin == nil {
+		stdin = os.Stdin
+	}
 	stdout := c.stdout
 	if stdout == nil {
 		stdout = os.Stdout
@@ -79,126 +95,205 @@ func (c *DoctorCommand) Run(ctx context.Context, args []string) error {
 	}
 
 	resolvedPath, _ := resolveConfigPath(*configPath)
+	isStdin := resolvedPath == stdinConfigPath
 	if *fix {
 		*checkS3 = true
-		if resolvedPath == stdinConfigPath {
+		if isStdin {
 			return fmt.Errorf("cannot use -fix with -config - (stdin)")
 		}
 	}
 
 	expandEnv := !*noExpandEnv
+	rawBytes, expandedPath, origInfo, err := readConfigSnapshot(resolvedPath, stdin, *fix)
+	if err != nil {
+		return err
+	}
+
+	cfg, err := ParseConfigNoLog(bytes.NewReader(rawBytes), expandEnv)
+	if err != nil {
+		return err
+	}
+
+	// Parse raw config with the same yaml.v2 decoder before global defaults are
+	// propagated so replica-level `region:` is distinguished from global `region:`
+	// identically for both files and stdin.
+	rawCfg, err := unmarshalRawConfigV2(rawBytes, expandEnv)
+	if err != nil {
+		return err
+	}
+
 	var (
-		cfg Config
-		err error
+		sdkResolved bool
+		sdkRegion   string
+		sdkSource   string
+		sdkErr      error
 	)
-	if resolvedPath == stdinConfigPath {
-		cfg, err = ParseConfigNoLog(os.Stdin, expandEnv)
-	} else {
-		cfg, err = ReadConfigNoLog(resolvedPath, expandEnv)
-	}
-	if err != nil {
-		return err
-	}
-
-	// Also parse raw config before global defaults are merged so we can
-	// distinguish replica-level `region:` from inherited global `region:`.
-	rawCfg, rawBytes, fileMode, err := readRawConfig(resolvedPath, expandEnv)
-	if err != nil {
-		return err
+	resolveSDK := func() (string, string, error) {
+		if !sdkResolved {
+			sdkRegion, sdkSource, sdkErr = s3.ResolveSDKRegion(ctx)
+			sdkResolved = true
+		}
+		return sdkRegion, sdkSource, sdkErr
 	}
 
-	sdkRegion, sdkSource, sdkErr := s3.ResolveSDKRegion(ctx)
-
-	report := DoctorReport{ConfigPath: resolvedPath}
-	var fixes []replicaLocation
+	report := DoctorReport{
+		ConfigPath: resolvedPath,
+		Findings:   []DoctorFinding{},
+	}
+	var (
+		fixes             []replicaFix
+		hasUnfixableError bool
+	)
 
 	for dbIdx, dbCfg := range cfg.DBs {
-		var rawDB *DBConfig
-		if dbIdx < len(rawCfg.DBs) {
-			rawDB = rawCfg.DBs[dbIdx]
+		if dbCfg == nil {
+			continue
 		}
-
-		// Collect replicas (singular or legacy slice).
-		type replicaEntry struct {
-			cfg         *ReplicaConfig
-			raw         *ReplicaConfig
-			legacyIndex int
-		}
-		var entries []replicaEntry
-		if dbCfg.Replica != nil {
-			var rawRep *ReplicaConfig
-			if rawDB != nil {
-				rawRep = rawDB.Replica
-			}
-			entries = append(entries, replicaEntry{cfg: dbCfg.Replica, raw: rawRep, legacyIndex: -1})
-		}
-		for i, rep := range dbCfg.Replicas {
-			var rawRep *ReplicaConfig
-			if rawDB != nil && i < len(rawDB.Replicas) {
-				rawRep = rawDB.Replicas[i]
-			}
-			entries = append(entries, replicaEntry{cfg: rep, raw: rawRep, legacyIndex: i})
-		}
-
 		dbPath := dbCfg.Path
 		if dbPath == "" {
 			dbPath = dbCfg.Dir
 		}
 
-		for _, entry := range entries {
-			repType := entry.cfg.ReplicaType()
-			if repType != s3.ReplicaClientType {
+		// Validate single-replica config shape to match NewDBFromConfig.
+		if dbCfg.Replica != nil && len(dbCfg.Replicas) > 0 {
+			report.Findings = append(report.Findings, DoctorFinding{
+				DBPath:  dbPath,
+				Status:  "error",
+				Message: "cannot specify both 'replica' and deprecated 'replicas'",
+			})
+			hasUnfixableError = true
+			continue
+		}
+		if dbCfg.Replica == nil && len(dbCfg.Replicas) == 0 {
+			report.Findings = append(report.Findings, DoctorFinding{
+				DBPath:  dbPath,
+				Status:  "error",
+				Message: "no replica configured",
+			})
+			hasUnfixableError = true
+			continue
+		}
+		if len(dbCfg.Replicas) > 1 {
+			report.Findings = append(report.Findings, DoctorFinding{
+				DBPath:  dbPath,
+				Status:  "error",
+				Message: fmt.Sprintf("multiple replicas configured (%d); only one replica per database is supported", len(dbCfg.Replicas)),
+			})
+			hasUnfixableError = true
+			continue
+		}
+
+		var rawDB *DBConfig
+		if dbIdx < len(rawCfg.DBs) {
+			rawDB = rawCfg.DBs[dbIdx]
+		}
+
+		var (
+			repCfg      *ReplicaConfig
+			rawRep      *ReplicaConfig
+			legacyIndex int
+		)
+		if dbCfg.Replica != nil {
+			repCfg = dbCfg.Replica
+			if rawDB != nil {
+				rawRep = rawDB.Replica
+			}
+			legacyIndex = -1
+		} else {
+			repCfg = dbCfg.Replicas[0]
+			if rawDB != nil && len(rawDB.Replicas) > 0 {
+				rawRep = rawDB.Replicas[0]
+			}
+			legacyIndex = 0
+		}
+		if repCfg == nil {
+			report.Findings = append(report.Findings, DoctorFinding{
+				DBPath:  dbPath,
+				Status:  "error",
+				Message: "replica entry is empty",
+			})
+			hasUnfixableError = true
+			continue
+		}
+
+		// Reject malformed URLs before checking replica type so invalid S3 URLs
+		// are never misclassified as healthy non-S3 replicas.
+		if repCfg.URL != "" {
+			if _, _, _, _, _, err := litestream.ParseReplicaURLWithQuery(repCfg.URL); err != nil {
 				report.Findings = append(report.Findings, DoctorFinding{
-					DBPath:      dbPath,
-					ReplicaType: repType,
-					Status:      "ok",
-					Message:     "non-S3 replica",
+					DBPath:  dbPath,
+					Status:  "error",
+					Message: fmt.Sprintf("invalid replica URL: %v", err),
 				})
+				hasUnfixableError = true
 				continue
 			}
+		}
 
-			finding, fixLoc := diagnoseS3Replica(ctx, dbPath, entry.cfg, entry.raw, cfg.Region, resolvedPath, sdkRegion, sdkSource, sdkErr, *checkS3, dbIdx, entry.legacyIndex)
-			report.Findings = append(report.Findings, finding)
-			if fixLoc != nil {
-				fixes = append(fixes, *fixLoc)
-			}
+		repType := repCfg.ReplicaType()
+		if repType != s3.ReplicaClientType {
+			report.Findings = append(report.Findings, DoctorFinding{
+				DBPath:      dbPath,
+				ReplicaType: repType,
+				Status:      "ok",
+				Message:     "non-S3 replica",
+			})
+			continue
+		}
+
+		findingIdx := len(report.Findings)
+		finding, fixTarget := diagnoseS3Replica(ctx, dbPath, repCfg, rawRep, cfg.Region, resolvedPath, isStdin, resolveSDK, *checkS3, findingIdx, dbIdx, legacyIndex)
+		report.Findings = append(report.Findings, finding)
+		if fixTarget != nil {
+			fixes = append(fixes, *fixTarget)
+		} else if finding.Status == "error" {
+			hasUnfixableError = true
 		}
 	}
 
 	if *fix && len(fixes) > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if hasUnfixableError {
+			if err := writeDoctorOutput(stdout, report, *jsonOutput); err != nil {
+				return err
+			}
+			return fmt.Errorf("doctor aborted -fix because one or more replicas have unfixable errors")
+		}
+
+		beforeSnapshots, err := snapshotS3Replicas(cfg)
+		if err != nil {
+			return fmt.Errorf("snapshot config before fix: %w", err)
+		}
+
 		updated, err := applyYAMLRegionFixes(rawBytes, fixes)
 		if err != nil {
 			return fmt.Errorf("apply config fixes: %w", err)
 		}
-		if err := writeFileAtomic(resolvedPath, updated, fileMode); err != nil {
+
+		if err := verifyFixedConfig(updated, expandEnv, beforeSnapshots, fixes); err != nil {
+			return fmt.Errorf("verify updated config: %w", err)
+		}
+
+		if err := writeFileAtomicVerified(ctx, expandedPath, origInfo, rawBytes, updated); err != nil {
 			return fmt.Errorf("write updated config: %w", err)
 		}
 		report.Fixed = true
 
-		for i := range report.Findings {
-			f := &report.Findings[i]
-			if f.ReplicaType != s3.ReplicaClientType || f.BucketRegion == "" {
-				continue
-			}
-			if f.Status == "warn" || f.Status == "error" {
-				f.Fixed = true
-				f.Status = "ok"
-				f.EffectiveRegion = f.BucketRegion
-				f.RegionSource = "replica"
-				f.Message = fmt.Sprintf("pinned region: %s in %s", f.BucketRegion, resolvedPath)
-				f.Suggestion = ""
-			}
+		for _, fx := range fixes {
+			f := &report.Findings[fx.findingIndex]
+			f.Fixed = true
+			f.Status = "ok"
+			f.EffectiveRegion = fx.targetRegion
+			f.RegionSource = "replica"
+			f.Message = fmt.Sprintf("pinned region: %s in %s", fx.targetRegion, resolvedPath)
+			f.Suggestion = ""
 		}
 	}
 
-	if *jsonOutput {
-		out, err := json.MarshalIndent(report, "", "  ")
-		if err != nil {
-			return fmt.Errorf("marshal doctor report: %w", err)
-		}
-		fmt.Fprintln(stdout, string(out))
-	} else {
-		printDoctorReport(stdout, report)
+	if err := writeDoctorOutput(stdout, report, *jsonOutput); err != nil {
+		return err
 	}
 
 	for _, f := range report.Findings {
@@ -216,11 +311,11 @@ func diagnoseS3Replica(
 	rawRep *ReplicaConfig,
 	globalRegion string,
 	configPath string,
-	sdkRegion, sdkSource string,
-	sdkErr error,
+	isStdin bool,
+	resolveSDK func() (string, string, error),
 	checkS3 bool,
-	dbIndex, legacyIndex int,
-) (DoctorFinding, *replicaLocation) {
+	findingIndex, dbIndex, legacyIndex int,
+) (DoctorFinding, *replicaFix) {
 	finding := DoctorFinding{
 		DBPath:      dbPath,
 		ReplicaType: s3.ReplicaClientType,
@@ -263,7 +358,7 @@ func diagnoseS3Replica(
 		finding.Message = "custom endpoint defaults to us-east-1"
 		return finding, nil
 	default:
-		// Unpinned AWS S3 replica.
+		sdkRegion, sdkSource, sdkErr := resolveSDK()
 		if sdkErr != nil {
 			finding.Status = "error"
 			finding.Message = fmt.Sprintf("cannot inspect AWS SDK region: %v", sdkErr)
@@ -279,7 +374,11 @@ func diagnoseS3Replica(
 			finding.Status = "warn"
 			finding.Message = "S3 region not pinned; relies on GetBucketLocation"
 		}
-		finding.Suggestion = fmt.Sprintf("run 'litestream doctor -config %s -fix' or set 'region:' on the replica", configPath)
+		if isStdin {
+			finding.Suggestion = "set 'region:' on the replica"
+		} else {
+			finding.Suggestion = fmt.Sprintf("run 'litestream doctor -config %s -fix' or set 'region:' on the replica", configPath)
+		}
 	}
 
 	if !checkS3 || client.Endpoint != "" {
@@ -289,7 +388,7 @@ func diagnoseS3Replica(
 	bucketRegion, err := client.LookupBucketRegion(ctx)
 	if err != nil {
 		finding.Status = "error"
-		finding.Message = fmt.Sprintf("cannot lookup bucket region: %v", err)
+		finding.Message = fmt.Sprintf("cannot verify bucket region via GetBucketLocation: %v", err)
 		return finding, nil
 	}
 	finding.BucketRegion = bucketRegion
@@ -298,12 +397,12 @@ func diagnoseS3Replica(
 		finding.Status = "error"
 		finding.Message = fmt.Sprintf("region mismatch: effective %q (%s) != bucket %q", finding.EffectiveRegion, finding.RegionSource, bucketRegion)
 		finding.Suggestion = fmt.Sprintf("set 'region: %s' on the replica", bucketRegion)
-		return finding, &replicaLocation{dbIndex: dbIndex, legacyIndex: legacyIndex, targetRegion: bucketRegion}
+		return finding, &replicaFix{findingIndex: findingIndex, dbIndex: dbIndex, legacyIndex: legacyIndex, targetRegion: bucketRegion}
 	}
 
 	if finding.Status == "warn" {
 		finding.Suggestion = fmt.Sprintf("set 'region: %s' on the replica", bucketRegion)
-		return finding, &replicaLocation{dbIndex: dbIndex, legacyIndex: legacyIndex, targetRegion: bucketRegion}
+		return finding, &replicaFix{findingIndex: findingIndex, dbIndex: dbIndex, legacyIndex: legacyIndex, targetRegion: bucketRegion}
 	}
 
 	return finding, nil
@@ -327,47 +426,83 @@ func extractURLRegion(rawURL string) string {
 	return region
 }
 
-func readRawConfig(configPath string, expandEnv bool) (Config, []byte, os.FileMode, error) {
-	var (
-		data []byte
-		mode os.FileMode = 0o600
-		err  error
-	)
-	if configPath == stdinConfigPath {
-		return Config{}, nil, mode, nil
+func readConfigSnapshot(resolvedPath string, stdin io.Reader, requireWritableRegularFile bool) ([]byte, string, os.FileInfo, error) {
+	if resolvedPath == stdinConfigPath {
+		data, err := io.ReadAll(stdin)
+		if err != nil {
+			return nil, resolvedPath, nil, err
+		}
+		return data, resolvedPath, nil, nil
 	}
-	info, err := os.Stat(configPath)
+
+	expandedPath, err := expand(resolvedPath)
 	if err != nil {
-		return Config{}, nil, mode, err
+		return nil, "", nil, err
 	}
-	mode = info.Mode().Perm()
-	data, err = os.ReadFile(configPath)
+
+	var info os.FileInfo
+	if requireWritableRegularFile {
+		linfo, err := os.Lstat(expandedPath)
+		if err != nil {
+			return nil, "", nil, err
+		}
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			return nil, "", nil, fmt.Errorf("refusing to modify symlink %q with -fix; pass the target file path directly", resolvedPath)
+		}
+		if !linfo.Mode().IsRegular() {
+			return nil, "", nil, fmt.Errorf("refusing to modify non-regular file %q with -fix", resolvedPath)
+		}
+		info = linfo
+	} else {
+		info, err = os.Stat(expandedPath)
+		if err != nil {
+			return nil, "", nil, err
+		}
+	}
+
+	data, err := os.ReadFile(expandedPath)
 	if err != nil {
-		return Config{}, nil, mode, err
+		return nil, "", nil, err
 	}
-	parseBytes := data
+	return data, expandedPath, info, nil
+}
+
+func unmarshalRawConfigV2(raw []byte, expandEnv bool) (Config, error) {
+	parseBytes := raw
 	if expandEnv {
-		parseBytes = []byte(expandConfigEnv(string(data)))
+		parseBytes = []byte(expandConfigEnv(string(raw)))
 	}
 	var rawCfg Config
-	if err := yaml.Unmarshal(parseBytes, &rawCfg); err != nil {
-		return Config{}, nil, mode, err
+	if err := yamlv2.Unmarshal(parseBytes, &rawCfg); err != nil {
+		return Config{}, err
 	}
-	return rawCfg, data, mode, nil
+	return rawCfg, nil
 }
 
 // applyYAMLRegionFixes updates the raw YAML document in place using yaml.v3
-// AST nodes so existing comments, formatting, and $ENV_VAR placeholders are
-// preserved.
-func applyYAMLRegionFixes(raw []byte, fixes []replicaLocation) ([]byte, error) {
+// AST nodes so existing comments and unrelated $ENV_VAR placeholders are
+// preserved. Multi-document YAML files, YAML aliases/merges, anchored region
+// scalars, and templated region values are rejected rather than corrupted.
+func applyYAMLRegionFixes(raw []byte, fixes []replicaFix) ([]byte, error) {
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	var doc yaml.Node
-	if err := yaml.Unmarshal(raw, &doc); err != nil {
+	if err := dec.Decode(&doc); err != nil {
 		return nil, err
+	}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); err == nil {
+		return nil, fmt.Errorf("refusing to rewrite multi-document YAML file with -fix")
+	} else if !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("inspect YAML documents: %w", err)
 	}
 	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 {
 		return nil, fmt.Errorf("unexpected YAML document structure")
 	}
+
 	root := doc.Content[0]
+	if root.Kind != yaml.MappingNode {
+		return nil, fmt.Errorf("expected top-level YAML mapping")
+	}
 	dbsNode := findMappingValue(root, "dbs")
 	if dbsNode == nil || dbsNode.Kind != yaml.SequenceNode {
 		return nil, fmt.Errorf("no dbs sequence found in config")
@@ -375,22 +510,39 @@ func applyYAMLRegionFixes(raw []byte, fixes []replicaLocation) ([]byte, error) {
 
 	for _, fix := range fixes {
 		if fix.dbIndex < 0 || fix.dbIndex >= len(dbsNode.Content) {
-			continue
+			return nil, fmt.Errorf("db index %d out of range in YAML document", fix.dbIndex)
 		}
 		dbNode := dbsNode.Content[fix.dbIndex]
+		if dbNode.Kind != yaml.MappingNode {
+			return nil, fmt.Errorf("refusing to rewrite non-mapping db entry %d (aliases and templates are not modified automatically)", fix.dbIndex)
+		}
+		if findMappingValue(dbNode, "<<") != nil {
+			return nil, fmt.Errorf("refusing to rewrite db entry %d using YAML merge key (<<)", fix.dbIndex)
+		}
+
 		var repNode *yaml.Node
 		if fix.legacyIndex < 0 {
 			repNode = findMappingValue(dbNode, "replica")
 		} else {
 			repsNode := findMappingValue(dbNode, "replicas")
-			if repsNode != nil && repsNode.Kind == yaml.SequenceNode && fix.legacyIndex < len(repsNode.Content) {
-				repNode = repsNode.Content[fix.legacyIndex]
+			if repsNode == nil || repsNode.Kind != yaml.SequenceNode || fix.legacyIndex >= len(repsNode.Content) {
+				return nil, fmt.Errorf("replicas[%d] not found in db entry %d", fix.legacyIndex, fix.dbIndex)
 			}
+			repNode = repsNode.Content[fix.legacyIndex]
 		}
 		if repNode == nil || repNode.Kind != yaml.MappingNode {
-			continue
+			return nil, fmt.Errorf("refusing to rewrite non-mapping replica in db entry %d (aliases and templates are not modified automatically)", fix.dbIndex)
 		}
-		setMappingString(repNode, "region", fix.targetRegion)
+		if repNode.Anchor != "" {
+			return nil, fmt.Errorf("refusing to rewrite anchored replica mapping in db entry %d", fix.dbIndex)
+		}
+		if findMappingValue(repNode, "<<") != nil {
+			return nil, fmt.Errorf("refusing to rewrite replica using YAML merge key (<<) in db entry %d", fix.dbIndex)
+		}
+
+		if err := setMappingRegion(repNode, fix.targetRegion); err != nil {
+			return nil, fmt.Errorf("db entry %d: %w", fix.dbIndex, err)
+		}
 	}
 
 	var buf bytes.Buffer
@@ -417,22 +569,106 @@ func findMappingValue(mapping *yaml.Node, key string) *yaml.Node {
 	return nil
 }
 
-func setMappingString(mapping *yaml.Node, key, value string) {
+func setMappingRegion(mapping *yaml.Node, value string) error {
 	for i := 0; i+1 < len(mapping.Content); i += 2 {
-		if mapping.Content[i].Value == key {
-			mapping.Content[i+1].Kind = yaml.ScalarNode
-			mapping.Content[i+1].Tag = "!!str"
-			mapping.Content[i+1].Value = value
-			return
+		if mapping.Content[i].Value == "region" {
+			valNode := mapping.Content[i+1]
+			if valNode.Kind != yaml.ScalarNode {
+				return fmt.Errorf("refusing to overwrite non-scalar region value (aliases are not modified automatically)")
+			}
+			if valNode.Anchor != "" {
+				return fmt.Errorf("refusing to overwrite anchored region value (&%s)", valNode.Anchor)
+			}
+			if strings.Contains(valNode.Value, "$") {
+				return fmt.Errorf("refusing to overwrite templated region value %q; update the environment variable or pin region manually", valNode.Value)
+			}
+			valNode.Tag = "!!str"
+			valNode.Value = value
+			return nil
 		}
 	}
 	mapping.Content = append(mapping.Content,
-		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "region"},
 		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: value},
 	)
+	return nil
 }
 
-func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+func snapshotS3Replicas(cfg Config) (map[[2]int]replicaSnapshot, error) {
+	snaps := make(map[[2]int]replicaSnapshot)
+	for dbIdx, dbCfg := range cfg.DBs {
+		if dbCfg == nil {
+			continue
+		}
+		var (
+			repCfg      *ReplicaConfig
+			legacyIndex int
+		)
+		if dbCfg.Replica != nil {
+			repCfg = dbCfg.Replica
+			legacyIndex = -1
+		} else if len(dbCfg.Replicas) == 1 {
+			repCfg = dbCfg.Replicas[0]
+			legacyIndex = 0
+		} else {
+			continue
+		}
+		if repCfg == nil || repCfg.ReplicaType() != s3.ReplicaClientType {
+			continue
+		}
+		client, err := NewS3ReplicaClientFromConfig(repCfg, nil)
+		if err != nil {
+			return nil, err
+		}
+		snaps[[2]int{dbIdx, legacyIndex}] = replicaSnapshot{
+			dbIndex:     dbIdx,
+			legacyIndex: legacyIndex,
+			bucket:      client.Bucket,
+			region:      client.Region,
+			endpoint:    client.Endpoint,
+		}
+	}
+	return snaps, nil
+}
+
+func verifyFixedConfig(updated []byte, expandEnv bool, before map[[2]int]replicaSnapshot, fixes []replicaFix) error {
+	afterCfg, err := ParseConfigNoLog(bytes.NewReader(updated), expandEnv)
+	if err != nil {
+		return fmt.Errorf("reparse updated config: %w", err)
+	}
+	after, err := snapshotS3Replicas(afterCfg)
+	if err != nil {
+		return fmt.Errorf("inspect updated replicas: %w", err)
+	}
+	if len(after) != len(before) {
+		return fmt.Errorf("updated config S3 replica count changed (%d -> %d)", len(before), len(after))
+	}
+
+	fixedTargets := make(map[[2]int]string, len(fixes))
+	for _, fx := range fixes {
+		fixedTargets[[2]int{fx.dbIndex, fx.legacyIndex}] = fx.targetRegion
+	}
+
+	for key, prev := range before {
+		cur, ok := after[key]
+		if !ok {
+			return fmt.Errorf("replica %v missing after update", key)
+		}
+		if cur.bucket != prev.bucket || cur.endpoint != prev.endpoint {
+			return fmt.Errorf("replica %v bucket/endpoint changed unexpectedly", key)
+		}
+		if wantRegion, isFixed := fixedTargets[key]; isFixed {
+			if cur.region != wantRegion {
+				return fmt.Errorf("replica %v region = %q after update, want %q", key, cur.region, wantRegion)
+			}
+		} else if cur.region != prev.region {
+			return fmt.Errorf("unrelated replica %v region changed (%q -> %q)", key, prev.region, cur.region)
+		}
+	}
+	return nil
+}
+
+func writeFileAtomicVerified(ctx context.Context, path string, origInfo os.FileInfo, expectedOriginal, data []byte) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".litestream-doctor-*.tmp")
 	if err != nil {
@@ -441,25 +677,73 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
 
-	if err := tmp.Chmod(mode); err != nil {
+	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		return err
 	}
-	if _, err := tmp.Write(data); err != nil {
+	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
+
+	// Recheck cancellation, file type/identity, permissions, and contents
+	// immediately before applying permissions and renaming.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	curInfo, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if curInfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("config file %q was replaced by a symlink during doctor run; aborting -fix", path)
+	}
+	if !curInfo.Mode().IsRegular() {
+		return fmt.Errorf("config file %q is no longer a regular file; aborting -fix", path)
+	}
+	if !os.SameFile(origInfo, curInfo) {
+		return fmt.Errorf("config file %q was replaced during doctor run; aborting -fix", path)
+	}
+	if curInfo.Mode().Perm() != origInfo.Mode().Perm() {
+		return fmt.Errorf("config file %q permissions changed during doctor run; aborting -fix", path)
+	}
+	current, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(current, expectedOriginal) {
+		return fmt.Errorf("config file %q changed during doctor run; aborting -fix", path)
+	}
+
+	if err := os.Chmod(tmpName, origInfo.Mode().Perm()); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return os.Rename(tmpName, path)
 }
 
-func printDoctorReport(w io.Writer, report DoctorReport) {
-	tw := tabwriter.NewWriter(w, 0, 8, 2, ' ', 0)
-	defer tw.Flush()
+func writeDoctorOutput(w io.Writer, report DoctorReport, jsonOutput bool) error {
+	if jsonOutput {
+		out, err := json.MarshalIndent(report, "", "  ")
+		if err != nil {
+			return fmt.Errorf("marshal doctor report: %w", err)
+		}
+		_, err = fmt.Fprintln(w, string(out))
+		return err
+	}
+	return printDoctorReport(w, report)
+}
 
-	fmt.Fprintln(tw, "status\tpath\tbucket\tregion\tsource\tbucket_region\tnotes")
+func printDoctorReport(w io.Writer, report DoctorReport) error {
+	tw := tabwriter.NewWriter(w, 0, 8, 2, ' ', 0)
+	if _, err := fmt.Fprintln(tw, "status\tpath\tbucket\tregion\tsource\tbucket_region\tnotes"); err != nil {
+		return err
+	}
 	for _, f := range report.Findings {
 		notes := f.Message
 		if f.Suggestion != "" {
@@ -469,7 +753,7 @@ func printDoctorReport(w io.Writer, report DoctorReport) {
 				notes = f.Suggestion
 			}
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			strings.ToUpper(f.Status),
 			f.DBPath,
 			f.Bucket,
@@ -477,8 +761,11 @@ func printDoctorReport(w io.Writer, report DoctorReport) {
 			f.RegionSource,
 			f.BucketRegion,
 			notes,
-		)
+		); err != nil {
+			return err
+		}
 	}
+	return tw.Flush()
 }
 
 // Usage prints the help screen to STDOUT.
@@ -505,8 +792,9 @@ Arguments:
 
 	-fix
 	    Pin discovered regions directly in the configuration file (implies
-	    -check-s3). Preserves existing YAML comments and environment variable
-	    placeholders.
+	    -check-s3). Preserves existing YAML comments and unrelated environment
+	    variable placeholders; refuses multi-document files, symlinks, YAML
+	    aliases/merges, and templated region values.
 
 	-json
 	    Output raw JSON instead of human-readable text.

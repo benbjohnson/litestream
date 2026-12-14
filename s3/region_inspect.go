@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -32,6 +33,9 @@ func ResolveSDKRegion(ctx context.Context) (region, source string, err error) {
 		if profile := os.Getenv("AWS_PROFILE"); profile != "" {
 			return cfg.Region, "aws-profile:" + profile, nil
 		}
+		if profile := os.Getenv("AWS_DEFAULT_PROFILE"); profile != "" {
+			return cfg.Region, "aws-profile:" + profile, nil
+		}
 		return cfg.Region, "aws-profile:default", nil
 	}
 }
@@ -39,7 +43,7 @@ func ResolveSDKRegion(ctx context.Context) (region, source string, err error) {
 // LookupBucketRegion queries S3 GetBucketLocation for c.Bucket regardless of
 // any ambient AWS SDK region. An empty location constraint maps to
 // DefaultRegion ("us-east-1") and the legacy "EU" constraint maps to
-// "eu-west-1".
+// "eu-west-1". Invalid region values are rejected.
 func (c *ReplicaClient) LookupBucketRegion(ctx context.Context) (string, error) {
 	if c.Bucket == "" {
 		return "", fmt.Errorf("s3: bucket name is required")
@@ -71,6 +75,7 @@ func (c *ReplicaClient) LookupBucketRegion(ctx context.Context) (string, error) 
 	s3Opts := []func(*s3.Options){
 		func(o *s3.Options) {
 			o.HTTPClient = httpClient
+			o.UsePathStyle = c.ForcePathStyle
 		},
 	}
 	c.configureEndpoint(&s3Opts)
@@ -82,12 +87,33 @@ func (c *ReplicaClient) LookupBucketRegion(ctx context.Context) (string, error) 
 		return "", err
 	}
 
-	switch string(out.LocationConstraint) {
+	var region string
+	switch strings.TrimSpace(string(out.LocationConstraint)) {
 	case "":
-		return DefaultRegion, nil
+		region = DefaultRegion
 	case "EU":
-		return "eu-west-1", nil
+		region = "eu-west-1"
 	default:
-		return string(out.LocationConstraint), nil
+		region = strings.TrimSpace(string(out.LocationConstraint))
 	}
+	if !isValidRegion(region) {
+		return "", fmt.Errorf("s3: invalid bucket location constraint %q", out.LocationConstraint)
+	}
+	return region, nil
+}
+
+// isValidRegion reports whether s is a syntactically valid AWS region DNS label
+// (lowercase ASCII letters, digits, and interior hyphens, up to 63 bytes).
+func isValidRegion(s string) bool {
+	if len(s) == 0 || len(s) > 63 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		isAlnum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if !isAlnum && (c != '-' || i == 0 || i == len(s)-1) {
+			return false
+		}
+	}
+	return true
 }
