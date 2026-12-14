@@ -28,9 +28,10 @@ import (
 // YAML-vs-URL region conflicts, and optional live S3 bucket region mismatches)
 // and can optionally pin discovered regions in place with -fix.
 type DoctorCommand struct {
-	stdin  io.Reader
-	stdout io.Writer
-	stderr io.Writer
+	stdin           io.Reader
+	stdout          io.Writer
+	stderr          io.Writer
+	copiedLegacyEnv copiedLitestreamEnv
 }
 
 // DoctorReport is the structured output of `litestream doctor -json`.
@@ -254,6 +255,8 @@ func (c *DoctorCommand) Run(ctx context.Context, args []string) error {
 			hasUnfixableError = true
 		}
 	}
+
+	report.Findings = append(report.Findings, diagnoseLegacyCredentialEnv(rawBytes, expandEnv, c.copiedLegacyEnv)...)
 
 	if *fix && len(fixes) > 0 {
 		if err := ctx.Err(); err != nil {
@@ -1143,23 +1146,24 @@ func formatDoctorNotes(f DoctorFinding) string {
 }
 
 func printDoctorReport(w io.Writer, report DoctorReport) error {
-	var configFindings, replicaFindings []DoctorFinding
+	var generalFindings, replicaFindings []DoctorFinding
 	for _, f := range report.Findings {
 		if f.DBPath == "" && f.Bucket == "" {
-			configFindings = append(configFindings, f)
+			generalFindings = append(generalFindings, f)
 		} else {
 			replicaFindings = append(replicaFindings, f)
 		}
 	}
 
-	if len(configFindings) > 0 {
+	if len(generalFindings) > 0 {
 		tw := tabwriter.NewWriter(w, 0, 8, 2, ' ', 0)
 		if _, err := fmt.Fprintln(tw, "status\tscope\tnotes"); err != nil {
 			return err
 		}
-		for _, f := range configFindings {
-			if _, err := fmt.Fprintf(tw, "%s\t(config)\t%s\n",
+		for _, f := range generalFindings {
+			if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\n",
 				strings.ToUpper(f.Status),
+				doctorFindingScope(f),
 				formatDoctorNotes(f),
 			); err != nil {
 				return err
@@ -1194,6 +1198,13 @@ func printDoctorReport(w io.Writer, report DoctorReport) error {
 		}
 	}
 	return tw.Flush()
+}
+
+func doctorFindingScope(f DoctorFinding) string {
+	if strings.HasPrefix(f.Message, "legacy env ") {
+		return "(env)"
+	}
+	return "(config)"
 }
 
 // Usage prints the help screen to STDOUT.
