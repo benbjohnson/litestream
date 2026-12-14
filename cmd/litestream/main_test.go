@@ -26,6 +26,7 @@ import (
 	"github.com/benbjohnson/litestream/nats"
 	"github.com/benbjohnson/litestream/s3"
 	"github.com/benbjohnson/litestream/sftp"
+	"github.com/benbjohnson/litestream/webdav"
 )
 
 func TestMain_RunHelp(t *testing.T) {
@@ -755,6 +756,33 @@ func TestNewGSReplicaFromConfig(t *testing.T) {
 		t.Fatalf("Bucket=%s, want %s", got, want)
 	} else if got, want := client.Path, "bar"; got != want {
 		t.Fatalf("Path=%s, want %s", got, want)
+	}
+}
+
+func TestNewWebDAVReplicaFromConfig_Timeout(t *testing.T) {
+	config, err := main.ParseConfig(strings.NewReader(`
+dbs:
+  - path: /tmp/db
+    replica:
+      url: webdavs://example.com/db
+      timeout: 5m
+  - path: /tmp/db-default
+    replica:
+      url: webdavs://example.com/db-default
+`), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for i, want := range []time.Duration{5 * time.Minute, webdav.DefaultTimeout} {
+		r, err := main.NewReplicaFromConfig(config.DBs[i].Replica, nil)
+		if err != nil {
+			t.Fatal(err)
+		} else if client, ok := r.Client.(*webdav.ReplicaClient); !ok {
+			t.Fatal("unexpected replica type")
+		} else if got := client.Timeout; got != want {
+			t.Errorf("dbs[%d]: Timeout=%s, want %s", i, got, want)
+		}
 	}
 }
 
