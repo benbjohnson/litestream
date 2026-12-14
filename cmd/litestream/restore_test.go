@@ -521,6 +521,59 @@ func TestRestoreCommand_RunIfReplicaExists(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	timestamp := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, tt := range []struct {
+		name            string
+		ifReplicaExists bool
+		dryRun          bool
+		extraArgs       []string
+		hasBackup       bool
+		wantErr         string
+		wantIs          error
+	}{
+		{name: "EmptyReplicaWithTimestamp", ifReplicaExists: true},
+		{name: "EmptyReplicaWithTimestampWithoutFlag", wantErr: "no backups found", wantIs: litestream.ErrTxNotAvailable},
+		{name: "DryRunEmptyReplicaWithTimestamp", ifReplicaExists: true, dryRun: true, wantErr: "no backups found", wantIs: litestream.ErrTxNotAvailable},
+		{name: "TimestampOutsideBackupRange", ifReplicaExists: true, hasBackup: true, wantErr: "timestamp does not exist"},
+		{name: "FollowWithTimestampRejected", ifReplicaExists: true, extraArgs: []string{"-f"}, wantErr: "cannot use follow mode with -timestamp"},
+		{name: "TXIDWithTimestampRejected", ifReplicaExists: true, extraArgs: []string{"-txid", "0000000000000001"}, wantErr: "cannot specify index & timestamp to restore"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			replicaPath := t.TempDir()
+			outputPath := filepath.Join(t.TempDir(), "restore.db")
+			if tt.hasBackup {
+				client := file.NewReplicaClient(replicaPath)
+				data := createLTXCommandTestData(1, 1, timestamp.Add(time.Hour), nil)
+				if _, err := client.WriteLTXFile(t.Context(), litestream.SnapshotLevel, 1, 1, bytes.NewReader(data)); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			args := []string{"-timestamp", timestamp.Format(time.RFC3339), "-o", outputPath}
+			if tt.ifReplicaExists {
+				args = append(args, "-if-replica-exists")
+			}
+			if tt.dryRun {
+				args = append(args, "-dry-run")
+			}
+			args = append(args, tt.extraArgs...)
+			err := (&RestoreCommand{}).Run(t.Context(), append(args, "file://"+replicaPath))
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Errorf("restore: %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("restore error = %v, want %q", err, tt.wantErr)
+			}
+			if tt.wantIs != nil && !errors.Is(err, tt.wantIs) {
+				t.Errorf("restore error = %v, want errors.Is(_, %v)", err, tt.wantIs)
+			}
+			if _, err := os.Stat(outputPath); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("output file stat error = %v, want %v", err, os.ErrNotExist)
+			}
+		})
+	}
 }
 
 func TestRestoreCommand_RestoreReportsAdvancedTXID(t *testing.T) {

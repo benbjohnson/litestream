@@ -2320,6 +2320,23 @@ func TestReplica_CalcRestoreTarget(t *testing.T) {
 			t.Fatalf("updatedAt=%v, want %v", updatedAt, want)
 		}
 	})
+
+	t.Run("EmptyReplicaWithTimestamp", func(t *testing.T) {
+		var c mock.ReplicaClient
+		r := litestream.NewReplicaWithClient(db, &c)
+		c.LTXFilesFunc = func(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+			return ltx.NewFileInfoSliceIterator(nil), nil
+		}
+
+		ts := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+		_, err := r.CalcRestoreTarget(t.Context(), litestream.RestoreOptions{Timestamp: ts})
+		if !errors.Is(err, litestream.ErrTxNotAvailable) {
+			t.Fatalf("expected ErrTxNotAvailable, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "no backups found") {
+			t.Fatalf("expected 'no backups found' in error, got %v", err)
+		}
+	})
 }
 
 func TestReplica_Restore_InvalidFileSize(t *testing.T) {
