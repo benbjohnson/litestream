@@ -1909,14 +1909,20 @@ func TestDB_MonitorRetriesAndRecoversFromLTXStagingDiskFull(t *testing.T) {
 
 	diskFull.Store(false)
 
+	// The base (TXID 1) is a snapshotting write, uploaded to the remote
+	// snapshot level (l9) rather than remote L0, so both must be counted.
 	remoteLTXCount := func() int {
-		entries, err := os.ReadDir(filepath.Join(replicaDir, "l0"))
-		if os.IsNotExist(err) {
-			return 0
-		} else if err != nil {
-			t.Fatalf("read replica ltx dir: %v", err)
+		var n int
+		for _, level := range []string{"l0", "l9"} {
+			entries, err := os.ReadDir(filepath.Join(replicaDir, level))
+			if os.IsNotExist(err) {
+				continue
+			} else if err != nil {
+				t.Fatalf("read replica ltx dir: %v", err)
+			}
+			n += len(entries)
 		}
-		return len(entries)
+		return n
 	}
 
 	waitFor("automatic recovery", func() bool {
@@ -2012,6 +2018,19 @@ func TestDB_L0RetentionMetrics(t *testing.T) {
 	defer sqldb.Close()
 
 	if _, err := sqldb.Exec(`CREATE TABLE t (id INT, data TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Replica.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// The base must be captured in a snapshot before an empty L1's first
+	// compaction: Compact defers (ErrNoCompaction) until a snapshot exists,
+	// rather than pulling the DB-sized base into L1's first file.
+	if _, err := db.Snapshot(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 
@@ -3538,14 +3557,33 @@ func TestDB_Sync_CompactionValidAfterGrowthAndCheckpoint(t *testing.T) {
 	}
 	t.Logf("final txid=%d", pos.TXID)
 
-	var readers []io.ReadCloser
-	for txid := ltx.TXID(1); txid <= pos.TXID; txid++ {
-		path := db.LTXPath(0, txid, txid)
-		f, err := os.Open(path)
+	// Build the restore chain by walking backward from the current position,
+	// resolving each anchor the same way production code does (openLevel0Anchor),
+	// to construct the history of increments ([txid, txid]) and snapshots
+	// ([1,txid]).
+	type ltxFile struct {
+		min, max ltx.TXID
+		path     string
+	}
+	var files []ltxFile
+	for max := pos.TXID; max > 0; {
+		f, min, err := db.openLevel0Anchor(max)
 		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
+			t.Fatal(err)
+		}
+		files = append(files, ltxFile{min: min, max: max, path: f.Name()})
+		f.Close()
+		if min <= 1 {
+			break
+		}
+		max = min - 1
+	}
+
+	var readers []io.ReadCloser
+	// files were appended newest-first; reverse to oldest-first for the compactor.
+	for _, lf := range slices.Backward(files) {
+		f, err := os.Open(lf.path)
+		if err != nil {
 			t.Fatal(err)
 		}
 		readers = append(readers, f)
@@ -4174,7 +4212,9 @@ func TestApplySyncResult(t *testing.T) {
 		db.maxLTXFileInfos.Lock()
 		got := db.maxLTXFileInfos.m[0]
 		db.maxLTXFileInfos.Unlock()
-		if got != info {
+		// recordMaxLTXFile copies the info defensively, so compare by value
+		// rather than pointer identity.
+		if got == nil || *got != *info {
 			t.Fatalf("l0FileInfo=%v, want %v", got, info)
 		}
 	})
@@ -4219,7 +4259,18 @@ func TestVerifyAndSync_DelaysStateMutationUntilApply(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// The first sync above is the base (a snapshotting write): it doesn't
+	// populate maxLTXFileInfos[0], since snapshotting writes are recorded at
+	// the snapshot level, not L0. A genuine increment is needed so the L0
+	// cache this test inspects below is populated.
 	if _, err := sqldb.Exec(`INSERT INTO t VALUES (2, 'after')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := sqldb.Exec(`INSERT INTO t VALUES (3, 'after2')`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -7566,5 +7617,378 @@ func TestDB_SnapshotReaderSpillCleanupError(t *testing.T) {
 	}
 	if err := r.Close(); err == nil || !strings.Contains(err.Error(), "cleanup snapshot encoder") {
 		t.Fatalf("reader close hid spill cleanup error: %v", err)
+	}
+}
+
+func TestDB_CloseSkipsCheckpoint(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "db")
+	client := &testReplicaClient{dir: t.TempDir()}
+
+	sqldb, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqldb.Close()
+
+	if _, err := sqldb.Exec(`PRAGMA journal_mode = wal; CREATE TABLE t (id INTEGER PRIMARY KEY, data BLOB);`); err != nil {
+		t.Fatal(err)
+	}
+
+	db := NewDB(dbPath)
+	db.MonitorInterval = 0
+	db.CheckpointInterval = 0
+	db.MinCheckpointPageN = 2
+	db.ShutdownSyncTimeout = time.Second
+	db.ShutdownSyncInterval = 10 * time.Millisecond
+	db.Replica = NewReplicaWithClient(db, client)
+	db.Replica.MonitorEnabled = false
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	for range 10 {
+		if _, err := sqldb.Exec(`INSERT INTO t (data) VALUES (randomblob(4096));`); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var beforeSeq int
+	if err := sqldb.QueryRow(`SELECT COALESCE(MAX(seq), 0) FROM _litestream_seq`).Scan(&beforeSeq); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.Close(ctx); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	var afterSeq int
+	if err := sqldb.QueryRow(`SELECT COALESCE(MAX(seq), 0) FROM _litestream_seq`).Scan(&afterSeq); err != nil {
+		t.Fatal(err)
+	}
+	if afterSeq != beforeSeq {
+		t.Fatalf("Close triggered checkpoint: _litestream_seq changed %d -> %d", beforeSeq, afterSeq)
+	}
+
+	restoredPath := filepath.Join(t.TempDir(), "restored.db")
+	opt := NewRestoreOptions()
+	opt.OutputPath = restoredPath
+	r := NewReplicaWithClient(nil, client)
+	if err := r.Restore(ctx, opt); err != nil {
+		t.Fatalf("Restore failed: %v", err)
+	}
+	restoredDB, err := sql.Open("sqlite", restoredPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restoredDB.Close()
+
+	var count int
+	if err := restoredDB.QueryRow(`SELECT COUNT(*) FROM t`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 10 {
+		t.Fatalf("restored rows=%d, want 10", count)
+	}
+}
+
+type stubShutdownSyncer struct {
+	attempts atomic.Int32
+	fn       func(ctx context.Context, attempt int32) error
+}
+
+func (s *stubShutdownSyncer) Sync(ctx context.Context) error {
+	return s.fn(ctx, s.attempts.Add(1))
+}
+
+func TestDB_SyncDBForShutdownWithRetry(t *testing.T) {
+	newTestDB := func(timeout, interval time.Duration) *DB {
+		db := NewDB(filepath.Join(t.TempDir(), "db"))
+		db.ShutdownSyncTimeout = timeout
+		db.ShutdownSyncInterval = interval
+		return db
+	}
+
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "WALBoundaryBusy", err: fmt.Errorf("read committed wal boundary: %w", errWALBoundaryBusy)},
+		{name: "WALGenerationChanged", err: fmt.Errorf("read committed wal boundary: %w", errWALGenerationChanged)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newTestDB(2*time.Second, 10*time.Millisecond)
+			syncer := &stubShutdownSyncer{
+				fn: func(_ context.Context, attempt int32) error {
+					if attempt <= 2 {
+						return tc.err
+					}
+					return nil
+				},
+			}
+
+			if err := db.syncDBForShutdownWithRetry(t.Context(), syncer); err != nil {
+				t.Fatalf("syncDBForShutdownWithRetry failed: %v", err)
+			}
+			if got := syncer.attempts.Load(); got != 3 {
+				t.Fatalf("attempts=%d, want 3", got)
+			}
+		})
+	}
+
+	t.Run("SlowFirstAttemptNotShortenedByRetryTimeout", func(t *testing.T) {
+		db := newTestDB(30*time.Millisecond, 10*time.Millisecond)
+		syncer := &stubShutdownSyncer{
+			fn: func(ctx context.Context, _ int32) error {
+				timer := time.NewTimer(80 * time.Millisecond)
+				defer timer.Stop()
+				select {
+				case <-ctx.Done():
+					return context.Cause(ctx)
+				case <-timer.C:
+					return nil
+				}
+			},
+		}
+
+		if err := db.syncDBForShutdownWithRetry(t.Context(), syncer); err != nil {
+			t.Fatalf("slow first attempt failed: %v", err)
+		}
+		if got := syncer.attempts.Load(); got != 1 {
+			t.Fatalf("attempts=%d, want 1", got)
+		}
+	})
+
+	t.Run("NonTransientAndMixedErrorsFailFast", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{
+				name: "PlainIOError",
+				err:  errors.New("disk I/O error"),
+			},
+			{
+				name: "PathContainingSQLITEBusy",
+				err:  fmt.Errorf("open ltx: %w", &os.PathError{Op: "open", Path: "/tmp/SQLITE_BUSY.db", Err: syscall.EIO}),
+			},
+			{
+				name: "PathContainingDatabaseIsLocked",
+				err:  fmt.Errorf("open ltx: %w", &os.PathError{Op: "open", Path: "/tmp/database is locked.db", Err: syscall.EIO}),
+			},
+			{
+				name: "MixedRetryableAndPermanent",
+				err:  fmt.Errorf("sync: %w", errors.Join(errWALBoundaryBusy, syscall.EIO)),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				db := newTestDB(2*time.Second, 10*time.Millisecond)
+				syncer := &stubShutdownSyncer{
+					fn: func(_ context.Context, _ int32) error {
+						return tc.err
+					},
+				}
+
+				err := db.syncDBForShutdownWithRetry(t.Context(), syncer)
+				if !errors.Is(err, tc.err) {
+					t.Fatalf("error=%v, want %v", err, tc.err)
+				}
+				if got := syncer.attempts.Load(); got != 1 {
+					t.Fatalf("attempts=%d, want 1", got)
+				}
+			})
+		}
+	})
+
+	t.Run("Timeout", func(t *testing.T) {
+		db := newTestDB(60*time.Millisecond, 10*time.Millisecond)
+		syncer := &stubShutdownSyncer{
+			fn: func(_ context.Context, _ int32) error {
+				return errWALBoundaryBusy
+			},
+		}
+
+		err := db.syncDBForShutdownWithRetry(t.Context(), syncer)
+		if err == nil || !strings.Contains(err.Error(), "shutdown db sync timeout") {
+			t.Fatalf("error=%v, want shutdown db sync timeout", err)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("error=%v, want errors.Is(context.DeadlineExceeded)", err)
+		}
+		if !errors.Is(err, errWALBoundaryBusy) {
+			t.Fatalf("error=%v, want errors.Is(errWALBoundaryBusy)", err)
+		}
+		if got := syncer.attempts.Load(); got < 2 {
+			t.Fatalf("attempts=%d, want >= 2", got)
+		}
+	})
+
+	t.Run("CallerCancelDuringBackoffPreservesCause", func(t *testing.T) {
+		db := newTestDB(2*time.Second, 50*time.Millisecond)
+		customCause := errors.New("operator shutdown canceled")
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+
+		syncer := &stubShutdownSyncer{
+			fn: func(_ context.Context, attempt int32) error {
+				if attempt == 1 {
+					go func() {
+						time.Sleep(5 * time.Millisecond)
+						cancel(customCause)
+					}()
+				}
+				return errWALGenerationChanged
+			},
+		}
+
+		err := db.syncDBForShutdownWithRetry(ctx, syncer)
+		if err == nil {
+			t.Fatal("expected error on caller cancel")
+		}
+		if strings.Contains(err.Error(), "timeout") {
+			t.Fatalf("caller cancel mislabeled as timeout: %v", err)
+		}
+		if !errors.Is(err, customCause) {
+			t.Fatalf("error=%v, want errors.Is(customCause)", err)
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("error=%v, want errors.Is(context.Canceled)", err)
+		}
+		if !errors.Is(err, errWALGenerationChanged) {
+			t.Fatalf("error=%v, want errors.Is(errWALGenerationChanged)", err)
+		}
+	})
+
+	t.Run("InterruptedByDoneAndReuseNoRace", func(t *testing.T) {
+		db := newTestDB(2*time.Second, 20*time.Millisecond)
+		done := make(chan struct{})
+		db.Done = done
+
+		syncer := &stubShutdownSyncer{
+			fn: func(_ context.Context, attempt int32) error {
+				if attempt == 1 {
+					close(done)
+				}
+				return errWALBoundaryBusy
+			},
+		}
+
+		err := db.syncDBForShutdownWithRetry(t.Context(), syncer)
+		if !errors.Is(err, ErrShutdownInterrupted) {
+			t.Fatalf("error=%v, want ErrShutdownInterrupted", err)
+		}
+
+		db.Done = nil
+		syncer2 := &stubShutdownSyncer{
+			fn: func(_ context.Context, _ int32) error { return nil },
+		}
+		if err := db.syncDBForShutdownWithRetry(t.Context(), syncer2); err != nil {
+			t.Fatalf("reuse after clearing Done failed: %v", err)
+		}
+	})
+
+	t.Run("ZeroTimeoutNoRetry", func(t *testing.T) {
+		db := newTestDB(0, 10*time.Millisecond)
+		syncer := &stubShutdownSyncer{
+			fn: func(_ context.Context, _ int32) error {
+				return errWALBoundaryBusy
+			},
+		}
+
+		err := db.syncDBForShutdownWithRetry(t.Context(), syncer)
+		if !errors.Is(err, errWALBoundaryBusy) {
+			t.Fatalf("error=%v, want errWALBoundaryBusy", err)
+		}
+		if got := syncer.attempts.Load(); got != 1 {
+			t.Fatalf("attempts=%d, want 1", got)
+		}
+	})
+}
+
+func TestDB_CloseUnderConcurrentWrites(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "db")
+	client := &testReplicaClient{dir: t.TempDir()}
+
+	sqldb, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqldb.Close()
+
+	if _, err := sqldb.Exec(`PRAGMA journal_mode = wal; CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT);`); err != nil {
+		t.Fatal(err)
+	}
+
+	db := NewDB(dbPath)
+	db.MonitorInterval = 50 * time.Millisecond
+	db.MinCheckpointPageN = 10
+	db.ShutdownSyncTimeout = 5 * time.Second
+	db.ShutdownSyncInterval = 10 * time.Millisecond
+	db.Replica = NewReplicaWithClient(db, client)
+	db.Replica.SyncInterval = 50 * time.Millisecond
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+
+	writerCtx, stopWriter := context.WithCancel(ctx)
+	var written atomic.Int64
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for writerCtx.Err() == nil {
+			if _, err := sqldb.ExecContext(writerCtx, `INSERT INTO t (v) VALUES ('row')`); err == nil {
+				written.Add(1)
+			}
+		}
+	})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for written.Load() < 50 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	minExpected := written.Load()
+	if minExpected == 0 {
+		stopWriter()
+		wg.Wait()
+		t.Fatal("writer made no progress")
+	}
+
+	if err := db.Close(ctx); err != nil {
+		stopWriter()
+		wg.Wait()
+		t.Fatalf("Close failed under concurrent writes: %v", err)
+	}
+	stopWriter()
+	wg.Wait()
+
+	restoredPath := filepath.Join(t.TempDir(), "restored.db")
+	opt := NewRestoreOptions()
+	opt.OutputPath = restoredPath
+	r := NewReplicaWithClient(nil, client)
+	if err := r.Restore(ctx, opt); err != nil {
+		t.Fatalf("Restore failed: %v", err)
+	}
+	restoredDB, err := sql.Open("sqlite", restoredPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restoredDB.Close()
+
+	var integrity string
+	if err := restoredDB.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil {
+		t.Fatal(err)
+	}
+	if integrity != "ok" {
+		t.Fatalf("integrity_check=%q, want ok", integrity)
+	}
+	var count int
+	if err := restoredDB.QueryRow(`SELECT COUNT(*) FROM t`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if int64(count) < minExpected {
+		t.Fatalf("restored rows=%d, want >= %d", count, minExpected)
 	}
 }

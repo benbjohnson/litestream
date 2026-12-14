@@ -12,7 +12,11 @@ import (
 	"os"
 	"sync"
 	"time"
+
+	"github.com/superfly/ltx"
 )
+
+const monitorWriteTimeout = 2 * time.Second
 
 // SocketConfig configures the Unix socket for control commands.
 type SocketConfig struct {
@@ -33,6 +37,9 @@ func DefaultSocketConfig() SocketConfig {
 // Server manages runtime control via Unix socket using HTTP.
 type Server struct {
 	store *Store
+
+	// StatusMonitor handles replication status streaming.
+	StatusMonitor *StatusMonitor
 
 	// SocketPath is the path to the Unix socket.
 	SocketPath string
@@ -64,11 +71,12 @@ type Server struct {
 func NewServer(store *Store) *Server {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		store:       store,
-		SocketPerms: 0600,
-		ctx:         ctx,
-		cancel:      cancel,
-		logger:      slog.Default().With(LogKeySystem, LogSystemServer),
+		store:         store,
+		StatusMonitor: NewStatusMonitor(store),
+		SocketPerms:   0600,
+		ctx:           ctx,
+		cancel:        cancel,
+		logger:        slog.Default().With(LogKeySystem, LogSystemServer),
 	}
 
 	mux := http.NewServeMux()
@@ -80,6 +88,7 @@ func NewServer(store *Store) *Server {
 	mux.HandleFunc("POST /sync", s.handleSync)
 	mux.HandleFunc("GET /list", s.handleList)
 	mux.HandleFunc("GET /info", s.handleInfo)
+	mux.HandleFunc("GET /monitor", s.handleMonitor)
 	mux.HandleFunc("GET /debug/sync-status", s.handleSyncStatus)
 
 	// pprof endpoints
@@ -95,6 +104,17 @@ func NewServer(store *Store) *Server {
 	}
 
 	return s
+}
+
+// AttachDB wires replication status notifications for db.
+// Must be called before db is opened to avoid racing with replica startup.
+func (s *Server) AttachDB(db *DB) {
+	if db == nil || db.Replica == nil || s.StatusMonitor == nil {
+		return
+	}
+	db.Replica.AfterSync = func(pos ltx.Pos) {
+		s.StatusMonitor.NotifySync(db, pos)
+	}
 }
 
 // Start begins listening for control connections.
@@ -342,6 +362,84 @@ func (s *Server) handleSyncStatus(w http.ResponseWriter, r *http.Request) {
 		diagnostics = append(diagnostics, db.SyncDiagnostic())
 	}
 	writeJSON(w, http.StatusOK, SyncDiagnosticsResponse{Databases: diagnostics})
+}
+
+func (s *Server) handleMonitor(w http.ResponseWriter, r *http.Request) {
+	if _, ok := w.(http.Flusher); !ok {
+		writeJSONError(w, http.StatusInternalServerError, "streaming not supported", nil)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.Header().Set("Cache-Control", "no-cache")
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	stop := context.AfterFunc(s.ctx, cancel)
+	defer stop()
+
+	rc := http.NewResponseController(w)
+	enc := json.NewEncoder(w)
+
+	writeEvent := func(event *StatusEvent) error {
+		_ = rc.SetWriteDeadline(time.Now().Add(monitorWriteTimeout))
+		if err := enc.Encode(event); err != nil {
+			return err
+		}
+		return rc.Flush()
+	}
+
+	// Subscribe before getting full status to avoid missing events.
+	sub := s.StatusMonitor.Subscribe()
+	defer s.StatusMonitor.Unsubscribe(sub)
+
+	// Send initial full status - one event per database.
+	statuses, bounds := s.StatusMonitor.getFullStatusWithBounds()
+	for i := range statuses {
+		if ctx.Err() != nil {
+			return
+		}
+		event := &StatusEvent{
+			Type:      "full",
+			Timestamp: time.Now(),
+			Database:  &statuses[i],
+		}
+		_ = rc.SetWriteDeadline(time.Now().Add(monitorWriteTimeout))
+		if err := enc.Encode(event); err != nil {
+			return
+		}
+	}
+	_ = rc.SetWriteDeadline(time.Now().Add(monitorWriteTimeout))
+	if err := rc.Flush(); err != nil {
+		return
+	}
+
+	// Stream events until client disconnects or server shuts down.
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case event, ok := <-sub.C:
+			if !ok {
+				if sub.Overflowed() {
+					_ = writeEvent(&StatusEvent{
+						Type:      "overflow",
+						Timestamp: time.Now(),
+						Error:     "monitor event queue overflowed; resubscribe required",
+					})
+				}
+				return
+			}
+			if event.db != nil {
+				if bound, exists := bounds[event.db]; exists && event.seq <= bound.seq && event.txid <= bound.txid {
+					continue
+				}
+			}
+			if err := writeEvent(event); err != nil {
+				return
+			}
+		}
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -618,6 +716,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	replica := NewReplica(db)
 	replica.Client = client
 	db.Replica = replica
+	s.AttachDB(db)
 
 	// Register database with store (this also opens the database).
 	if err := s.store.RegisterDB(db); err != nil {

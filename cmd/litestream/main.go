@@ -148,6 +148,8 @@ func (m *Main) Run(ctx context.Context, args []string) (err error) {
 	case cmd == "replicate":
 		return m.runReplicate(ctx, args)
 
+	case cmd == "monitor":
+		return (&MonitorCommand{}).Run(ctx, args)
 	case cmd == "start":
 		return (&StartCommand{}).Run(ctx, args)
 	case cmd == "stop":
@@ -226,6 +228,7 @@ The commands are:
 	list         list all managed databases
 	ltx          list available LTX files for a database
 	mcp          runs a standalone MCP server (stdio or HTTP)
+	monitor      stream replication status in real-time
 	register     register a database for replication
 	replicate    runs a server to replicate databases
 	reset        reset local state for a database
@@ -290,6 +293,7 @@ type Config struct {
 	MCPAuthToken                  string `yaml:"mcp-auth-token"`
 	MCPAllowUnauthenticatedRemote bool   `yaml:"mcp-allow-unauthenticated-remote"`
 	MCPAllowedRestoreDir          string `yaml:"mcp-allowed-restore-dir"`
+	MCPAllowDaemonMutations       bool   `yaml:"mcp-allow-daemon-mutations"`
 
 	// Shutdown sync retry settings
 	ShutdownTimeout      time.Duration  `yaml:"-"`
@@ -2081,6 +2085,9 @@ func newWebDAVReplicaClientFromConfig(c *ReplicaConfig, _ *litestream.Replica) (
 	client.Username = username
 	client.Password = password
 	client.Path = path
+	if c.Timeout != nil {
+		client.Timeout = *c.Timeout
+	}
 
 	return client, nil
 }

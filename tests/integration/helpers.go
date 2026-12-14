@@ -284,6 +284,7 @@ func (db *TestDB) StartLitestream() error {
 		logFile.Close()
 		return fmt.Errorf("start litestream: %w", err)
 	}
+	_ = logFile.Close()
 
 	db.LitestreamCmd = cmd
 	db.LitestreamPID = cmd.Process.Pid
@@ -291,7 +292,6 @@ func (db *TestDB) StartLitestream() error {
 	time.Sleep(2 * time.Second)
 
 	if cmd.ProcessState != nil && cmd.ProcessState.Exited() {
-		logFile.Close()
 		return fmt.Errorf("litestream exited immediately")
 	}
 
@@ -317,6 +317,7 @@ func (db *TestDB) StartLitestreamWithConfig(configPath string) error {
 		logFile.Close()
 		return fmt.Errorf("start litestream: %w", err)
 	}
+	_ = logFile.Close()
 
 	db.LitestreamCmd = cmd
 	db.LitestreamPID = cmd.Process.Pid
@@ -460,12 +461,7 @@ func (db *TestDB) GetDatabaseSize() (int64, error) {
 }
 
 func (db *TestDB) GetReplicaFileCount() (int, error) {
-	ltxPath := filepath.Join(db.ReplicaPath, "ltx", "0")
-	files, err := filepath.Glob(filepath.Join(ltxPath, "*.ltx"))
-	if err != nil {
-		return 0, err
-	}
-	return len(files), nil
+	return len(ltxFilesAllLevels(db.ReplicaPath)), nil
 }
 
 func (db *TestDB) WaitForReplicaFiles(minFiles int, timeout time.Duration) (int, error) {
@@ -491,6 +487,40 @@ func (db *TestDB) GetLitestreamLog() (string, error) {
 		return "", err
 	}
 	return string(content), nil
+}
+
+func (db *TestDB) PreserveLitestreamLog(name string) (string, error) {
+	srcPath := filepath.Join(db.TempDir, "litestream.log")
+	data, err := os.ReadFile(srcPath)
+	if err != nil {
+		return "", err
+	}
+	dstPath := filepath.Join(db.TempDir, name)
+	if err := os.WriteFile(dstPath, data, 0600); err != nil {
+		return "", err
+	}
+	return dstPath, nil
+}
+
+func (db *TestDB) LitestreamLogTail(maxLines int) string {
+	if maxLines <= 0 {
+		return ""
+	}
+	content, err := db.GetLitestreamLog()
+	if err != nil {
+		return ""
+	}
+	rawLines := strings.Split(strings.TrimRight(content, "\r\n"), "\n")
+	var lines []string
+	for _, line := range rawLines {
+		if strings.TrimSpace(line) != "" {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) > maxLines {
+		lines = lines[len(lines)-maxLines:]
+	}
+	return strings.Join(lines, "\n")
 }
 
 func (db *TestDB) CheckForErrors() ([]string, error) {
@@ -544,12 +574,30 @@ func (db *TestDB) WaitForSnapshots(timeout time.Duration) error {
 	}
 }
 
+// countLTXFiles counts .ltx files directly within a single level directory
+// (e.g. <db>/ltx/0). Callers that need to distinguish levels -- such as
+// asserting a base snapshot at ltx/9 separately from an increment at ltx/0 --
+// rely on this per-directory precision.
 func countLTXFiles(dir string) int {
 	matches, err := filepath.Glob(filepath.Join(dir, "*.ltx"))
 	if err != nil {
 		return 0
 	}
 	return len(matches)
+}
+
+// ltxFilesAllLevels returns the .ltx files under a database's replica directory
+// across every compaction level (dbReplicaDir/ltx/*/*.ltx). A database's initial
+// state is captured as a base snapshot uploaded directly to the snapshot level
+// (ltx/9); only later increments appear at ltx/0 and compactions at ltx/1+. Use
+// this whenever the question is merely "has this database been replicated at
+// all", independent of level.
+func ltxFilesAllLevels(dbReplicaDir string) []string {
+	matches, err := filepath.Glob(filepath.Join(dbReplicaDir, "ltx", "*", "*.ltx"))
+	if err != nil {
+		return nil
+	}
+	return matches
 }
 
 func GetTestDuration(t *testing.T, defaultDuration time.Duration) time.Duration {

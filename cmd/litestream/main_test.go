@@ -26,6 +26,7 @@ import (
 	"github.com/benbjohnson/litestream/nats"
 	"github.com/benbjohnson/litestream/s3"
 	"github.com/benbjohnson/litestream/sftp"
+	"github.com/benbjohnson/litestream/webdav"
 )
 
 func TestMain_RunHelp(t *testing.T) {
@@ -755,6 +756,33 @@ func TestNewGSReplicaFromConfig(t *testing.T) {
 		t.Fatalf("Bucket=%s, want %s", got, want)
 	} else if got, want := client.Path, "bar"; got != want {
 		t.Fatalf("Path=%s, want %s", got, want)
+	}
+}
+
+func TestNewWebDAVReplicaFromConfig_Timeout(t *testing.T) {
+	config, err := main.ParseConfig(strings.NewReader(`
+dbs:
+  - path: /tmp/db
+    replica:
+      url: webdavs://example.com/db
+      timeout: 5m
+  - path: /tmp/db-default
+    replica:
+      url: webdavs://example.com/db-default
+`), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for i, want := range []time.Duration{5 * time.Minute, webdav.DefaultTimeout} {
+		r, err := main.NewReplicaFromConfig(config.DBs[i].Replica, nil)
+		if err != nil {
+			t.Fatal(err)
+		} else if client, ok := r.Client.(*webdav.ReplicaClient); !ok {
+			t.Fatal("unexpected replica type")
+		} else if got := client.Timeout; got != want {
+			t.Errorf("dbs[%d]: Timeout=%s, want %s", i, got, want)
+		}
 	}
 }
 
@@ -4258,6 +4286,12 @@ dbs:
       - type: s3
         bucket: my-bucket-3
         # Should inherit all other global settings
+
+  # Database 4: URL region is overridden by inherited global region
+  - path: /tmp/db4.sqlite
+    replica:
+      type: s3
+      url: s3://my-bucket-4?region=eu-west-1
 `[1:]), 0666); err != nil {
 			t.Fatal(err)
 		}
@@ -4371,6 +4405,22 @@ dbs:
 		}
 		if got, want := replica3.Bucket, "my-bucket-3"; got != want {
 			t.Errorf("replica3.Bucket=%v, want %v", got, want)
+		}
+
+		// Test Database 4: Inherited global YAML region overrides URL ?region=
+		db4 := config.DBs[3]
+		if db4.Replica == nil {
+			t.Fatal("db4.Replica is nil")
+		}
+		client4, err := main.NewS3ReplicaClientFromConfig(db4.Replica, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := client4.Region, "us-west-2"; got != want {
+			t.Errorf("client4.Region=%v, want %v from global config", got, want)
+		}
+		if got, want := client4.Bucket, "my-bucket-4"; got != want {
+			t.Errorf("client4.Bucket=%v, want %v", got, want)
 		}
 	})
 
