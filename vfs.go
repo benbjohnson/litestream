@@ -612,6 +612,7 @@ type VFSFile struct {
 	index               map[uint32]ltx.PageIndexElem
 	pending             map[uint32]ltx.PageIndexElem
 	pendingReplace      bool
+	pendingCommit       uint32
 	pendingShrinkCommit uint32
 	cache               *lru.Cache[uint32, []byte] // LRU cache for page data
 	targetTime          *time.Time                 // Target view time; nil means latest
@@ -1039,6 +1040,21 @@ func (h *Hydrator) ApplyLTX(ctx context.Context, info *ltx.FileInfo) (err error)
 	if err := dec.Close(); err != nil {
 		h.tainted.Store(true)
 		return fmt.Errorf("verify ltx file: %w", err)
+	}
+
+	if commit := dec.Header().Commit; commit > 0 {
+		targetSize := int64(commit) * int64(h.pageSize)
+		fi, err := h.file.Stat()
+		if err != nil {
+			h.tainted.Store(true)
+			return fmt.Errorf("stat hydration file: %w", err)
+		}
+		if fi.Size() > targetSize {
+			if err := h.file.Truncate(targetSize); err != nil {
+				h.tainted.Store(true)
+				return fmt.Errorf("truncate hydration file: %w", err)
+			}
+		}
 	}
 
 	return nil
@@ -1688,7 +1704,7 @@ func (f *VFSFile) ResetTime(ctx context.Context) error {
 
 // rebuildIndex constructs a fresh page index and swaps it into the VFSFile.
 func (f *VFSFile) rebuildIndex(ctx context.Context, infos []*ltx.FileInfo, target *time.Time) error {
-	index, err := f.buildIndexMap(ctx, infos)
+	index, commit, err := f.buildIndexMap(ctx, infos)
 	if err != nil {
 		return err
 	}
@@ -1709,8 +1725,11 @@ func (f *VFSFile) rebuildIndex(ctx context.Context, infos []*ltx.FileInfo, targe
 	defer f.mu.Unlock()
 	f.hydrationReady = false
 	f.index = index
+	f.commit = commit
+	f.remoteCommit = commit
 	f.pending = make(map[uint32]ltx.PageIndexElem)
 	f.pendingReplace = false
+	f.pendingCommit = 0
 	f.pendingShrinkCommit = 0
 	f.pos = pos
 	f.maxTXID1 = maxTXID1
@@ -1762,8 +1781,9 @@ func mergePageIndexes(dst, baseline, src, applied map[uint32]ltx.PageIndexElem) 
 	}
 }
 
-// buildIndexMap constructs a lookup of pgno to LTX file offsets.
-func (f *VFSFile) buildIndexMap(ctx context.Context, infos []*ltx.FileInfo) (map[uint32]ltx.PageIndexElem, error) {
+// buildIndexMap constructs a lookup of pgno to LTX file offsets and returns
+// the committed page count of the final LTX file.
+func (f *VFSFile) buildIndexMap(ctx context.Context, infos []*ltx.FileInfo) (map[uint32]ltx.PageIndexElem, uint32, error) {
 	index := make(map[uint32]ltx.PageIndexElem)
 	var commit uint32
 	for _, info := range infos {
@@ -1772,7 +1792,16 @@ func (f *VFSFile) buildIndexMap(ctx context.Context, infos []*ltx.FileInfo) (map
 		// Read page index.
 		idx, err := FetchPageIndex(ctx, f.client, info)
 		if err != nil {
-			return nil, fmt.Errorf("fetch page index: %w", err)
+			return nil, 0, fmt.Errorf("fetch page index: %w", err)
+		}
+
+		hdr, err := FetchLTXHeader(ctx, f.client, info)
+		if err != nil {
+			return nil, 0, fmt.Errorf("fetch header: %w", err)
+		}
+
+		if hdr.Commit < commit {
+			prunePageIndex(index, hdr.Commit)
 		}
 
 		// Replace pages in overall index with new pages.
@@ -1780,19 +1809,10 @@ func (f *VFSFile) buildIndexMap(ctx context.Context, infos []*ltx.FileInfo) (map
 			f.logger.Debug("adding page index", "page", k, "elem", v)
 		}
 		mergePageIndexes(index, nil, idx, nil)
-		hdr, err := FetchLTXHeader(ctx, f.client, info)
-		if err != nil {
-			return nil, fmt.Errorf("fetch header: %w", err)
-		}
 		commit = hdr.Commit
 	}
 
-	f.mu.Lock()
-	f.commit = commit
-	f.remoteCommit = commit
-	f.mu.Unlock()
-
-	return index, nil
+	return index, commit, nil
 }
 
 // buildIndex constructs a lookup of pgno to LTX file offsets (legacy wrapper).
@@ -2077,8 +2097,13 @@ func (f *VFSFile) ReadAt(p []byte, off int64) (n int, err error) {
 		timer.Stop()
 	}
 
-	// Add to cache (cache is thread-safe)
-	f.cache.Add(pgno, data)
+	// Only cache if the page index entry is still current (guards against
+	// concurrent shrink/eviction while FetchPage was in flight).
+	f.mu.Lock()
+	if cur, ok := f.index[pgno]; ok && cur == elem {
+		f.cache.Add(pgno, data)
+	}
+	f.mu.Unlock()
 
 	n = copy(p, data[pageOffset:])
 	f.logger.Debug("data read from storage", "page", pgno, "n", n, "data", len(data))
@@ -2135,15 +2160,15 @@ func (f *VFSFile) WriteAt(b []byte, off int64) (n int, err error) {
 	// Apply write to page
 	n = copy(page[pageOffset:], b)
 
-	// Update commit count if this extends the database
-	if pgno > f.commit {
-		f.commit = pgno
-	}
-
 	// Write to buffer for durability (this updates f.dirty with the offset)
 	if err := f.writeToBuffer(pgno, page); err != nil {
 		f.logger.Error("failed to write to buffer", "error", err)
 		return 0, fmt.Errorf("write to buffer: %w", err)
+	}
+
+	// Update commit count only after buffer write succeeds
+	if pgno > f.commit {
+		f.commit = pgno
 	}
 
 	f.logger.Debug("wrote to dirty page", "pgno", pgno, "offset", pageOffset, "len", n, "commit", f.commit)
@@ -2204,6 +2229,17 @@ func (f *VFSFile) Truncate(size int64) error {
 	for pgno := range f.dirty {
 		if pgno > newCommit {
 			delete(f.dirty, pgno)
+		}
+	}
+	if newCommit < f.commit {
+		prunePageIndexAndCache(f.index, f.cache, newCommit)
+		for pgno, elem := range f.pending {
+			if pgno > newCommit && elem.MaxTXID <= f.expectedTXID {
+				delete(f.pending, pgno)
+			}
+		}
+		if f.pos.TXID <= f.expectedTXID && f.pendingCommit > newCommit {
+			f.pendingCommit = newCommit
 		}
 	}
 
@@ -2683,19 +2719,18 @@ func (f *VFSFile) initWriteBufferWithLock() error {
 // Otherwise, it appends to the end of the file.
 // Must be called with f.mu held.
 func (f *VFSFile) writeToBuffer(pgno uint32, data []byte) error {
-	var writeOffset int64
-	if existingOff, ok := f.dirty[pgno]; ok {
-		// Page already exists - overwrite at same offset
-		writeOffset = existingOff
-	} else {
-		// New page - append to end of file
+	writeOffset, exists := f.dirty[pgno]
+	if !exists {
 		writeOffset = f.bufferNextOff
-		f.bufferNextOff += int64(len(data))
 	}
 
 	// Write page data (no header, just raw page data)
 	if _, err := f.bufferFile.WriteAt(data, writeOffset); err != nil {
 		return fmt.Errorf("write page to buffer: %w", err)
+	}
+
+	if !exists {
+		f.bufferNextOff += int64(len(data))
 	}
 
 	// Update dirty map with offset
@@ -2724,16 +2759,7 @@ func (f *VFSFile) FileSize() (size int64, err error) {
 	}
 
 	f.mu.Lock()
-	for pgno := range f.index {
-		if v := int64(pgno) * int64(pageSize); v > size {
-			size = v
-		}
-	}
-	for pgno := range f.pending {
-		if v := int64(pgno) * int64(pageSize); v > size {
-			size = v
-		}
-	}
+	size = int64(f.commit) * int64(pageSize)
 	// Include dirty pages in size calculation
 	for pgno := range f.dirty {
 		if v := int64(pgno) * int64(pageSize); v > size {
@@ -2837,6 +2863,12 @@ func (f *VFSFile) Unlock(elock sqlite3vfs.LockType) error {
 	}
 
 	// Copy pending index to main index and invalidate affected pages in cache.
+	if f.pendingCommit > 0 {
+		if len(f.dirty) == 0 {
+			f.commit = f.pendingCommit
+		}
+		f.pendingCommit = 0
+	}
 	if f.pendingReplace {
 		// Replace entire index
 		count := len(f.index)
@@ -3205,10 +3237,16 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 		if len(level0.shrinks) > 0 {
 			pruneInvalidatedByShrinks(level1.index, level0.shrinks)
 		}
+		if level1.maxTXID < level0.maxTXID && newCommit > 0 {
+			prunePageIndex(level1.index, newCommit)
+		}
 		mergePageIndexes(combined, nil, level1.index, nil)
 		if level1.maxTXID >= level0.maxTXID && (level1.shrinkCommit > 0 || level1.commit > newCommit) {
 			newCommit = level1.commit
 		}
+	}
+	if newCommit > 0 {
+		prunePageIndex(combined, newCommit)
 	}
 
 	// Send updates to a pending list if there are active readers.
@@ -3226,6 +3264,14 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 		return nil
 	}
 
+	newTXID := max(level0.maxTXID, level1.maxTXID)
+	advanced := newTXID > pos.TXID
+
+	// Preserve an unsynced local truncation against older L1 repoints.
+	if f.writeEnabled && !advanced && f.commit < newCommit {
+		prunePageIndex(combined, f.commit)
+	}
+
 	// Apply updates and invalidate cache entries for updated pages
 	invalidateN := 0
 	target := f.index
@@ -3233,10 +3279,13 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 	targetIsMain := true
 	if f.lockType >= sqlite3vfs.LockShared {
 		target = f.pending
-		baseline = f.index
+		if !f.pendingReplace {
+			baseline = f.index
+		}
 		targetIsMain = false
 	} else {
 		f.pendingReplace = false
+		f.pendingCommit = 0
 		f.pendingShrinkCommit = 0
 	}
 	if replaceIndex {
@@ -3246,6 +3295,7 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 			baseline = nil
 			targetIsMain = true
 			f.pendingReplace = false
+			f.pendingCommit = 0
 			f.pendingShrinkCommit = 0
 		} else {
 			f.pending = make(map[uint32]ltx.PageIndexElem)
@@ -3284,10 +3334,14 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 		f.logger.Debug("cache invalidated pages due to new ltx files", "count", invalidateN)
 	}
 
-	f.pos.TXID = max(level0.maxTXID, level1.maxTXID)
-	if f.pos.TXID > pos.TXID && (replaceIndex || shrinkCommit > 0 || len(combined) > 0) {
-		if replaceIndex || shrinkCommit > 0 || newCommit > f.commit {
-			f.commit = newCommit
+	f.pos.TXID = newTXID
+	if advanced && (replaceIndex || shrinkCommit > 0 || len(combined) > 0) {
+		if targetIsMain {
+			if len(f.dirty) == 0 && (replaceIndex || shrinkCommit > 0 || newCommit > f.commit) {
+				f.commit = newCommit
+			}
+		} else {
+			f.pendingCommit = newCommit
 		}
 		f.remoteCommit = newCommit
 	}
@@ -3463,6 +3517,9 @@ func (f *VFSFile) pollLevel(ctx context.Context, level int, prevMaxTXID ltx.TXID
 				idx, err := FetchPageIndex(ctx, f.client, info)
 				if err != nil {
 					return nil, applied, fmt.Errorf("fetch page index: %w", err)
+				}
+				if result.commit > 0 {
+					prunePageIndex(idx, result.commit)
 				}
 				mergePageIndexes(result.index, nil, idx, nil)
 				infoCopy := *info
