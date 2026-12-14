@@ -44,6 +44,10 @@ func TestDoctorCommand_FixPreservesGroupOwnership(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte(origYAML), 0o640); err != nil {
 		t.Fatal(err)
 	}
+	// Explicitly chmod so the 0640 mode assertion holds even under umask 077.
+	if err := os.Chmod(cfgPath, 0o640); err != nil {
+		t.Fatal(err)
+	}
 
 	origInfo, err := os.Lstat(cfgPath)
 	if err != nil {
@@ -90,6 +94,10 @@ func TestDoctorCommand_ConcurrentOwnershipChangeAbortsFix(t *testing.T) {
 	cfgPath := filepath.Join(dir, "litestream.yml")
 	origYAML := "dbs:\n  - path: /tmp/app.db\n    replica:\n      url: s3://dr-bucket/app\n"
 	if err := os.WriteFile(cfgPath, []byte(origYAML), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	// Explicitly chmod so the 0640 mode assertion holds even under umask 077.
+	if err := os.Chmod(cfgPath, 0o640); err != nil {
 		t.Fatal(err)
 	}
 	origInfo, err := os.Lstat(cfgPath)

@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"text/tabwriter"
+	"unicode/utf8"
 
 	"go.yaml.in/yaml/v3"
 	yamlv2 "gopkg.in/yaml.v2"
@@ -391,6 +392,9 @@ func diagnoseS3Replica(
 		if checkS3 {
 			finding.Message = appendDoctorNote(finding.Message, "live S3 lookup skipped for S3 Express directory bucket")
 		}
+		if finding.Status == "warn" {
+			finding.Suggestion = "set 'region:' explicitly on the replica"
+		}
 		return finding, nil
 	}
 
@@ -434,6 +438,9 @@ func diagnoseS3ARNBucket(
 		// made-up region or claim live verification.
 		if checkS3 {
 			finding.Message = appendDoctorNote(finding.Message, "live S3 lookup skipped for regionless S3 ARN (MRAP)")
+		}
+		if finding.Status == "warn" {
+			finding.Suggestion = "set 'region:' explicitly on the replica"
 		}
 		return finding, nil
 	}
@@ -679,11 +686,30 @@ func detectLineEnding(raw []byte) string {
 	return "\n"
 }
 
+var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
+
 func lineColOffset(raw []byte, lineStarts []int, line, col int) (int, error) {
 	if line < 1 || line > len(lineStarts) || col < 1 {
 		return 0, fmt.Errorf("YAML position %d:%d out of range", line, col)
 	}
-	off := lineStarts[line-1] + (col - 1)
+	off := lineStarts[line-1]
+	if line == 1 && bytes.HasPrefix(raw, utf8BOM) {
+		off += len(utf8BOM)
+	}
+	lineEnd := len(raw)
+	if line < len(lineStarts) {
+		lineEnd = lineStarts[line]
+	}
+	for range col - 1 {
+		if off >= lineEnd || raw[off] == '\n' {
+			return 0, fmt.Errorf("YAML position %d:%d exceeds line length", line, col)
+		}
+		_, size := utf8.DecodeRune(raw[off:lineEnd])
+		if size <= 0 {
+			return 0, fmt.Errorf("YAML position %d:%d invalid UTF-8", line, col)
+		}
+		off += size
+	}
 	if off < 0 || off > len(raw) {
 		return 0, fmt.Errorf("YAML offset %d out of range", off)
 	}
@@ -814,133 +840,30 @@ func planFlowMappingInsertEdit(raw []byte, lineStarts []int, mapping *yaml.Node,
 		return byteSpanEdit{}, fmt.Errorf("expected '{' at flow replica mapping")
 	}
 
-	depth := 0
-	inSingle := false
-	inDouble := false
-	closeOff := -1
-	for i := openOff; i < len(raw); i++ {
-		b := raw[i]
-		if inSingle {
-			if b == '\'' {
-				if i+1 < len(raw) && raw[i+1] == '\'' {
-					i++
-					continue
-				}
-				inSingle = false
-			}
-			continue
-		}
-		if inDouble {
-			if b == '\\' {
-				i++
-				continue
-			}
-			if b == '"' {
-				inDouble = false
-			}
-			continue
-		}
-		switch b {
-		case '\'':
-			inSingle = true
-		case '"':
-			inDouble = true
-		case '#':
-			if i == openOff || raw[i-1] == ' ' || raw[i-1] == '\t' || raw[i-1] == '\n' {
-				for i < len(raw) && raw[i] != '\n' {
-					i++
-				}
-			}
-		case '{':
-			depth++
-		case '}':
-			depth--
-			if depth == 0 {
-				closeOff = i
-			}
-		}
-		if closeOff >= 0 {
-			break
-		}
+	insertAt := openOff + 1
+	insertion := "region: " + value
+	if len(mapping.Content) > 0 {
+		insertion += ", "
 	}
-	if closeOff < 0 {
-		return byteSpanEdit{}, fmt.Errorf("unterminated flow replica mapping")
-	}
-
-	// Trim whitespace immediately before '}' to see whether the mapping is empty
-	// or already ends with a trailing comma.
-	prev := closeOff - 1
-	for prev > openOff && (raw[prev] == ' ' || raw[prev] == '\t' || raw[prev] == '\r' || raw[prev] == '\n') {
-		prev--
-	}
-
-	var insertion string
-	switch {
-	case len(mapping.Content) == 0 || prev == openOff:
-		insertion = "region: " + value
-	case raw[prev] == ',':
-		insertion = " region: " + value
-	default:
-		insertion = ", region: " + value
-	}
-	return byteSpanEdit{start: closeOff, end: closeOff, replacement: insertion}, nil
+	return byteSpanEdit{start: insertAt, end: insertAt, replacement: insertion}, nil
 }
 
 func planBlockMappingInsertEdit(raw []byte, lineStarts []int, eol string, mapping *yaml.Node, value string) (byteSpanEdit, error) {
 	if len(mapping.Content) == 0 {
 		return byteSpanEdit{}, fmt.Errorf("cannot insert region into empty block replica mapping")
 	}
-	indentCount := mapping.Content[0].Column - 1
+	firstKey := mapping.Content[0]
+	indentCount := firstKey.Column - 1
 	if indentCount < 0 {
 		return byteSpanEdit{}, fmt.Errorf("invalid replica indentation")
 	}
+	firstKeyOff, err := lineColOffset(raw, lineStarts, firstKey.Line, firstKey.Column)
+	if err != nil {
+		return byteSpanEdit{}, err
+	}
 	indent := strings.Repeat(" ", indentCount)
-
-	lastLine := maxNodeLine(mapping)
-	if lastLine < 1 || lastLine > len(lineStarts) {
-		return byteSpanEdit{}, fmt.Errorf("replica line %d out of range", lastLine)
-	}
-
-	// Find end of lastLine (including its line terminator if present).
-	lineEnd := len(raw)
-	if lastLine < len(lineStarts) {
-		lineEnd = lineStarts[lastLine]
-	}
-
-	var insertion string
-	if lineEnd == len(raw) && (len(raw) == 0 || raw[len(raw)-1] != '\n') {
-		insertion = eol + indent + "region: " + value + eol
-	} else {
-		insertion = indent + "region: " + value + eol
-	}
-	return byteSpanEdit{start: lineEnd, end: lineEnd, replacement: insertion}, nil
-}
-
-func maxNodeLine(n *yaml.Node) int {
-	if n == nil {
-		return 0
-	}
-	maxLine := n.Line
-	if n.Kind == yaml.ScalarNode && n.Value != "" {
-		if nl := strings.Count(n.Value, "\n"); nl > 0 {
-			// Multiline quoted/block scalars span additional lines.
-			if n.Style&(yaml.LiteralStyle|yaml.FoldedStyle) != 0 {
-				// Block scalar header is on n.Line; content starts on n.Line+1.
-				lines := strings.Count(strings.TrimRight(n.Value, "\n"), "\n") + 1
-				if n.Line+lines > maxLine {
-					maxLine = n.Line + lines
-				}
-			} else if n.Line+nl > maxLine {
-				maxLine = n.Line + nl
-			}
-		}
-	}
-	for _, child := range n.Content {
-		if cl := maxNodeLine(child); cl > maxLine {
-			maxLine = cl
-		}
-	}
-	return maxLine
+	insertion := "region: " + value + eol + indent
+	return byteSpanEdit{start: firstKeyOff, end: firstKeyOff, replacement: insertion}, nil
 }
 
 func applyByteSpanEdits(raw []byte, edits []byteSpanEdit) ([]byte, error) {

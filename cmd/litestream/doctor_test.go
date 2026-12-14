@@ -478,9 +478,13 @@ dbs:
 		if err := os.WriteFile(cfgPath, []byte(origYAML), 0o640); err != nil {
 			t.Fatal(err)
 		}
+		if err := os.Chmod(cfgPath, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(cfgPath, 0o600) })
 
 		server := newMockLocationServer(t, func() {
-			_ = os.Chmod(cfgPath, 0o600)
+			_ = os.Chmod(cfgPath, 0o400)
 		})
 		defer server.Close()
 		t.Setenv("AWS_ENDPOINT_URL_S3", server.URL)
@@ -494,8 +498,8 @@ dbs:
 		if err != nil {
 			t.Fatal(err)
 		}
-		if info.Mode().Perm() != 0o600 {
-			t.Errorf("mode = %o, want 0600 preserved", info.Mode().Perm())
+		if info.Mode().Perm()&0o200 != 0 {
+			t.Errorf("mode = %o, want read-only mode preserved", info.Mode().Perm())
 		}
 	})
 }
@@ -976,6 +980,10 @@ dbs:
 		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o640); err != nil {
 			t.Fatal(err)
 		}
+		origInfo, err := os.Lstat(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
 
 		var stdout, stderr bytes.Buffer
 		cmd := &DoctorCommand{stdout: &stdout, stderr: &stderr}
@@ -991,8 +999,8 @@ dbs:
 		if err != nil {
 			t.Fatal(err)
 		}
-		if firstInfo.Mode().Perm() != 0o640 {
-			t.Errorf("mode = %o, want 0640 preserved", firstInfo.Mode().Perm())
+		if firstInfo.Mode().Perm() != origInfo.Mode().Perm() {
+			t.Errorf("mode = %o, want %o preserved", firstInfo.Mode().Perm(), origInfo.Mode().Perm())
 		}
 		if !strings.Contains(string(firstBytes), "# Legacy plural replicas config") || !strings.Contains(string(firstBytes), "# Block-style legacy replica") {
 			t.Errorf("comments lost:\n%s", string(firstBytes))
@@ -1167,4 +1175,123 @@ dbs:
 			t.Errorf("report.Fixed = true, want false")
 		}
 	})
+}
+
+func TestDoctorCommand_FixYAMLTrickySyntaxEdgeCases(t *testing.T) {
+	dir := isolateAWSEnv(t)
+	t.Setenv("AWS_REGION", "us-east-1")
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		fmt.Fprint(w, `<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">eu-west-1</LocationConstraint>`)
+	}))
+	defer server.Close()
+	t.Setenv("AWS_ENDPOINT_URL_S3", server.URL)
+
+	for _, tc := range []struct {
+		name           string
+		yaml           string
+		wantSubstrings []string
+	}{
+		{
+			name:           "MultibyteFlowInsert",
+			yaml:           "dbs: [{path: /café.db, replica: {url: \"s3://bucket-a/db\"}}]\n",
+			wantSubstrings: []string{"/café.db", `"s3://bucket-a/db"`, "region: eu-west-1"},
+		},
+		{
+			name:           "LeadingBOMAndMultibytePlainRegionReplace",
+			yaml:           "\xef\xbb\xbfdbs: [{path: /café.db, replica: {url: \"s3://bucket-a/café/db\", region: us-east-1}}]\n",
+			wantSubstrings: []string{"\xef\xbb\xbfdbs:", "/café.db", `"s3://bucket-a/café/db"`, "region: eu-west-1"},
+		},
+		{
+			name: "LiteralStripBlockScalar",
+			yaml: `dbs:
+  - path: /a.db
+    replica:
+      url: |-
+        s3://bucket-a/db
+`,
+			wantSubstrings: []string{"url: |-\n        s3://bucket-a/db", "region: eu-west-1"},
+		},
+		{
+			name: "FoldedStripBlockScalarCompactLegacyList",
+			yaml: `dbs:
+  - path: /a.db
+    replicas:
+      - url: >-
+          s3://bucket-a/db
+`,
+			wantSubstrings: []string{"url: >-\n          s3://bucket-a/db", "region: eu-west-1"},
+		},
+		{
+			name: "FlowTrailingCommaHiddenByComment",
+			yaml: `dbs:
+  - path: /a.db
+    replica: {url: "s3://bucket-a/db", # keep
+    }
+`,
+			wantSubstrings: []string{`"s3://bucket-a/db", # keep`, "region: eu-west-1"},
+		},
+		{
+			name:           "FlowPlainURLWithApostrophe",
+			yaml:           "dbs: [{path: /a.db, replica: {url: s3://bucket-a/o'connor}}]\n",
+			wantSubstrings: []string{"s3://bucket-a/o'connor", "region: eu-west-1"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfgPath := filepath.Join(dir, tc.name+".yml")
+			if err := os.WriteFile(cfgPath, []byte(tc.yaml), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			var stdout, stderr bytes.Buffer
+			cmd := &DoctorCommand{stdout: &stdout, stderr: &stderr}
+			if err := cmd.Run(t.Context(), []string{"-config", cfgPath, "-fix", "-json"}); err != nil {
+				t.Fatalf("first Run(-fix): %v\nstdout: %s", err, stdout.String())
+			}
+
+			var firstReport DoctorReport
+			if err := json.Unmarshal(stdout.Bytes(), &firstReport); err != nil {
+				t.Fatalf("unmarshal first report: %v", err)
+			}
+			if !firstReport.Fixed || len(firstReport.Findings) != 1 || !firstReport.Findings[0].Fixed || firstReport.Findings[0].EffectiveRegion != "eu-west-1" {
+				t.Fatalf("unexpected first report: %+v", firstReport)
+			}
+
+			firstBytes, err := os.ReadFile(cfgPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, sub := range tc.wantSubstrings {
+				if !strings.Contains(string(firstBytes), sub) {
+					t.Errorf("updated config missing %q:\n%s", sub, string(firstBytes))
+				}
+			}
+
+			// Second -fix must be idempotent and leave file untouched.
+			firstInfo, err := os.Lstat(cfgPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stdout.Reset()
+			stderr.Reset()
+			if err := cmd.Run(t.Context(), []string{"-config", cfgPath, "-fix", "-json"}); err != nil {
+				t.Fatalf("second Run(-fix): %v\nstdout: %s", err, stdout.String())
+			}
+			var secondReport DoctorReport
+			if err := json.Unmarshal(stdout.Bytes(), &secondReport); err != nil {
+				t.Fatal(err)
+			}
+			if secondReport.Fixed {
+				t.Errorf("second -fix unexpectedly rewrote config: %+v", secondReport)
+			}
+			secondInfo, err := os.Lstat(cfgPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !os.SameFile(firstInfo, secondInfo) {
+				t.Errorf("second -fix replaced file inode")
+			}
+		})
+	}
 }
