@@ -54,8 +54,16 @@ func (c *ReplicaClient) CheckBucketListAccess(ctx context.Context, region string
 	listHTTPClient := *httpClient
 	listHTTPClient.Transport = capture
 
+	selectedRegion := region
+	if selectedRegion == "" {
+		selectedRegion = c.Region
+	}
+
 	configOpts := []func(*config.LoadOptions) error{
 		config.WithRetryer(newTransportRetryer),
+	}
+	if selectedRegion != "" {
+		configOpts = append(configOpts, config.WithRegion(selectedRegion))
 	}
 	if c.AccessKeyID != "" && c.SecretAccessKey != "" {
 		configOpts = append(configOpts, config.WithCredentialsProvider(
@@ -66,17 +74,11 @@ func (c *ReplicaClient) CheckBucketListAccess(ctx context.Context, region string
 	cfg, err := config.LoadDefaultConfig(ctx, configOpts...)
 	if err != nil {
 		return BucketListAccessResult{
-			Region: region,
+			Region: selectedRegion,
 			Err:    fmt.Errorf("s3: cannot load aws config for list access check: %w", err),
 		}
 	}
-
-	switch {
-	case region != "":
-		cfg.Region = region
-	case c.Region != "":
-		cfg.Region = c.Region
-	case cfg.Region == "":
+	if cfg.Region == "" {
 		cfg.Region = DefaultRegion
 	}
 
@@ -114,12 +116,10 @@ func (c *ReplicaClient) CheckBucketListAccess(ctx context.Context, region string
 		res.BucketRegion = capture.region
 	}
 	if err != nil {
-		var apiErr smithy.APIError
-		if errors.As(err, &apiErr) {
+		if apiErr, ok := errors.AsType[smithy.APIError](err); ok {
 			res.ErrorCode = apiErr.ErrorCode()
 		}
-		var respErr *smithyhttp.ResponseError
-		if errors.As(err, &respErr) {
+		if respErr, ok := errors.AsType[*smithyhttp.ResponseError](err); ok {
 			res.HTTPStatus = respErr.HTTPStatusCode()
 		}
 	}
@@ -134,8 +134,7 @@ func IsAccessDeniedError(err error) bool {
 	if err == nil {
 		return false
 	}
-	var apiErr smithy.APIError
-	if errors.As(err, &apiErr) {
+	if apiErr, ok := errors.AsType[smithy.APIError](err); ok {
 		switch apiErr.ErrorCode() {
 		case "AccessDenied", "Forbidden":
 			return true
@@ -143,8 +142,7 @@ func IsAccessDeniedError(err error) bool {
 			return false
 		}
 	}
-	var respErr *smithyhttp.ResponseError
-	if errors.As(err, &respErr) && respErr.HTTPStatusCode() == http.StatusForbidden {
+	if respErr, ok := errors.AsType[*smithyhttp.ResponseError](err); ok && respErr.HTTPStatusCode() == http.StatusForbidden {
 		return true
 	}
 	return false

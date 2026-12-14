@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -263,5 +265,123 @@ func TestIsAccessDeniedError(t *testing.T) {
 				t.Errorf("IsAccessDeniedError(%v) = %v, want %v", err, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestReplicaClient_AssumeRoleUsesSelectedRegionForSTSAndS3(t *testing.T) {
+	isolateS3InspectEnv(t)
+	t.Setenv("AWS_ACCESS_KEY_ID", "")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "")
+	t.Setenv("AWS_REGION", "")
+
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config")
+	credsPath := filepath.Join(dir, "credentials")
+	awsConfig := `[profile base]
+region = us-east-1
+
+[profile role-prod]
+source_profile = base
+role_arn = arn:aws:iam::123456789012:role/litestream-test
+region = us-east-1
+`
+	awsCreds := `[base]
+aws_access_key_id = base-key
+aws_secret_access_key = base-secret
+`
+	if err := os.WriteFile(configPath, []byte(awsConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(credsPath, []byte(awsCreds), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var stsAuths, s3Auths []string
+
+	stsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		mu.Lock()
+		stsAuths = append(stsAuths, auth)
+		mu.Unlock()
+		if !strings.Contains(auth, "/eu-west-1/sts/aws4_request") {
+			w.Header().Set("Content-Type", "text/xml")
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, `<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Code>AccessDenied</Code><Message>STS denied outside eu-west-1</Message></Error></ErrorResponse>`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/xml")
+		fmt.Fprint(w, `<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+  <AssumeRoleResult>
+    <Credentials>
+      <AccessKeyId>ASIAEXAMPLEKEY</AccessKeyId>
+      <SecretAccessKey>assumed-secret</SecretAccessKey>
+      <SessionToken>assumed-token</SessionToken>
+      <Expiration>2099-01-01T00:00:00Z</Expiration>
+    </Credentials>
+  </AssumeRoleResult>
+</AssumeRoleResponse>`)
+	}))
+	defer stsServer.Close()
+
+	s3Server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		mu.Lock()
+		s3Auths = append(s3Auths, auth)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/xml")
+		if r.URL.Query().Has("location") {
+			fmt.Fprint(w, `<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">eu-west-1</LocationConstraint>`)
+			return
+		}
+		fmt.Fprint(w, `<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>role-bucket</Name><KeyCount>0</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>`)
+	}))
+	defer s3Server.Close()
+
+	t.Setenv("AWS_CONFIG_FILE", configPath)
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", credsPath)
+	t.Setenv("AWS_PROFILE", "role-prod")
+	t.Setenv("AWS_ENDPOINT_URL_STS", stsServer.URL)
+	t.Setenv("AWS_ENDPOINT_URL_S3", s3Server.URL)
+
+	client := NewReplicaClient()
+	client.Bucket = "role-bucket"
+	client.Region = "eu-west-1"
+	client.ForcePathStyle = true
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	// Both LookupBucketRegion and CheckBucketListAccess must sign STS and S3 in eu-west-1.
+	gotRegion, err := client.LookupBucketRegion(ctx)
+	if err != nil {
+		t.Fatalf("LookupBucketRegion(): %v", err)
+	}
+	if gotRegion != "eu-west-1" {
+		t.Errorf("LookupBucketRegion() = %q, want eu-west-1", gotRegion)
+	}
+
+	res := client.CheckBucketListAccess(ctx, "eu-west-1")
+	if !res.OK || res.Err != nil {
+		t.Fatalf("CheckBucketListAccess() = %+v, want OK", res)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(stsAuths) < 2 {
+		t.Fatalf("expected at least 2 STS AssumeRole requests, got %d", len(stsAuths))
+	}
+	for i, auth := range stsAuths {
+		if !strings.Contains(auth, "/eu-west-1/sts/aws4_request") {
+			t.Errorf("stsAuths[%d] = %q, want /eu-west-1/sts/aws4_request", i, auth)
+		}
+	}
+	if len(s3Auths) < 2 {
+		t.Fatalf("expected at least 2 S3 requests, got %d", len(s3Auths))
+	}
+	for i, auth := range s3Auths {
+		if !strings.Contains(auth, "/eu-west-1/s3/aws4_request") {
+			t.Errorf("s3Auths[%d] = %q, want /eu-west-1/s3/aws4_request", i, auth)
+		}
 	}
 }

@@ -55,6 +55,15 @@ func (c *ReplicaClient) ResolveSDKRegion(ctx context.Context) (region, source st
 	}
 }
 
+// BucketRegionLookupResult describes the outcome of looking up a bucket's
+// region, including whether GetBucketLocation failed and HeadBucket supplied
+// the region from its X-Amz-Bucket-Region response header.
+type BucketRegionLookupResult struct {
+	Region           string
+	FromHeadFallback bool
+	LocationErr      error
+}
+
 // LookupBucketRegion queries S3 for c.Bucket's region, starting in c.Region or
 // the active AWS SDK region when available (falling back to DefaultRegion only
 // when neither is set) so non-commercial partitions (such as us-gov-* and cn-*)
@@ -64,13 +73,23 @@ func (c *ReplicaClient) ResolveSDKRegion(ctx context.Context) (region, source st
 // An empty location constraint maps to DefaultRegion ("us-east-1") and the
 // legacy "EU" constraint maps to "eu-west-1". Invalid region values are rejected.
 func (c *ReplicaClient) LookupBucketRegion(ctx context.Context) (string, error) {
+	res, err := c.LookupBucketRegionDetail(ctx)
+	if err != nil {
+		return "", err
+	}
+	return res.Region, nil
+}
+
+// LookupBucketRegionDetail is like LookupBucketRegion but also reports whether
+// GetBucketLocation failed and the region was recovered via HeadBucket fallback.
+func (c *ReplicaClient) LookupBucketRegionDetail(ctx context.Context) (BucketRegionLookupResult, error) {
 	if c.Bucket == "" {
-		return "", fmt.Errorf("s3: bucket name is required")
+		return BucketRegionLookupResult{}, fmt.Errorf("s3: bucket name is required")
 	}
 
 	httpClient, err := c.newHTTPClient()
 	if err != nil {
-		return "", err
+		return BucketRegionLookupResult{}, err
 	}
 	if transport, ok := httpClient.Transport.(*http.Transport); ok {
 		defer transport.CloseIdleConnections()
@@ -78,6 +97,9 @@ func (c *ReplicaClient) LookupBucketRegion(ctx context.Context) (string, error) 
 
 	configOpts := []func(*config.LoadOptions) error{
 		config.WithRetryer(newTransportRetryer),
+	}
+	if c.Region != "" {
+		configOpts = append(configOpts, config.WithRegion(c.Region))
 	}
 	if c.AccessKeyID != "" && c.SecretAccessKey != "" {
 		configOpts = append(configOpts, config.WithCredentialsProvider(
@@ -87,11 +109,9 @@ func (c *ReplicaClient) LookupBucketRegion(ctx context.Context) (string, error) 
 
 	cfg, err := config.LoadDefaultConfig(ctx, configOpts...)
 	if err != nil {
-		return "", fmt.Errorf("s3: cannot load aws config for region lookup: %w", err)
+		return BucketRegionLookupResult{}, fmt.Errorf("s3: cannot load aws config for region lookup: %w", err)
 	}
-	if c.Region != "" {
-		cfg.Region = c.Region
-	} else if cfg.Region == "" {
+	if cfg.Region == "" {
 		cfg.Region = DefaultRegion
 	}
 
@@ -118,19 +138,23 @@ func (c *ReplicaClient) LookupBucketRegion(ctx context.Context) (string, error) 
 			region = strings.TrimSpace(string(out.LocationConstraint))
 		}
 		if !isValidRegion(region) {
-			return "", fmt.Errorf("s3: invalid bucket location constraint %q", out.LocationConstraint)
+			return BucketRegionLookupResult{}, fmt.Errorf("s3: invalid bucket location constraint %q", out.LocationConstraint)
 		}
-		return region, nil
+		return BucketRegionLookupResult{Region: region}, nil
 	}
 
 	// Fall back to HeadBucket within the same partition/region and inspect the
 	// X-Amz-Bucket-Region response header (returned by S3 even on 301/403).
 	if ctx.Err() == nil {
 		if region, ok := c.lookupBucketRegionViaHead(ctx, cfg, httpClient); ok {
-			return region, nil
+			return BucketRegionLookupResult{
+				Region:           region,
+				FromHeadFallback: true,
+				LocationErr:      err,
+			}, nil
 		}
 	}
-	return "", err
+	return BucketRegionLookupResult{LocationErr: err}, err
 }
 
 type bucketRegionCaptureTransport struct {
