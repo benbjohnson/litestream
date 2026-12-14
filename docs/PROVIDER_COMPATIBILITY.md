@@ -468,11 +468,22 @@ The aliases below apply to replica URLs used by the VFS and other URL factory ca
 | `sseCustomerKeyMD5` | `sse-customer-key-md5` | SSE-C key MD5 checksum | None |
 | `sseKmsKeyId` | `sse-kms-key-id` | KMS key for encryption | None |
 
-If neither the replica configuration nor its URL supplies a region, a custom
-endpoint defaults to `us-east-1`. For AWS S3, Litestream uses the first available
-region from `AWS_REGION`, `AWS_DEFAULT_REGION`, and the selected AWS profile.
-It calls `GetBucketLocation` only if none is set. An empty bucket location means
-`us-east-1`.
+If neither the replica configuration nor its URL supplies a region, an explicit
+Litestream custom endpoint (`endpoint`, `?endpoint=`, or `LITESTREAM_S3_ENDPOINT`)
+defaults to `us-east-1`. For AWS S3 (including SDK-only endpoint overrides such as
+`AWS_ENDPOINT_URL_S3`), Litestream uses the first available region from
+`AWS_REGION`, `AWS_DEFAULT_REGION`, and the active AWS profile (including
+`[default]` in `~/.aws/config`), calling `GetBucketLocation` only if none is set
+(an empty bucket location means `us-east-1`).
+
+> **Cross-region buckets:** If `AWS_REGION`, `AWS_DEFAULT_REGION`, or your active
+> AWS profile (including `[default]`) points to a different region than the S3
+> bucket, Litestream uses that configured region without calling
+> `GetBucketLocation`, and S3 will reject requests with a region mismatch error
+> (such as `IncorrectEndpoint` or `PermanentRedirect`). Pin the bucket's region
+> explicitly on the replica (for example, `region: eu-west-1`), or pass
+> `?region=eu-west-1` in the URL when no replica or inherited global YAML
+> `region:` is set.
 
 ### Provider Detection
 

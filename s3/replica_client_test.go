@@ -1086,6 +1086,10 @@ func TestReplicaClient_Init_RegionPrecedence(t *testing.T) {
 	if err := os.WriteFile(configPath, []byte("[profile selected]\nregion = ap-southeast-2\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	defaultConfigPath := filepath.Join(dir, "default-config")
+	if err := os.WriteFile(defaultConfigPath, []byte("[default]\nregion = ca-central-1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("AWS_CONFIG_FILE", configPath)
 	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(dir, "credentials"))
 	t.Setenv("AWS_ACCESS_KEY_ID", "test-access-key")
@@ -1098,6 +1102,7 @@ func TestReplicaClient_Init_RegionPrecedence(t *testing.T) {
 		awsRegion        string
 		awsDefaultRegion string
 		profile          string
+		configFile       string
 		customEndpoint   bool
 		location         string
 		denyLocation     bool
@@ -1108,6 +1113,7 @@ func TestReplicaClient_Init_RegionPrecedence(t *testing.T) {
 		{name: "AWSRegionOverDefaultRegion", awsRegion: "eu-west-1", awsDefaultRegion: "us-west-2", profile: "selected", wantRegion: "eu-west-1"},
 		{name: "AWSDefaultRegion", awsDefaultRegion: "us-west-2", wantRegion: "us-west-2"},
 		{name: "SelectedProfile", profile: "selected", wantRegion: "ap-southeast-2"},
+		{name: "DefaultProfile", configFile: defaultConfigPath, wantRegion: "ca-central-1"},
 		{name: "CustomEndpointWithEnvironment", customEndpoint: true, awsRegion: "eu-west-1", wantRegion: "us-east-1"},
 		{name: "CustomEndpointWithProfile", customEndpoint: true, profile: "selected", wantRegion: "us-east-1"},
 		{name: "BucketLocation", location: "eu-west-2", wantRegion: "eu-west-2", wantLookups: 1},
@@ -1115,6 +1121,9 @@ func TestReplicaClient_Init_RegionPrecedence(t *testing.T) {
 		{name: "BucketLocationDenied", denyLocation: true, wantLookups: 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			if tt.configFile != "" {
+				t.Setenv("AWS_CONFIG_FILE", tt.configFile)
+			}
 			t.Setenv("AWS_REGION", tt.awsRegion)
 			t.Setenv("AWS_DEFAULT_REGION", tt.awsDefaultRegion)
 			t.Setenv("AWS_PROFILE", tt.profile)
@@ -1160,8 +1169,7 @@ func TestReplicaClient_Init_RegionPrecedence(t *testing.T) {
 				t.Errorf("GetBucketLocation calls = %d, want %d", got, tt.wantLookups)
 			}
 			if tt.denyLocation {
-				var apiErr smithy.APIError
-				if !errors.As(err, &apiErr) || apiErr.ErrorCode() != "AccessDenied" {
+				if apiErr, ok := errors.AsType[smithy.APIError](err); !ok || apiErr.ErrorCode() != "AccessDenied" {
 					t.Fatalf("Init() error = %v, want AccessDenied", err)
 				}
 				return
@@ -1169,8 +1177,109 @@ func TestReplicaClient_Init_RegionPrecedence(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Init(): %v", err)
 			}
+			defer client.Close()
 			if _, err := client.s3.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: aws.String(client.Bucket)}); err != nil {
 				t.Fatalf("ListObjectsV2(): %v", err)
+			}
+		})
+	}
+}
+
+func TestReplicaClient_Init_RegionMismatch(t *testing.T) {
+	for _, env := range os.Environ() {
+		name, _, _ := strings.Cut(env, "=")
+		if strings.HasPrefix(name, "AWS_") {
+			t.Setenv(name, "")
+		}
+	}
+	dir := t.TempDir()
+	emptyConfigPath := filepath.Join(dir, "empty-config")
+	if err := os.WriteFile(emptyConfigPath, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	defaultProfileConfigPath := filepath.Join(dir, "default-profile-config")
+	if err := os.WriteFile(defaultProfileConfigPath, []byte("[default]\nregion = us-east-1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AWS_CONFIG_FILE", emptyConfigPath)
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(dir, "credentials"))
+	t.Setenv("AWS_ACCESS_KEY_ID", "test-access-key")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test-secret-key")
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+
+	for _, tt := range []struct {
+		name           string
+		explicitRegion string
+		awsRegion      string
+		configFile     string
+		wantRegion     string
+		wantMismatch   bool
+	}{
+		{name: "AWSRegionMismatch", awsRegion: "us-east-1", wantRegion: "us-east-1", wantMismatch: true},
+		{name: "DefaultProfileMismatch", configFile: defaultProfileConfigPath, wantRegion: "us-east-1", wantMismatch: true},
+		{name: "PinnedBucketRegionOverridesEnvironment", explicitRegion: "eu-west-1", awsRegion: "us-east-1", wantRegion: "eu-west-1"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.configFile != "" {
+				t.Setenv("AWS_CONFIG_FILE", tt.configFile)
+			}
+			t.Setenv("AWS_REGION", tt.awsRegion)
+
+			var lookups, listCalls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/xml")
+				query := r.URL.Query()
+				switch {
+				case query.Has("location"):
+					lookups.Add(1)
+					w.WriteHeader(http.StatusForbidden)
+					fmt.Fprint(w, `<Error><Code>AccessDenied</Code><Message>Location lookup denied</Message></Error>`)
+				case query.Get("list-type") == "2":
+					listCalls.Add(1)
+					auth := r.Header.Get("Authorization")
+					if scope := "/" + tt.wantRegion + "/s3/aws4_request"; !strings.Contains(auth, scope) {
+						t.Errorf("Authorization = %q, want credential scope ending in %q", auth, scope)
+					}
+					if strings.Contains(auth, "/eu-west-1/s3/aws4_request") {
+						fmt.Fprint(w, `<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>false</IsTruncated></ListBucketResult>`)
+						return
+					}
+					w.Header().Set("X-Amz-Bucket-Region", "eu-west-1")
+					w.WriteHeader(http.StatusBadRequest)
+					fmt.Fprint(w, `<Error><Code>IncorrectEndpoint</Code><Message>wrong region</Message></Error>`)
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+			t.Setenv("AWS_ENDPOINT_URL_S3", server.URL)
+
+			client := NewReplicaClient()
+			client.Bucket = "test-bucket"
+			client.Region = tt.explicitRegion
+			client.ForcePathStyle = true
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if err := client.Init(ctx); err != nil {
+				t.Fatalf("Init(): %v", err)
+			}
+			defer client.Close()
+
+			_, err := client.s3.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: aws.String(client.Bucket)})
+			if tt.wantMismatch {
+				if apiErr, ok := errors.AsType[smithy.APIError](err); !ok || apiErr.ErrorCode() != "IncorrectEndpoint" {
+					t.Fatalf("ListObjectsV2() error = %v, want IncorrectEndpoint", err)
+				}
+			} else if err != nil {
+				t.Fatalf("ListObjectsV2(): %v", err)
+			}
+			if got := lookups.Load(); got != 0 {
+				t.Errorf("GetBucketLocation calls = %d, want 0", got)
+			}
+			if got := listCalls.Load(); got != 1 {
+				t.Errorf("ListObjectsV2 calls = %d, want 1", got)
 			}
 		})
 	}
