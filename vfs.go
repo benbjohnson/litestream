@@ -612,6 +612,7 @@ type VFSFile struct {
 	index               map[uint32]ltx.PageIndexElem
 	pending             map[uint32]ltx.PageIndexElem
 	pendingReplace      bool
+	pendingStale        bool // True when deferred pending updates advance beyond the pinned SHARED snapshot
 	pendingCommit       uint32
 	pendingShrinkCommit uint32
 	cache               *lru.Cache[uint32, []byte] // LRU cache for page data
@@ -1842,6 +1843,7 @@ func (f *VFSFile) rebuildIndex(ctx context.Context, infos []*ltx.FileInfo, targe
 	f.remoteCommit = commit
 	f.pending = make(map[uint32]ltx.PageIndexElem)
 	f.pendingReplace = false
+	f.pendingStale = false
 	f.pendingCommit = 0
 	f.pendingShrinkCommit = 0
 	f.pos = pos
@@ -2667,6 +2669,7 @@ func (f *VFSFile) syncToRemoteWithLock() error {
 		}
 		f.pending = make(map[uint32]ltx.PageIndexElem)
 		f.pendingReplace = false
+		f.pendingStale = false
 		f.pendingCommit = 0
 		f.pendingShrinkCommit = 0
 	} else {
@@ -2971,10 +2974,11 @@ func (f *VFSFile) Lock(elock sqlite3vfs.LockType) error {
 	}
 
 	if f.writeEnabled && elock >= sqlite3vfs.LockReserved && !f.inTransaction {
-		// Reject a write upgrade when remote updates are deferred behind a
+		// Reject a write upgrade when a newer remote TXID is deferred behind a
 		// pinned SHARED snapshot so a writer cannot encode against a stale
-		// index or pre-shrink commit size.
-		if f.pendingReplace || f.pendingCommit > 0 || f.pendingShrinkCommit > 0 || len(f.pending) > 0 {
+		// index or pre-shrink commit size. Same-TXID compaction repoints do not
+		// mark the logical snapshot stale and still permit RESERVED.
+		if f.pendingStale || f.pendingCommit > 0 || f.pendingShrinkCommit > 0 {
 			return sqlite3vfs.BusyError
 		}
 		if f.vfs != nil {
@@ -3082,6 +3086,7 @@ func (f *VFSFile) Unlock(elock sqlite3vfs.LockType) error {
 	}
 	f.pending = make(map[uint32]ltx.PageIndexElem)
 	f.pendingReplace = false
+	f.pendingStale = false
 	f.pendingShrinkCommit = 0
 
 	if f.hydrationReady {
@@ -3466,6 +3471,7 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 		targetIsMain = false
 	} else {
 		f.pendingReplace = false
+		f.pendingStale = false
 		f.pendingCommit = 0
 		f.pendingShrinkCommit = 0
 	}
@@ -3476,6 +3482,7 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 			baseline = nil
 			targetIsMain = true
 			f.pendingReplace = false
+			f.pendingStale = false
 			f.pendingCommit = 0
 			f.pendingShrinkCommit = 0
 		} else {
@@ -3516,6 +3523,9 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 	}
 
 	f.pos.TXID = newTXID
+	if advanced && !targetIsMain {
+		f.pendingStale = true
+	}
 	if advanced && (replaceIndex || shrinkCommit > 0 || len(combined) > 0) {
 		if targetIsMain {
 			if len(f.dirty) == 0 && (replaceIndex || shrinkCommit > 0 || newCommit > f.commit) {

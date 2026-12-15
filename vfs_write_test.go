@@ -3192,3 +3192,124 @@ func TestVFSFile_WritableSyncPreservesSharedSnapshot(t *testing.T) {
 		t.Fatalf("after unlock: page 3 = %q, want 'c'", buf[0])
 	}
 }
+
+func TestVFSFile_WritableSQLSameTXIDCompactionRepoint(t *testing.T) {
+	client := newWriteTestReplicaClient()
+	vfs := &snapshotTestVFS{VFS: NewVFS(client, slog.New(slog.NewTextHandler(io.Discard, nil)))}
+	vfs.WriteEnabled = true
+	vfs.WriteSyncInterval = 0
+	vfs.PollInterval = time.Hour
+	vfs.WriteBufferPath = filepath.Join(t.TempDir(), "write-buffer")
+
+	vfsName := fmt.Sprintf("litestream-repoint-%d", time.Now().UnixNano())
+	if err := sqlite3vfs.RegisterVFS(vfsName, vfs); err != nil {
+		t.Fatalf("register vfs: %v", err)
+	}
+
+	db, err := sql.Open("sqlite3", "file:db.sqlite?vfs="+vfsName)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.Close() })
+
+	if _, err := db.Exec(`CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO items (id, val) VALUES (1, 'a')`); err != nil {
+		t.Fatalf("insert row 1: %v", err)
+	}
+	if vfs.file == nil {
+		t.Fatal("VFSFile was not captured")
+	}
+	if err := vfs.file.Sync(0); err != nil {
+		t.Fatalf("sync TXID 1: %v", err)
+	}
+
+	// Copy the exact L0 TXID 1 bytes into L1 to simulate same-TXID compaction.
+	client.mu.Lock()
+	if len(client.ltxFiles[0]) != 1 {
+		client.mu.Unlock()
+		t.Fatalf("expected 1 L0 file, got %d", len(client.ltxFiles[0]))
+	}
+	l0Info := client.ltxFiles[0][0]
+	client.mu.Unlock()
+
+	rc, err := client.OpenLTXFile(t.Context(), l0Info.Level, l0Info.MinTXID, l0Info.MaxTXID, 0, 0)
+	if err != nil {
+		t.Fatalf("open L0 file: %v", err)
+	}
+	l0Bytes, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil {
+		t.Fatalf("read L0 file: %v", err)
+	}
+
+	if _, err := client.WriteLTXFile(t.Context(), 1, l0Info.MinTXID, l0Info.MaxTXID, bytes.NewReader(l0Bytes)); err != nil {
+		t.Fatalf("write L1 repoint: %v", err)
+	}
+
+	// Begin a transaction and SELECT so SQLite holds SHARED.
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	var val string
+	if err := tx.QueryRow(`SELECT val FROM items WHERE id = 1`).Scan(&val); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("select under SHARED: %v", err)
+	}
+	if val != "a" {
+		_ = tx.Rollback()
+		t.Fatalf("val = %q, want 'a'", val)
+	}
+
+	// Poll while SHARED is held: same-TXID L1 repoint queues f.pendingReplace
+	// without advancing TXID or pendingCommit.
+	if err := vfs.file.pollReplicaClient(t.Context()); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("poll under SHARED: %v", err)
+	}
+	vfs.file.mu.Lock()
+	posTXID := vfs.file.pos.TXID
+	pendingReplace := vfs.file.pendingReplace
+	pendingCommit := vfs.file.pendingCommit
+	pendingLen := len(vfs.file.pending)
+	vfs.file.mu.Unlock()
+	if posTXID != l0Info.MaxTXID || !pendingReplace || pendingCommit != 0 || pendingLen == 0 {
+		_ = tx.Rollback()
+		t.Fatalf("unexpected pending state after same-TXID repoint: pos=%s pendingReplace=%t pendingCommit=%d pendingLen=%d",
+			posTXID, pendingReplace, pendingCommit, pendingLen)
+	}
+
+	// Upgrading SHARED -> RESERVED inside the same transaction must succeed
+	// because the logical database state has not changed.
+	if _, err := tx.Exec(`INSERT INTO items (id, val) VALUES (2, 'b')`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("insert after same-TXID repoint: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit after same-TXID repoint: %v", err)
+	}
+
+	// Sync TXID 2, purge cache, and verify both rows and integrity.
+	if err := vfs.file.Sync(0); err != nil {
+		t.Fatalf("sync TXID 2: %v", err)
+	}
+	vfs.file.cache.Purge()
+
+	var count int
+	if err := db.QueryRow(`SELECT count(*) FROM items`).Scan(&count); err != nil {
+		t.Fatalf("select count: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("count = %d, want 2", count)
+	}
+	var integrity string
+	if err := db.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil {
+		t.Fatalf("integrity_check: %v", err)
+	}
+	if integrity != "ok" {
+		t.Fatalf("integrity_check = %q, want ok", integrity)
+	}
+}
