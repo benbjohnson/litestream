@@ -20,6 +20,7 @@ import (
 	yamlv2 "gopkg.in/yaml.v2"
 
 	"github.com/benbjohnson/litestream"
+	"github.com/benbjohnson/litestream/file"
 	"github.com/benbjohnson/litestream/s3"
 )
 
@@ -240,6 +241,14 @@ func (c *DoctorCommand) Run(ctx context.Context, args []string) error {
 
 		repType := repCfg.ReplicaType()
 		if repType != s3.ReplicaClientType {
+			if repType == file.ReplicaClientType {
+				finding := diagnoseFileReplica(dbPath, repCfg)
+				report.Findings = append(report.Findings, finding)
+				if finding.Status == "error" {
+					hasUnfixableError = true
+				}
+				continue
+			}
 			report.Findings = append(report.Findings, DoctorFinding{
 				DBPath:      dbPath,
 				ReplicaType: repType,
