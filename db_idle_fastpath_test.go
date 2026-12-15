@@ -22,7 +22,17 @@ func (h idleSkipLogHook) Enabled(context.Context, slog.Level) bool { return true
 
 func (h idleSkipLogHook) Handle(_ context.Context, r slog.Record) error {
 	if r.Message == "sync: skip" {
-		h.hook()
+		var reason string
+		r.Attrs(func(a slog.Attr) bool {
+			if a.Key == "reason" {
+				reason = a.Value.String()
+				return false
+			}
+			return true
+		})
+		if reason == "wal unchanged" {
+			h.hook()
+		}
 	}
 	return nil
 }
@@ -384,5 +394,247 @@ func TestDB_IdleMonitorFastPath_InvalidatesOnResetAndError(t *testing.T) {
 	}
 	if pos.TXID != 1 {
 		t.Fatalf("expected TXID=1 after ResetLocalState + syncMonitor, got %s", pos.TXID)
+	}
+}
+
+func TestDB_IdleMonitorFastPath_BlockedCheckpointDoesNotReviveInvalidatedIdleState(t *testing.T) {
+	t.Run("RecoveryAfterAnchorRemovalAndBlockedCheckpoint", func(t *testing.T) {
+		db, s := newWALResetTestDB(t)
+		ctx := t.Context()
+
+		// Publish TXID 1 and TXID 2 and upload both to the replica.
+		if _, err := s.Exec("INSERT INTO data(value) VALUES (zeroblob(100))"); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.SyncAndWait(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Exec("INSERT INTO data(value) VALUES (zeroblob(100))"); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.SyncAndWait(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// Publish TXID 3 locally without uploading it to the replica yet.
+		if _, err := s.Exec("INSERT INTO data(value) VALUES (zeroblob(100))"); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		pos3, err := db.Pos()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pos3.TXID != 3 {
+			t.Fatalf("expected local TXID=3, got %s", pos3.TXID)
+		}
+
+		// Hold chkMu via a real SnapshotReader so Checkpoint(PASSIVE) returns early.
+		_, sr, err := db.SnapshotReader(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Move the unuploaded TXID 3 anchor aside and invalidate cached position/idle state
+		// via deleteLocalLTXFile on TXID 1.
+		anchor3 := db.LTXPath(0, 3, 3)
+		if err := os.Rename(anchor3, anchor3+".aside"); err != nil {
+			_ = sr.Close()
+			t.Fatal(err)
+		}
+		if err := db.deleteLocalLTXFile(0, 1, 1); err != nil {
+			_ = sr.Close()
+			t.Fatal(err)
+		}
+
+		// Blocked checkpoint must NOT revive the invalidated idle state.
+		if err := db.Checkpoint(ctx, CheckpointModePassive); err != nil {
+			_ = sr.Close()
+			t.Fatal(err)
+		}
+		if err := sr.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// The very next monitor tick must verify and rebuild TXID 3 instead of skipping.
+		skippedBefore := testutil.ToFloat64(syncSkippedCounterVec.WithLabelValues(db.Path()))
+		if err := db.syncMonitor(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := testutil.ToFloat64(syncSkippedCounterVec.WithLabelValues(db.Path())); got != skippedBefore {
+			t.Fatalf("expected monitor tick after blocked checkpoint not to skip: before=%v after=%v", skippedBefore, got)
+		}
+
+		// Upload using Replica.Sync alone and restore; all 3 rows must be present.
+		if err := db.Replica.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		restorePath := filepath.Join(t.TempDir(), "restored.db")
+		r := NewDB(restorePath)
+		r.Replica = NewReplica(r)
+		r.Replica.Client = db.Replica.Client
+		if err := r.Replica.Restore(ctx, RestoreOptions{OutputPath: restorePath}); err != nil {
+			t.Fatal(err)
+		}
+		restored, err := sql.Open("sqlite", restorePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer restored.Close()
+
+		var count int
+		if err := restored.QueryRow("SELECT count(*) FROM data").Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		var check string
+		if err := restored.QueryRow("PRAGMA integrity_check").Scan(&check); err != nil {
+			t.Fatal(err)
+		}
+		if count != 3 || check != "ok" {
+			t.Fatalf("restored count=%d integrity=%q, want 3 and ok", count, check)
+		}
+	})
+
+	t.Run("BlockedCheckpointAfterSyncErrorStillForcesVerify", func(t *testing.T) {
+		db, s := newWALResetTestDB(t)
+		ctx := t.Context()
+
+		if _, err := s.Exec("INSERT INTO data(value) VALUES (zeroblob(100))"); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// Force a Pos/anchor error so idle state is invalidated.
+		pos, err := db.Pos()
+		if err != nil {
+			t.Fatal(err)
+		}
+		anchor := db.LTXPath(0, pos.TXID, pos.TXID)
+		if err := os.Rename(anchor, anchor+".aside"); err != nil {
+			t.Fatal(err)
+		}
+		db.invalidatePosCache()
+		if err := db.Sync(ctx); err != nil {
+			// Expected error or resync; restore anchor to test blocked-checkpoint revival.
+		}
+		// Restore original anchor and force an explicit error via missing anchor + cached pos.
+		if err := os.Rename(anchor+".aside", anchor); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		// Arm idle state, then invalidate via explicit error on missing anchor, then restore anchor.
+		if err := db.syncMonitor(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(anchor, anchor+".aside"); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Checkpoint(ctx, CheckpointModePassive); err == nil {
+			t.Fatal("expected explicit Checkpoint to fail when latest L0 anchor is missing")
+		}
+		if got := testutil.ToFloat64(dbIdleGaugeVec.WithLabelValues(db.Path())); got != 0 {
+			t.Fatalf("litestream_db_idle=%v after explicit Checkpoint error, want 0", got)
+		}
+		if err := os.Rename(anchor+".aside", anchor); err != nil {
+			t.Fatal(err)
+		}
+
+		// Hold chkMu so blocked Checkpoint returns early without verifying WAL frames.
+		_, sr, err := db.SnapshotReader(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Checkpoint(ctx, CheckpointModePassive); err != nil {
+			_ = sr.Close()
+			t.Fatal(err)
+		}
+		if err := sr.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Next monitor tick must verify (not skip).
+		skippedBefore := testutil.ToFloat64(syncSkippedCounterVec.WithLabelValues(db.Path()))
+		if err := db.syncMonitor(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := testutil.ToFloat64(syncSkippedCounterVec.WithLabelValues(db.Path())); got != skippedBefore {
+			t.Fatalf("expected monitor tick after error + blocked checkpoint not to skip: before=%v after=%v", skippedBefore, got)
+		}
+	})
+}
+
+func TestDB_IdleMonitorFastPath_PartialResetInvalidatesIdleState(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod read-only test skipped when running as root")
+	}
+
+	db, s := newWALResetTestDB(t)
+	ctx := t.Context()
+
+	var noopCount atomic.Int64
+	db.onWALIndexMaxFrame = func() {
+		noopCount.Add(1)
+	}
+
+	if _, err := s.Exec("INSERT INTO data(value) VALUES (zeroblob(100))"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Confirm idle skip works before partial reset.
+	noopCount.Store(0)
+	if err := db.syncMonitor(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := noopCount.Load(); got != 0 {
+		t.Fatalf("expected idle skip before partial reset, got %d NOOP calls", got)
+	}
+
+	// Create a non-empty sibling level directory and make it read-only so
+	// os.RemoveAll removes L0 but fails on the sibling directory.
+	siblingDir := db.LTXLevelDir(1)
+	if err := os.MkdirAll(siblingDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	siblingFile := filepath.Join(siblingDir, "keep")
+	if err := os.WriteFile(siblingFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(siblingDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(siblingDir, 0o755)
+	})
+
+	err := db.ResetLocalState(ctx)
+	if err == nil {
+		t.Fatal("expected ResetLocalState to return permission error on read-only sibling dir")
+	}
+
+	// Restore permissions for cleanup/subsequent sync, while L0 remains deleted.
+	if err := os.Chmod(siblingDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Next monitor tick MUST verify (not skip) and recreate L0 TXID 1.
+	skippedBefore := testutil.ToFloat64(syncSkippedCounterVec.WithLabelValues(db.Path()))
+	if err := db.syncMonitor(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := testutil.ToFloat64(syncSkippedCounterVec.WithLabelValues(db.Path())); got != skippedBefore {
+		t.Fatalf("expected monitor tick after partial ResetLocalState not to skip: before=%v after=%v", skippedBefore, got)
+	}
+	if got := noopCount.Load(); got == 0 {
+		t.Fatal("expected monitor tick after partial ResetLocalState to run full verification")
 	}
 }

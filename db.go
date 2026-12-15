@@ -260,6 +260,7 @@ func (enc *verifyingLTXEncoder) EncodePage(hdr ltx.PageHeader, data []byte) erro
 type walIdleState struct {
 	valid            bool
 	gen              uint64
+	pos              ltx.Pos
 	physicalSize     int64
 	walOffset        int64
 	salt1            uint32
@@ -691,17 +692,27 @@ func (db *DB) ResetLocalState(ctx context.Context) error {
 		"meta_path", db.metaPath,
 		"ltx_dir", db.LTXDir())
 
+	// Invalidate cached state before removal begins and again on every exit so
+	// a partial RemoveAll failure or a concurrent executor cannot leave or
+	// republish pre-reset state.
+	invalidateResetState := func() {
+		db.maxLTXFileInfos.Lock()
+		db.maxLTXFileInfos.m = make(map[int]*ltx.FileInfo)
+		db.maxLTXFileInfos.Unlock()
+
+		db.invalidatePosCache()
+
+		db.mu.Lock()
+		db.idle.clear()
+		db.mu.Unlock()
+	}
+	invalidateResetState()
+	defer invalidateResetState()
+
 	// Remove all LTX files
 	if err := os.RemoveAll(db.LTXDir()); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove ltx directory: %w", err)
 	}
-
-	// Clear cached LTX file info
-	db.maxLTXFileInfos.Lock()
-	db.maxLTXFileInfos.m = make(map[int]*ltx.FileInfo)
-	db.maxLTXFileInfos.Unlock()
-
-	db.invalidatePosCache()
 
 	db.Logger.Info("local state reset complete, next sync will create fresh snapshot")
 	return nil
@@ -1903,6 +1914,7 @@ func (db *DB) canSkipIdleSync(exec *syncExecutor) bool {
 	if !idle.valid ||
 		idle.gen != db.idleCacheGen.Load() ||
 		exec.pos.TXID == 0 ||
+		idle.pos != exec.pos ||
 		!exec.state.walContinuityVerified ||
 		!exec.state.syncedToWALEnd ||
 		idle.walOffset < WALHeaderSize ||
@@ -2695,10 +2707,16 @@ func (db *DB) newSyncExecutor(ctx context.Context) (*syncExecutor, error) {
 		return nil, fmt.Errorf("pos: %w", err)
 	}
 
+	idleCacheGen := db.idleCacheGen.Load()
+	idle := db.idle
+	if !idle.valid || idle.gen != idleCacheGen || idle.pos != pos {
+		idle.clear()
+	}
+
 	return &syncExecutor{
 		state:        db.syncState,
-		idle:         db.idle,
-		idleCacheGen: db.idleCacheGen.Load(),
+		idle:         idle,
+		idleCacheGen: idleCacheGen,
 		pos:          pos,
 	}, nil
 }
@@ -2725,8 +2743,8 @@ func (db *DB) applySyncExecutor(exec *syncExecutor, notify bool) {
 	db.mu.Lock()
 	if db.idleCacheGen.Load() != exec.idleCacheGen {
 		exec.idle.clear()
-	} else if exec.idle.valid {
-		exec.idle.gen = exec.idleCacheGen
+	} else if exec.idle.valid && (exec.idle.gen != exec.idleCacheGen || exec.idle.pos != exec.pos) {
+		exec.idle.clear()
 	}
 	db.syncState = exec.state
 	db.idle = exec.idle
@@ -2915,6 +2933,8 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 				result.syncedToWALEnd = true
 				result.idle = walIdleState{
 					valid:            true,
+					gen:              exec.idleCacheGen,
+					pos:              exec.pos,
 					physicalSize:     walSize,
 					walOffset:        info.offset,
 					salt1:            info.salt1,
@@ -3126,6 +3146,8 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 		if !limited && result.syncedToWALEnd && finalOffset >= WALHeaderSize {
 			result.idle = walIdleState{
 				valid:            true,
+				gen:              exec.idleCacheGen,
+				pos:              encPos,
 				physicalSize:     walSize,
 				walOffset:        finalOffset,
 				salt1:            rd.salt1,
@@ -3268,6 +3290,7 @@ func (db *DB) Checkpoint(ctx context.Context, mode string) (err error) {
 	exec, err := db.newSyncExecutor(ctx)
 	if err != nil {
 		db.invalidateIdleCache()
+		db.dbIdleGauge.Set(0)
 		return err
 	} else if exec == nil {
 		return nil
@@ -3275,6 +3298,7 @@ func (db *DB) Checkpoint(ctx context.Context, mode string) (err error) {
 	defer func() {
 		if err != nil {
 			exec.idle.clear()
+			db.dbIdleGauge.Set(0)
 		}
 		db.applySyncExecutor(exec, true)
 	}()
