@@ -5224,3 +5224,801 @@ func TestVFSFile_WritableQueuedL1RepointBeforeTruncate(t *testing.T) {
 		})
 	}
 }
+
+type hookOpenReplicaClient struct {
+	*mockReplicaClient
+	onOpen func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, bool, error)
+}
+
+func (c *hookOpenReplicaClient) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+	if c.onOpen != nil {
+		if rc, handled, err := c.onOpen(ctx, level, minTXID, maxTXID, offset, size); handled {
+			return rc, err
+		}
+	}
+	return c.mockReplicaClient.OpenLTXFile(ctx, level, minTXID, maxTXID, offset, size)
+}
+
+func TestHydrator_FailedRebuildDoesNotPersistStaleMeta(t *testing.T) {
+	t.Run("catchup_fallback", func(t *testing.T) {
+		client := &hookOpenReplicaClient{mockReplicaClient: newMockReplicaClient()}
+		fx1 := buildLTXFixtureWithPages(t, 1, 4096, []uint32{1, 2}, 'a')
+		client.addFixture(t, fx1)
+
+		path := filepath.Join(t.TempDir(), "hydrated.db")
+		h := NewHydrator(path, true, 4096, client, slog.Default())
+		if err := h.Init(); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Restore(context.Background(), []*ltx.FileInfo{fx1.info}); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Add a snapshot 1-3 with no L0 TX2 to force CatchUp into destructive rebuild.
+		snap := buildLTXFixtureWithCommitAndPages(t, SnapshotLevel, 1, 3, 4096, 2, []uint32{1, 2}, 'c')
+		client.addFixture(t, snap)
+
+		// Fail OpenLTXFile for the snapshot restore after CalcRestorePlan succeeds.
+		client.onOpen = func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, bool, error) {
+			if level == SnapshotLevel && offset == 0 && size == 0 {
+				return nil, true, errors.New("injected snapshot open failure")
+			}
+			return nil, false, nil
+		}
+
+		h2 := NewHydrator(path, true, 4096, client, slog.Default())
+		if err := h2.Init(); err != nil {
+			t.Fatal(err)
+		}
+		if got := h2.TXID(); got != 1 {
+			t.Fatalf("resumed TXID = %s, want 1", got)
+		}
+		err := h2.CatchUp(context.Background(), 1, 3)
+		if err == nil {
+			t.Fatal("expected CatchUp rebuild failure")
+		}
+		h2.SetErr(err)
+		if closeErr := h2.Close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+
+		if _, statErr := os.Stat(path + ".meta"); !os.IsNotExist(statErr) {
+			meta, _ := os.ReadFile(path + ".meta")
+			t.Fatalf("expected .meta to be removed after failed rebuild, got %q (stat err: %v)", strings.TrimSpace(string(meta)), statErr)
+		}
+		if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+			t.Fatalf("expected hydrated file to be removed after failed rebuild (stat err: %v)", statErr)
+		}
+
+		reopened := NewHydrator(path, true, 4096, client, slog.Default())
+		if err := reopened.Init(); err != nil {
+			t.Fatal(err)
+		}
+		defer reopened.Close()
+		if got := reopened.TXID(); got != 0 {
+			t.Fatalf("reopened TXID = %s, want 0", got)
+		}
+	})
+
+	t.Run("remote_regression", func(t *testing.T) {
+		seedClient := newMockReplicaClient()
+		fx1 := buildLTXFixtureWithPages(t, 1, 4096, []uint32{1, 2}, 'a')
+		fx2 := buildLTXFixtureWithPages(t, 2, 4096, []uint32{1, 2}, 'b')
+		seedClient.addFixture(t, fx1)
+		seedClient.addFixture(t, fx2)
+
+		path := filepath.Join(t.TempDir(), "hydrated.db")
+		h := NewHydrator(path, true, 4096, seedClient, slog.Default())
+		if err := h.Init(); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Restore(context.Background(), []*ltx.FileInfo{fx1.info, fx2.info}); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Remote regressed to TX1 only; fail full restore open after truncation.
+		regressedClient := &hookOpenReplicaClient{mockReplicaClient: newMockReplicaClient()}
+		regressedClient.addFixture(t, fx1)
+
+		f := NewVFSFile(regressedClient, "regressed.db", slog.Default())
+		f.PollInterval = time.Hour
+		if err := f.Open(); err != nil {
+			t.Fatal(err)
+		}
+		f.hydrator = NewHydrator(path, true, 4096, regressedClient, slog.Default())
+		if err := f.hydrator.Init(); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.hydrator.TXID(); got != 2 {
+			t.Fatalf("resumed TXID = %s, want 2", got)
+		}
+
+		regressedClient.onOpen = func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, bool, error) {
+			if offset == 0 && size == 0 {
+				return nil, true, errors.New("injected regression restore failure")
+			}
+			return nil, false, nil
+		}
+
+		f.wg.Add(1)
+		f.runHydration([]*ltx.FileInfo{fx1.info})
+		if f.hydrator.Err() == nil {
+			t.Fatal("expected runHydration error on regressed restore failure")
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, statErr := os.Stat(path + ".meta"); !os.IsNotExist(statErr) {
+			meta, _ := os.ReadFile(path + ".meta")
+			t.Fatalf("expected .meta to be removed after failed regression rebuild, got %q (stat err: %v)", strings.TrimSpace(string(meta)), statErr)
+		}
+		if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+			t.Fatalf("expected hydrated file to be removed after failed regression rebuild (stat err: %v)", statErr)
+		}
+
+		reopened := NewHydrator(path, true, 4096, regressedClient, slog.Default())
+		if err := reopened.Init(); err != nil {
+			t.Fatal(err)
+		}
+		defer reopened.Close()
+		if got := reopened.TXID(); got != 0 {
+			t.Fatalf("reopened TXID = %s, want 0", got)
+		}
+	})
+}
+
+func TestVFSFile_SetTargetTimeDisablesConcurrentHydrationCompletion(t *testing.T) {
+	client := &hookOpenReplicaClient{mockReplicaClient: newMockReplicaClient()}
+	t1 := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	t2 := t1.Add(10 * time.Second)
+
+	fx1 := buildLTXFixtureWithPages(t, 1, 4096, []uint32{1, 2}, 'a')
+	fx1.info.CreatedAt = t1
+	fx2 := buildLTXFixtureWithPages(t, 2, 4096, []uint32{1, 2}, 'b')
+	fx2.info.CreatedAt = t2
+	client.addFixture(t, fx1)
+	client.addFixture(t, fx2)
+
+	f := NewVFSFile(client, "timetravel-race.db", slog.Default())
+	f.PollInterval = time.Hour
+	if err := f.Open(); err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	path := filepath.Join(t.TempDir(), "hydrated.db")
+	f.hydrator = NewHydrator(path, false, 4096, client, slog.Default())
+	if err := f.hydrator.Init(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate background hydration completing to TX2 while SetTargetTime is
+	// building the historical TX1 index (after SetTargetTime's initial check).
+	var triggered atomic.Bool
+	client.onOpen = func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, bool, error) {
+		if minTXID == 1 && maxTXID == 1 && (offset != 0 || size != 0) && triggered.CompareAndSwap(false, true) {
+			f.wg.Add(1)
+			f.runHydration([]*ltx.FileInfo{fx1.info, fx2.info})
+		}
+		return nil, false, nil
+	}
+
+	if err := f.SetTargetTime(context.Background(), t1.Add(5*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if !triggered.Load() {
+		t.Fatal("expected test hook to trigger concurrent hydration completion")
+	}
+	if got := f.Pos().TXID; got != 1 {
+		t.Fatalf("Pos().TXID = %s, want 1", got)
+	}
+	if f.hydrator.Complete() {
+		t.Fatal("expected hydrator to be disabled after SetTargetTime")
+	}
+
+	page := make([]byte, 4096)
+	if _, err := f.ReadAt(page, 4096); err != nil {
+		t.Fatal(err)
+	}
+	if page[128] != 'a' {
+		t.Fatalf("historical page 2 marker = %q, want 'a'", page[128])
+	}
+}
+
+func TestVFSFile_HydrationPersistsAppliedPosition(t *testing.T) {
+	t.Run("direct_poll_and_reopen", func(t *testing.T) {
+		client := newMockReplicaClient()
+		fx1 := buildLTXFixtureWithPages(t, 1, 4096, []uint32{1, 2}, 'a')
+		client.addFixture(t, fx1)
+
+		f := NewVFSFile(client, "position.db", slog.Default())
+		f.PollInterval = time.Hour
+		if err := f.Open(); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(t.TempDir(), "hydrated.db")
+		f.hydrator = NewHydrator(path, true, 4096, client, slog.Default())
+		if err := f.hydrator.Init(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.hydrator.Restore(context.Background(), []*ltx.FileInfo{fx1.info}); err != nil {
+			t.Fatal(err)
+		}
+		f.hydrator.SetComplete()
+
+		client.addFixture(t, buildLTXFixtureWithPages(t, 2, 4096, []uint32{1, 2}, 'b'))
+		if err := f.pollReplicaClient(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		meta, err := os.ReadFile(path + ".meta")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.TrimSpace(string(meta)); got != "2" {
+			t.Fatalf("saved applied position = %s, want 2", got)
+		}
+
+		// Reopen and verify no LTX replay is needed.
+		f2 := NewVFSFile(client, "position.db", slog.Default())
+		f2.PollInterval = time.Hour
+		if err := f2.Open(); err != nil {
+			t.Fatal(err)
+		}
+		defer f2.Close()
+		f2.hydrator = NewHydrator(path, true, 4096, client, slog.Default())
+		if err := f2.hydrator.Init(); err != nil {
+			t.Fatal(err)
+		}
+		if got := f2.hydrator.TXID(); got != 2 {
+			t.Fatalf("reopened hydrator TXID = %s, want 2", got)
+		}
+		opensBefore := client.openCount.Load()
+		f2.wg.Add(1)
+		f2.runHydration([]*ltx.FileInfo{fx1.info})
+		if got := client.openCount.Load(); got != opensBefore {
+			t.Fatalf("expected 0 LTX opens on resumed reopen, got %d", got-opensBefore)
+		}
+		for _, off := range []int64{0, 4096} {
+			buf := make([]byte, 4096)
+			if _, err := f2.ReadAt(buf, off); err != nil {
+				t.Fatal(err)
+			}
+			if buf[128] != 'b' {
+				t.Fatalf("reopened page at off=%d marker = %q, want 'b'", off, buf[128])
+			}
+		}
+	})
+
+	t.Run("pinned_poll_unlock_and_reopen", func(t *testing.T) {
+		client := newMockReplicaClient()
+		fx1 := buildLTXFixtureWithPages(t, 1, 4096, []uint32{1, 2}, 'a')
+		client.addFixture(t, fx1)
+
+		f := NewVFSFile(client, "pinned.db", slog.Default())
+		f.PollInterval = time.Hour
+		if err := f.Open(); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(t.TempDir(), "hydrated.db")
+		f.hydrator = NewHydrator(path, true, 4096, client, slog.Default())
+		if err := f.hydrator.Init(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.hydrator.Restore(context.Background(), []*ltx.FileInfo{fx1.info}); err != nil {
+			t.Fatal(err)
+		}
+		f.hydrator.SetComplete()
+
+		if err := f.Lock(sqlite3vfs.LockShared); err != nil {
+			t.Fatal(err)
+		}
+
+		client.addFixture(t, buildLTXFixtureWithPages(t, 2, 4096, []uint32{1, 2}, 'b'))
+		if err := f.pollReplicaClient(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		// Active shared reader must still observe pinned TX1 bytes and size.
+		if sz, err := f.FileSize(); err != nil || sz != 2*4096 {
+			t.Fatalf("pinned FileSize() = %d, err=%v; want %d", sz, err, 2*4096)
+		}
+		for _, off := range []int64{0, 4096} {
+			buf := make([]byte, 4096)
+			if _, err := f.ReadAt(buf, off); err != nil {
+				t.Fatal(err)
+			}
+			if buf[128] != 'a' {
+				t.Fatalf("pinned page at off=%d marker = %q, want 'a'", off, buf[128])
+			}
+		}
+
+		if err := f.Unlock(sqlite3vfs.LockNone); err != nil {
+			t.Fatal(err)
+		}
+		for _, off := range []int64{0, 4096} {
+			buf := make([]byte, 4096)
+			if _, err := f.ReadAt(buf, off); err != nil {
+				t.Fatal(err)
+			}
+			if buf[128] != 'b' {
+				t.Fatalf("unlocked page at off=%d marker = %q, want 'b'", off, buf[128])
+			}
+		}
+
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		meta, err := os.ReadFile(path + ".meta")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.TrimSpace(string(meta)); got != "2" {
+			t.Fatalf("saved applied position = %s, want 2", got)
+		}
+	})
+
+	t.Run("staged_ready_poll", func(t *testing.T) {
+		client := newMockReplicaClient()
+		fx1 := buildLTXFixtureWithPages(t, 1, 4096, []uint32{1, 2}, 'a')
+		client.addFixture(t, fx1)
+
+		f := NewVFSFile(client, "staged.db", slog.Default())
+		f.PollInterval = time.Hour
+		if err := f.Open(); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(t.TempDir(), "hydrated.db")
+		f.hydrator = NewHydrator(path, true, 4096, client, slog.Default())
+		if err := f.hydrator.Init(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Lock(sqlite3vfs.LockShared); err != nil {
+			t.Fatal(err)
+		}
+
+		// Hydration completes while LockShared is held -> staged (hydrationReady=true).
+		f.wg.Add(1)
+		f.runHydration([]*ltx.FileInfo{fx1.info})
+		if f.hydrator.Complete() {
+			t.Fatal("expected hydrator to stay staged during shared lock")
+		}
+
+		client.addFixture(t, buildLTXFixtureWithPages(t, 2, 4096, []uint32{1, 2}, 'b'))
+		if err := f.pollReplicaClient(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Unlock(sqlite3vfs.LockNone); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		meta, err := os.ReadFile(path + ".meta")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.TrimSpace(string(meta)); got != "2" {
+			t.Fatalf("saved applied position = %s, want 2", got)
+		}
+	})
+
+	t.Run("no_page_advance", func(t *testing.T) {
+		client := newMockReplicaClient()
+		fx1 := buildLTXFixtureWithPages(t, 1, 4096, []uint32{1, 2}, 'a')
+		client.addFixture(t, fx1)
+
+		f := NewVFSFile(client, "nopage.db", slog.Default())
+		f.PollInterval = time.Hour
+		if err := f.Open(); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(t.TempDir(), "hydrated.db")
+		f.hydrator = NewHydrator(path, true, 4096, client, slog.Default())
+		if err := f.hydrator.Init(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.hydrator.Restore(context.Background(), []*ltx.FileInfo{fx1.info}); err != nil {
+			t.Fatal(err)
+		}
+		f.hydrator.SetComplete()
+
+		// Empty delta LTX file (no changed pages, TXID advances 1 -> 2).
+		fx2 := buildLTXFixtureWithCommitAndPages(t, 0, 2, 2, 4096, 2, nil, 0)
+		client.addFixture(t, fx2)
+		if err := f.pollReplicaClient(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		meta, err := os.ReadFile(path + ".meta")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.TrimSpace(string(meta)); got != "2" {
+			t.Fatalf("saved applied position = %s, want 2", got)
+		}
+	})
+
+	t.Run("pinned_shrink_and_regrow", func(t *testing.T) {
+		client := newMockReplicaClient()
+		fx1 := buildLTXFixtureWithPages(t, 1, 4096, []uint32{1, 2, 3, 4}, 'a')
+		client.addFixture(t, fx1)
+
+		f := NewVFSFile(client, "shrink-regrow.db", slog.Default())
+		f.PollInterval = time.Hour
+		if err := f.Open(); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(t.TempDir(), "hydrated.db")
+		f.hydrator = NewHydrator(path, true, 4096, client, slog.Default())
+		if err := f.hydrator.Init(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.hydrator.Restore(context.Background(), []*ltx.FileInfo{fx1.info}); err != nil {
+			t.Fatal(err)
+		}
+		f.hydrator.SetComplete()
+
+		if err := f.Lock(sqlite3vfs.LockShared); err != nil {
+			t.Fatal(err)
+		}
+
+		// Poll 1: shrink 4 -> 2 pages.
+		fx2 := buildLTXFixtureWithCommitAndPages(t, 0, 2, 2, 4096, 2, []uint32{1}, 'b')
+		client.addFixture(t, fx2)
+		if err := f.pollReplicaClient(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.hydrator.TXID(); got != 1 {
+			t.Fatalf("TXID during deferred shrink = %s, want 1", got)
+		}
+
+		// Poll 2: regrow 2 -> 3 pages while still pinned; page 4 is still stale on disk.
+		fx3 := buildLTXFixtureWithCommitAndPages(t, 0, 3, 3, 4096, 3, []uint32{3}, 'c')
+		client.addFixture(t, fx3)
+		if err := f.pollReplicaClient(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.hydrator.TXID(); got != 1 {
+			t.Fatalf("TXID during deferred shrink+regrow = %s, want 1", got)
+		}
+		if sz, err := f.FileSize(); err != nil || sz != 4*4096 {
+			t.Fatalf("pinned FileSize() = %d, err=%v; want %d", sz, err, 4*4096)
+		}
+
+		if err := f.Unlock(sqlite3vfs.LockNone); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.hydrator.TXID(); got != 3 {
+			t.Fatalf("TXID after unlock finalize = %s, want 3", got)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		meta, err := os.ReadFile(path + ".meta")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.TrimSpace(string(meta)); got != "3" {
+			t.Fatalf("saved applied position = %s, want 3", got)
+		}
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Size() != 3*4096 {
+			t.Fatalf("hydrated file size = %d, want %d", fi.Size(), 3*4096)
+		}
+	})
+
+	t.Run("pinned_shrink_close_before_unlock_discards", func(t *testing.T) {
+		client := newMockReplicaClient()
+		fx1 := buildLTXFixtureWithPages(t, 1, 4096, []uint32{1, 2, 3, 4}, 'a')
+		client.addFixture(t, fx1)
+
+		f := NewVFSFile(client, "shrink-close.db", slog.Default())
+		f.PollInterval = time.Hour
+		if err := f.Open(); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(t.TempDir(), "hydrated.db")
+		f.hydrator = NewHydrator(path, true, 4096, client, slog.Default())
+		if err := f.hydrator.Init(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.hydrator.Restore(context.Background(), []*ltx.FileInfo{fx1.info}); err != nil {
+			t.Fatal(err)
+		}
+		f.hydrator.SetComplete()
+
+		if err := f.Lock(sqlite3vfs.LockShared); err != nil {
+			t.Fatal(err)
+		}
+		fx2 := buildLTXFixtureWithCommitAndPages(t, 0, 2, 2, 4096, 2, []uint32{1}, 'b')
+		client.addFixture(t, fx2)
+		if err := f.pollReplicaClient(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		// Close without unlocking: deferred truncation is unfinished, so file must be discarded.
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, statErr := os.Stat(path + ".meta"); !os.IsNotExist(statErr) {
+			meta, _ := os.ReadFile(path + ".meta")
+			t.Fatalf("expected .meta to be discarded on close with unfinished shrink, got %q (stat err: %v)", strings.TrimSpace(string(meta)), statErr)
+		}
+		if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+			t.Fatalf("expected hydrated file to be discarded on close with unfinished shrink (stat err: %v)", statErr)
+		}
+	})
+
+	t.Run("pinned_snapshot_replacement", func(t *testing.T) {
+		client := newMockReplicaClient()
+		fx1 := buildLTXFixtureWithPages(t, 1, 4096, []uint32{1, 2, 3}, 'a')
+		client.addFixture(t, fx1)
+
+		f := NewVFSFile(client, "snap-replace.db", slog.Default())
+		f.PollInterval = time.Hour
+		if err := f.Open(); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(t.TempDir(), "hydrated.db")
+		f.hydrator = NewHydrator(path, true, 4096, client, slog.Default())
+		if err := f.hydrator.Init(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.hydrator.Restore(context.Background(), []*ltx.FileInfo{fx1.info}); err != nil {
+			t.Fatal(err)
+		}
+		f.hydrator.SetComplete()
+
+		if err := f.Lock(sqlite3vfs.LockShared); err != nil {
+			t.Fatal(err)
+		}
+		// Snapshot TX1-3 with 2 pages (gap at TX2 forces snapshot adoption / replaceIndex).
+		snap := buildLTXFixtureWithCommitAndPages(t, SnapshotLevel, 1, 3, 4096, 2, []uint32{1, 2}, 'c')
+		client.addFixture(t, snap)
+		if err := f.pollReplicaClient(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.hydrator.TXID(); got != 1 {
+			t.Fatalf("TXID during deferred snapshot replace = %s, want 1", got)
+		}
+		if err := f.Unlock(sqlite3vfs.LockNone); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.hydrator.TXID(); got != 3 {
+			t.Fatalf("TXID after unlock finalize = %s, want 3", got)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		meta, err := os.ReadFile(path + ".meta")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.TrimSpace(string(meta)); got != "3" {
+			t.Fatalf("saved applied position = %s, want 3", got)
+		}
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Size() != 2*4096 {
+			t.Fatalf("hydrated file size = %d, want %d", fi.Size(), 2*4096)
+		}
+	})
+
+	t.Run("pinned_blocked_shrink_crossing_unlock", func(t *testing.T) {
+		client := &hookOpenReplicaClient{mockReplicaClient: newMockReplicaClient()}
+		fx1 := buildLTXFixtureWithPages(t, 1, 4096, []uint32{1, 2, 3, 4}, 'a')
+		client.addFixture(t, fx1)
+
+		f := NewVFSFile(client, "blocked-shrink.db", slog.Default())
+		f.PollInterval = time.Hour
+		if err := f.Open(); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(t.TempDir(), "hydrated.db")
+		f.hydrator = NewHydrator(path, true, 4096, client, slog.Default())
+		if err := f.hydrator.Init(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.hydrator.Restore(context.Background(), []*ltx.FileInfo{fx1.info}); err != nil {
+			t.Fatal(err)
+		}
+		f.hydrator.SetComplete()
+
+		if err := f.Lock(sqlite3vfs.LockShared); err != nil {
+			t.Fatal(err)
+		}
+
+		fx2 := buildLTXFixtureWithCommitAndPages(t, 0, 2, 2, 4096, 2, []uint32{1}, 'b')
+		client.addFixture(t, fx2)
+
+		inApply := make(chan struct{})
+		releaseApply := make(chan struct{})
+		var blockedOnce atomic.Bool
+		client.onOpen = func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, bool, error) {
+			// Block on the page/whole-file hydration fetch (after page index & header fetch).
+			// Page index fetch has offset > 0 and size > 0, header fetch has offset == 0 and size == ltx.HeaderSize.
+			if minTXID == 2 && maxTXID == 2 && (size == 0 || (offset > 0 && size != int64(ltx.HeaderSize) && offset < fx2.info.Size-int64(ltx.TrailerSize))) {
+				// Only block once applyMu is held by pollReplicaClient.
+				if !f.hydrator.applyMu.TryRLock() {
+					if blockedOnce.CompareAndSwap(false, true) {
+						close(inApply)
+						<-releaseApply
+					}
+				} else {
+					f.hydrator.applyMu.RUnlock()
+				}
+			}
+			return nil, false, nil
+		}
+
+		pollDone := make(chan error, 1)
+		go func() {
+			pollDone <- f.pollReplicaClient(context.Background())
+		}()
+
+		<-inApply
+
+		unlockDone := make(chan error, 1)
+		go func() {
+			unlockDone <- f.Unlock(sqlite3vfs.LockNone)
+		}()
+
+		// Give Unlock a moment to contend on applyMu, then release the blocked apply.
+		time.Sleep(10 * time.Millisecond)
+		close(releaseApply)
+
+		if err := <-pollDone; err != nil {
+			t.Fatalf("poll error: %v", err)
+		}
+		if err := <-unlockDone; err != nil {
+			t.Fatalf("unlock error: %v", err)
+		}
+		if got := f.hydrator.TXID(); got != 2 {
+			t.Fatalf("TXID after concurrent unlock = %s, want 2", got)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		meta, err := os.ReadFile(path + ".meta")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.TrimSpace(string(meta)); got != "2" {
+			t.Fatalf("saved applied position = %s, want 2", got)
+		}
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Size() != 2*4096 {
+			t.Fatalf("hydrated file size = %d, want %d", fi.Size(), 2*4096)
+		}
+	})
+}
+
+func TestHydrator_ApplyLTX_ReaderCloseErrorAfterMutation(t *testing.T) {
+	t.Run("after_mutation_discards_file", func(t *testing.T) {
+		client := &hookOpenReplicaClient{mockReplicaClient: newMockReplicaClient()}
+		fx1 := buildLTXFixtureWithPages(t, 1, 4096, []uint32{1, 2}, 'a')
+		client.addFixture(t, fx1)
+
+		path := filepath.Join(t.TempDir(), "hydrated.db")
+		h := NewHydrator(path, true, 4096, client, slog.Default())
+		if err := h.Init(); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Restore(context.Background(), []*ltx.FileInfo{fx1.info}); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		fx2 := buildLTXFixtureWithPages(t, 2, 4096, []uint32{1, 2}, 'b')
+		client.addFixture(t, fx2)
+		client.onOpen = func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, bool, error) {
+			if level == 0 && minTXID == 2 && maxTXID == 2 {
+				return &hydrationTestReader{
+					Reader: bytes.NewReader(fx2.data),
+					err:    errors.New("injected reader close failure"),
+				}, true, nil
+			}
+			return nil, false, nil
+		}
+
+		h2 := NewHydrator(path, true, 4096, client, slog.Default())
+		if err := h2.Init(); err != nil {
+			t.Fatal(err)
+		}
+		err := h2.CatchUp(context.Background(), 1, 2)
+		if err == nil || !strings.Contains(err.Error(), "injected reader close failure") {
+			t.Fatalf("CatchUp error = %v, want injected reader close failure", err)
+		}
+		if closeErr := h2.Close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+
+		if _, statErr := os.Stat(path + ".meta"); !os.IsNotExist(statErr) {
+			meta, _ := os.ReadFile(path + ".meta")
+			t.Fatalf("expected .meta to be removed after post-mutation reader close error, got %q (stat err: %v)", strings.TrimSpace(string(meta)), statErr)
+		}
+		if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+			t.Fatalf("expected hydrated file to be removed after post-mutation reader close error (stat err: %v)", statErr)
+		}
+	})
+
+	t.Run("before_mutation_preserves_file", func(t *testing.T) {
+		client := &hookOpenReplicaClient{mockReplicaClient: newMockReplicaClient()}
+		fx1 := buildLTXFixtureWithPages(t, 1, 4096, []uint32{1, 2}, 'a')
+		client.addFixture(t, fx1)
+
+		path := filepath.Join(t.TempDir(), "hydrated.db")
+		h := NewHydrator(path, true, 4096, client, slog.Default())
+		if err := h.Init(); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Restore(context.Background(), []*ltx.FileInfo{fx1.info}); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		fx2 := buildLTXFixtureWithPages(t, 2, 4096, []uint32{1, 2}, 'b')
+		client.addFixture(t, fx2)
+		client.onOpen = func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, bool, error) {
+			if level == 0 && minTXID == 2 && maxTXID == 2 {
+				return &hydrationTestReader{
+					Reader: bytes.NewReader([]byte("bad")),
+					err:    errors.New("injected reader close failure"),
+				}, true, nil
+			}
+			return nil, false, nil
+		}
+
+		h2 := NewHydrator(path, true, 4096, client, slog.Default())
+		if err := h2.Init(); err != nil {
+			t.Fatal(err)
+		}
+		err := h2.ApplyLTX(context.Background(), fx2.info)
+		if err == nil {
+			t.Fatal("expected ApplyLTX error on truncated header")
+		}
+		if h2.tainted.Load() {
+			t.Fatal("expected pre-mutation ApplyLTX failure not to taint hydrator")
+		}
+		if closeErr := h2.Close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+
+		meta, err := os.ReadFile(path + ".meta")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.TrimSpace(string(meta)); got != "1" {
+			t.Fatalf("saved applied position = %s, want 1", got)
+		}
+	})
+}
