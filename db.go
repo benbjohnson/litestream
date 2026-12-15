@@ -692,27 +692,31 @@ func (db *DB) ResetLocalState(ctx context.Context) error {
 		"meta_path", db.metaPath,
 		"ltx_dir", db.LTXDir())
 
-	// Invalidate cached state before removal begins and again on every exit so
-	// a partial RemoveAll failure or a concurrent executor cannot leave or
-	// republish pre-reset state.
-	invalidateResetState := func() {
-		db.maxLTXFileInfos.Lock()
-		db.maxLTXFileInfos.m = make(map[int]*ltx.FileInfo)
-		db.maxLTXFileInfos.Unlock()
-
-		db.invalidatePosCache()
-
+	// Invalidate the idle fast-path cache before removal begins and again on
+	// every exit so a partial RemoveAll failure or a concurrent executor cannot
+	// leave or republish pre-reset idle state. Keep db.pos and maxLTXFileInfos
+	// intact until RemoveAll succeeds so a partial reset surfaces the missing
+	// L0 anchor error instead of silently reusing TXID 1.
+	invalidateIdleState := func() {
+		db.invalidateIdleCache()
 		db.mu.Lock()
 		db.idle.clear()
 		db.mu.Unlock()
 	}
-	invalidateResetState()
-	defer invalidateResetState()
+	invalidateIdleState()
+	defer invalidateIdleState()
 
 	// Remove all LTX files
 	if err := os.RemoveAll(db.LTXDir()); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove ltx directory: %w", err)
 	}
+
+	// Clear cached LTX file info and position only after removal succeeds.
+	db.maxLTXFileInfos.Lock()
+	db.maxLTXFileInfos.m = make(map[int]*ltx.FileInfo)
+	db.maxLTXFileInfos.Unlock()
+
+	db.invalidatePosCache()
 
 	db.Logger.Info("local state reset complete, next sync will create fresh snapshot")
 	return nil

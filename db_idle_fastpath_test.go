@@ -575,66 +575,84 @@ func TestDB_IdleMonitorFastPath_PartialResetInvalidatesIdleState(t *testing.T) {
 		t.Skip("chmod read-only test skipped when running as root")
 	}
 
-	db, s := newWALResetTestDB(t)
-	ctx := t.Context()
+	runCase := func(t *testing.T, initialUploads int) {
+		db, s := newWALResetTestDB(t)
+		db.ShutdownSyncTimeout = 200 * time.Millisecond
+		ctx := t.Context()
 
-	var noopCount atomic.Int64
-	db.onWALIndexMaxFrame = func() {
-		noopCount.Add(1)
+		for range initialUploads {
+			if _, err := s.Exec("INSERT INTO data(value) VALUES (zeroblob(100))"); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.SyncAndWait(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Confirm idle skip works before partial reset.
+		skippedBefore := testutil.ToFloat64(syncSkippedCounterVec.WithLabelValues(db.Path()))
+		if err := db.syncMonitor(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := testutil.ToFloat64(syncSkippedCounterVec.WithLabelValues(db.Path())); got != skippedBefore+1 {
+			t.Fatalf("expected idle skip before partial reset: before=%v after=%v", skippedBefore, got)
+		}
+
+		// Create a non-empty sibling level directory and make it read-only so
+		// os.RemoveAll removes L0 but fails on the sibling directory.
+		siblingDir := db.LTXLevelDir(1)
+		if err := os.MkdirAll(siblingDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		siblingFile := filepath.Join(siblingDir, "keep")
+		if err := os.WriteFile(siblingFile, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(siblingDir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(siblingDir, 0o755)
+		})
+
+		if err := db.ResetLocalState(ctx); err == nil {
+			t.Fatal("expected ResetLocalState to return permission error on read-only sibling dir")
+		}
+
+		// Restore permissions while L0 remains deleted.
+		if err := os.Chmod(siblingDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// Next monitor tick MUST verify (not skip) and report the missing L0 anchor
+		// rather than silently reusing TXID 1.
+		skippedAfterReset := testutil.ToFloat64(syncSkippedCounterVec.WithLabelValues(db.Path()))
+		if err := db.syncMonitor(ctx); err == nil {
+			t.Fatal("expected monitor tick after partial ResetLocalState to return missing-anchor error")
+		}
+		if got := testutil.ToFloat64(syncSkippedCounterVec.WithLabelValues(db.Path())); got != skippedAfterReset {
+			t.Fatalf("expected monitor tick after partial ResetLocalState not to skip: before=%v after=%v", skippedAfterReset, got)
+		}
+
+		// Commit a new row and verify SyncAndWait also returns the missing-anchor error
+		// instead of silently acknowledging a stale replica.
+		if _, err := s.Exec("INSERT INTO data(value) VALUES (zeroblob(100))"); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.SyncAndWait(ctx); err == nil {
+			t.Fatal("expected SyncAndWait after partial ResetLocalState to return missing-anchor error")
+		}
+
+		// Complete reset cleanly so t.Cleanup Close exits without error.
+		if err := db.ResetLocalState(ctx); err != nil {
+			t.Fatal(err)
+		}
 	}
 
-	if _, err := s.Exec("INSERT INTO data(value) VALUES (zeroblob(100))"); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Sync(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	// Confirm idle skip works before partial reset.
-	noopCount.Store(0)
-	if err := db.syncMonitor(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if got := noopCount.Load(); got != 0 {
-		t.Fatalf("expected idle skip before partial reset, got %d NOOP calls", got)
-	}
-
-	// Create a non-empty sibling level directory and make it read-only so
-	// os.RemoveAll removes L0 but fails on the sibling directory.
-	siblingDir := db.LTXLevelDir(1)
-	if err := os.MkdirAll(siblingDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	siblingFile := filepath.Join(siblingDir, "keep")
-	if err := os.WriteFile(siblingFile, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(siblingDir, 0o555); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_ = os.Chmod(siblingDir, 0o755)
+	t.Run("AfterTXID1Upload", func(t *testing.T) {
+		runCase(t, 1)
 	})
-
-	err := db.ResetLocalState(ctx)
-	if err == nil {
-		t.Fatal("expected ResetLocalState to return permission error on read-only sibling dir")
-	}
-
-	// Restore permissions for cleanup/subsequent sync, while L0 remains deleted.
-	if err := os.Chmod(siblingDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	// Next monitor tick MUST verify (not skip) and recreate L0 TXID 1.
-	skippedBefore := testutil.ToFloat64(syncSkippedCounterVec.WithLabelValues(db.Path()))
-	if err := db.syncMonitor(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if got := testutil.ToFloat64(syncSkippedCounterVec.WithLabelValues(db.Path())); got != skippedBefore {
-		t.Fatalf("expected monitor tick after partial ResetLocalState not to skip: before=%v after=%v", skippedBefore, got)
-	}
-	if got := noopCount.Load(); got == 0 {
-		t.Fatal("expected monitor tick after partial ResetLocalState to run full verification")
-	}
+	t.Run("AfterTXID2Upload", func(t *testing.T) {
+		runCase(t, 2)
+	})
 }
