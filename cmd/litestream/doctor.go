@@ -793,6 +793,12 @@ func applyYAMLFixes(raw []byte, fixes []replicaFix, replicasFixes []replicasFix)
 	if root.Kind != yaml.MappingNode {
 		return nil, fmt.Errorf("expected top-level YAML mapping")
 	}
+	if root.Anchor != "" {
+		return nil, fmt.Errorf("refusing to rewrite anchored root mapping (&%s)", root.Anchor)
+	}
+	if findMappingValue(root, "<<") != nil {
+		return nil, fmt.Errorf("refusing to rewrite root mapping using YAML merge key (<<)")
+	}
 	dbsNode, err := findUniqueMappingValue(root, "dbs")
 	if err != nil {
 		return nil, err

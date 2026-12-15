@@ -91,15 +91,13 @@ func planReplicasRewriteEdits(raw []byte, lineStarts []int, dbsNode *yaml.Node, 
 		return nil, fmt.Errorf("refusing to rewrite 'replicas' with %d entries in db entry %d", len(replicasVal.Content), fix.dbIndex)
 	}
 
+	if err := rejectYAMLAnchorsAliasesAndMerges(replicasVal, fmt.Sprintf("db entry %d replicas subtree", fix.dbIndex)); err != nil {
+		return nil, err
+	}
+
 	repNode := replicasVal.Content[0]
 	if repNode == nil || repNode.Kind != yaml.MappingNode {
 		return nil, fmt.Errorf("refusing to rewrite non-mapping replica in db entry %d (aliases and templates are not modified automatically)", fix.dbIndex)
-	}
-	if repNode.Anchor != "" {
-		return nil, fmt.Errorf("refusing to rewrite anchored replica mapping in db entry %d (&%s)", fix.dbIndex, repNode.Anchor)
-	}
-	if findMappingValue(repNode, "<<") != nil {
-		return nil, fmt.Errorf("refusing to rewrite replica using YAML merge key (<<) in db entry %d", fix.dbIndex)
 	}
 
 	keyEdit, err := planReplicasKeyEdit(raw, lineStarts, replicasKey)
@@ -235,13 +233,9 @@ func planFlowReplicasSequenceEdits(raw []byte, lineStarts []int, seqNode, repNod
 		case ' ', '\t', '\r', '\n':
 			i++
 		case '#':
-			if i == 0 || isYAMLWhitespace(raw[i-1]) {
-				for i < len(raw) && raw[i] != '\n' {
-					i++
-				}
-				continue
+			for i < len(raw) && raw[i] != '\n' {
+				i++
 			}
-			return nil, fmt.Errorf("unexpected '#' after flow replica mapping")
 		case ',':
 			if trailingCommaOff >= 0 {
 				return nil, fmt.Errorf("unexpected extra comma in flow replicas sequence")
@@ -268,7 +262,11 @@ func planFlowReplicasSequenceEdits(raw []byte, lineStarts []int, seqNode, repNod
 		{start: closeOff, end: closeOff + 1, replacement: ""},
 	}
 	if trailingCommaOff >= 0 {
-		edits = append(edits, byteSpanEdit{start: trailingCommaOff, end: trailingCommaOff + 1, replacement: ""})
+		commaReplacement := ""
+		if trailingCommaOff+1 < len(raw) && raw[trailingCommaOff+1] == '#' && (trailingCommaOff == 0 || !isYAMLWhitespace(raw[trailingCommaOff-1])) {
+			commaReplacement = " "
+		}
+		edits = append(edits, byteSpanEdit{start: trailingCommaOff, end: trailingCommaOff + 1, replacement: commaReplacement})
 	}
 	return edits, nil
 }
@@ -278,10 +276,11 @@ func findMatchingFlowClose(raw []byte, start int, openCh, closeCh byte) (int, er
 		return -1, fmt.Errorf("expected %q at flow start", openCh)
 	}
 	depth := 0
+	inPlainScalar := false
 	for i := start; i < len(raw); {
 		b := raw[i]
 		switch {
-		case b == '\'' && (i == start || isYAMLFlowQuoteBoundary(raw[i-1])):
+		case b == '\'' && !inPlainScalar:
 			i++
 			for i < len(raw) {
 				if raw[i] == '\'' {
@@ -294,7 +293,7 @@ func findMatchingFlowClose(raw []byte, start int, openCh, closeCh byte) (int, er
 				}
 				i++
 			}
-		case b == '"' && (i == start || isYAMLFlowQuoteBoundary(raw[i-1])):
+		case b == '"' && !inPlainScalar:
 			i++
 			for i < len(raw) {
 				if raw[i] == '\\' {
@@ -307,20 +306,34 @@ func findMatchingFlowClose(raw []byte, start int, openCh, closeCh byte) (int, er
 				}
 				i++
 			}
-		case b == '#' && (i == 0 || isYAMLWhitespace(raw[i-1])):
+		case b == '#' && (!inPlainScalar || i == 0 || isYAMLWhitespace(raw[i-1])):
 			for i < len(raw) && raw[i] != '\n' {
 				i++
 			}
+			inPlainScalar = false
 		case b == openCh:
 			depth++
+			inPlainScalar = false
 			i++
 		case b == closeCh:
 			depth--
+			inPlainScalar = false
 			if depth == 0 {
 				return i, nil
 			}
 			i++
+		case b == '{' || b == '}' || b == '[' || b == ']' || b == ',':
+			inPlainScalar = false
+			i++
+		case b == ':':
+			if !inPlainScalar || i+1 >= len(raw) || isYAMLWhitespace(raw[i+1]) || isYAMLFlowIndicator(raw[i+1]) {
+				inPlainScalar = false
+			}
+			i++
+		case isYAMLWhitespace(b):
+			i++
 		default:
+			inPlainScalar = true
 			i++
 		}
 	}
@@ -331,8 +344,37 @@ func isYAMLWhitespace(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
 
-func isYAMLFlowQuoteBoundary(b byte) bool {
-	return isYAMLWhitespace(b) || b == '{' || b == '[' || b == ',' || b == ':'
+func isYAMLFlowIndicator(b byte) bool {
+	return b == ',' || b == '[' || b == ']' || b == '{' || b == '}'
+}
+
+func rejectYAMLAnchorsAliasesAndMerges(node *yaml.Node, contextLabel string) error {
+	if node == nil {
+		return nil
+	}
+	if node.Kind == yaml.AliasNode {
+		return fmt.Errorf("refusing to rewrite %s containing YAML alias (*%s)", contextLabel, node.Value)
+	}
+	if node.Anchor != "" {
+		return fmt.Errorf("refusing to rewrite %s containing YAML anchor (&%s)", contextLabel, node.Anchor)
+	}
+	if node.Tag == "!!merge" {
+		return fmt.Errorf("refusing to rewrite %s containing YAML merge key (<<)", contextLabel)
+	}
+	if node.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			key := node.Content[i]
+			if key.Value == "<<" || key.Tag == "!!merge" {
+				return fmt.Errorf("refusing to rewrite %s containing YAML merge key (<<)", contextLabel)
+			}
+		}
+	}
+	for _, child := range node.Content {
+		if err := rejectYAMLAnchorsAliasesAndMerges(child, contextLabel); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func migrateDecodedReplicasToReplica(doc any, dbIndex int) error {

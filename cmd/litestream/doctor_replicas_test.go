@@ -293,6 +293,42 @@ dbs:
 			wantAbsent: []string{`'replicas':`},
 		},
 		{
+			name: "FlowSequenceWithPlainScalarApostrophe",
+			input: `dbs:
+  - path: /tmp/apostrophe.db
+    replicas: [{type: file, path: /tmp/backup '23}]
+`,
+			wantSubstrings: []string{
+				"replica: {type: file, path: /tmp/backup '23}",
+			},
+			wantAbsent: []string{"replicas:"},
+		},
+		{
+			name: "FlowSequenceCommentDirectlyAfterTrailingComma",
+			input: `dbs:
+  - path: /tmp/comma-comment.db
+    replicas: [{url: file:///tmp/backup},# keep
+    ]
+`,
+			wantSubstrings: []string{
+				"replica: {url: file:///tmp/backup} # keep",
+			},
+			wantAbsent: []string{"replicas:"},
+		},
+		{
+			name: "FlowSequenceCommentDirectlyAfterInnerComma",
+			input: `dbs:
+  - path: /tmp/inner-comma-comment.db
+    replicas: [{type: file,# keep } inside
+      path: /tmp/backup}]
+`,
+			wantSubstrings: []string{
+				"replica: {type: file,# keep } inside",
+				"path: /tmp/backup}",
+			},
+			wantAbsent: []string{"replicas:"},
+		},
+		{
 			name:  "UTF8BOMAndCRLF",
 			input: "\xEF\xBB\xBFdbs:\r\n  - path: /tmp/bom.db\r\n    replicas:\r\n      - url: file:///tmp/backup\r\n",
 			wantSubstrings: []string{
@@ -519,6 +555,104 @@ dbs:
 	if !os.SameFile(firstInfo, secondInfo) {
 		t.Errorf("second -fix replaced file inode")
 	}
+
+	t.Run("FlowPlainScalarApostropheAndCommaCommentWithS3Pin", func(t *testing.T) {
+		cfgPath2 := filepath.Join(dir, "flow-edge-s3.yml")
+		cfgYAML2 := `dbs:
+  - path: /tmp/a.db
+    replicas: [{type: s3, bucket: my-bucket, path: archives '23}]
+  - path: /tmp/b.db
+    replicas: [{url: s3://my-bucket/db},# keep
+    ]
+  - path: /tmp/c.db
+    replicas: [{type: s3,# keep } inner
+      bucket: my-bucket, path: archives '24}]
+`
+		if err := os.WriteFile(cfgPath2, []byte(cfgYAML2), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var out, errBuf bytes.Buffer
+		cmd2 := &DoctorCommand{stdout: &out, stderr: &errBuf}
+		if err := cmd2.Run(t.Context(), []string{"-config", cfgPath2, "-fix", "-json"}); err != nil {
+			t.Fatalf("first Run(-fix): %v\nstdout: %s\nstderr: %s", err, out.String(), errBuf.String())
+		}
+
+		var rep DoctorReport
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+			t.Fatalf("unmarshal report: %v", err)
+		}
+		if !rep.Fixed || len(rep.Findings) != 6 {
+			t.Fatalf("unexpected report: %+v", rep)
+		}
+		for i, f := range rep.Findings {
+			if f.Status != "ok" || !f.Fixed {
+				t.Errorf("finding[%d] = %+v, want ok & Fixed=true", i, f)
+			}
+		}
+
+		gotBytes, err := os.ReadFile(cfgPath2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := string(gotBytes)
+		for _, want := range []string{
+			"replica: {region: eu-west-1, type: s3, bucket: my-bucket, path: archives '23}",
+			"replica: {region: eu-west-1, url: s3://my-bucket/db} # keep",
+			"replica: {region: eu-west-1, type: s3,# keep } inner",
+			"bucket: my-bucket, path: archives '24}",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("updated config missing %q:\n%s", want, got)
+			}
+		}
+		if strings.Contains(got, "replicas:") {
+			t.Errorf("updated config still contains replicas:\n%s", got)
+		}
+
+		parsed2, err := ParseConfigNoLog(bytes.NewReader(gotBytes), true)
+		if err != nil {
+			t.Fatalf("ParseConfigNoLog(updated): %v", err)
+		}
+		if parsed2.DBs[0].Replica == nil || parsed2.DBs[0].Replica.Path != "archives '23" || parsed2.DBs[0].Replica.Region != "eu-west-1" {
+			t.Errorf("db[0].Replica = %+v, want path=\"archives '23\" region=eu-west-1", parsed2.DBs[0].Replica)
+		}
+		if parsed2.DBs[2].Replica == nil || parsed2.DBs[2].Replica.Path != "archives '24" || parsed2.DBs[2].Replica.Region != "eu-west-1" {
+			t.Errorf("db[2].Replica = %+v, want path=\"archives '24\" region=eu-west-1", parsed2.DBs[2].Replica)
+		}
+
+		// Idempotent second -fix leaves bytes and inode untouched.
+		info1, err := os.Lstat(cfgPath2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+		errBuf.Reset()
+		if err := cmd2.Run(t.Context(), []string{"-config", cfgPath2, "-fix", "-json"}); err != nil {
+			t.Fatalf("second Run(-fix): %v\nstdout: %s", err, out.String())
+		}
+		var rep2 DoctorReport
+		if err := json.Unmarshal(out.Bytes(), &rep2); err != nil {
+			t.Fatal(err)
+		}
+		if rep2.Fixed {
+			t.Errorf("second -fix set Fixed=true: %+v", rep2)
+		}
+		info2, err := os.Lstat(cfgPath2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !os.SameFile(info1, info2) {
+			t.Errorf("second -fix replaced file inode")
+		}
+		gotBytes2, err := os.ReadFile(cfgPath2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(gotBytes, gotBytes2) {
+			t.Errorf("second -fix changed file bytes")
+		}
+	})
 }
 
 func TestDoctorCommand_DeprecatedReplicas_RefusesUnsafeFix(t *testing.T) {
@@ -606,6 +740,14 @@ func TestDoctorCommand_DeprecatedReplicas_RefusesUnsafeFix(t *testing.T) {
 			name: "DuplicateReplicasKey",
 			yaml: "dbs:\n  - path: /tmp/a.db\n    replicas:\n      - url: file:///tmp/b1\n    replicas:\n      - url: file:///tmp/b2\n",
 		},
+		{
+			name: "NestedAnchorAndAliasWithFixableSibling",
+			yaml: "dbs:\n  - path: /tmp/fixable.db\n    replicas: [{url: file:///tmp/ok-backup}]\n  - path: /tmp/a.db\n    replicas: [{type: &backend file, path: /tmp/a-backup}]\n  - path: /tmp/b.db\n    replicas: [{type: *backend, path: /tmp/b-backup}]\n",
+		},
+		{
+			name: "RootMappingAnchorWithFixableDB",
+			yaml: "&root\ndbs:\n  - path: /tmp/a.db\n    replicas:\n      - url: file:///tmp/b1\n",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := isolateAWSEnv(t)
@@ -613,10 +755,21 @@ func TestDoctorCommand_DeprecatedReplicas_RefusesUnsafeFix(t *testing.T) {
 			if err := os.WriteFile(cfgPath, []byte(tc.yaml), 0o600); err != nil {
 				t.Fatal(err)
 			}
+			origInfo, err := os.Lstat(cfgPath)
+			if err != nil {
+				t.Fatal(err)
+			}
 			var stdout, stderr bytes.Buffer
-			err := (&DoctorCommand{stdout: &stdout, stderr: &stderr}).Run(t.Context(), []string{"-config", cfgPath, "-fix", "-json"})
+			err = (&DoctorCommand{stdout: &stdout, stderr: &stderr}).Run(t.Context(), []string{"-config", cfgPath, "-fix", "-json"})
 			if err == nil {
 				t.Fatalf("expected -fix to refuse %s", tc.name)
+			}
+			afterInfo, err := os.Lstat(cfgPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !os.SameFile(origInfo, afterInfo) {
+				t.Errorf("%s: file inode changed despite refusal", tc.name)
 			}
 			afterBytes, err := os.ReadFile(cfgPath)
 			if err != nil {
