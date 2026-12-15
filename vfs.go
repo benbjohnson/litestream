@@ -1045,6 +1045,9 @@ func (h *Hydrator) ApplyLTX(ctx context.Context, info *ltx.FileInfo) (err error)
 	if err := dec.DecodeHeader(); err != nil {
 		return fmt.Errorf("decode header: %w", err)
 	}
+	if dec.Header().Commit == 0 {
+		return fmt.Errorf("unsupported zero-page ltx deletion: level=%d txid=%s-%s", info.Level, info.MinTXID, info.MaxTXID)
+	}
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -1408,6 +1411,32 @@ func (h *Hydrator) truncate(size int64) error {
 		return err
 	}
 	return h.file.Truncate(size)
+}
+
+// appliedBaseTXID returns the highest TXID currently represented by the
+// hydrated file, including any staged deferred-truncation batch.
+// Caller must hold h.mu.
+func (h *Hydrator) appliedBaseTXID() ltx.TXID {
+	if h.deferredTruncate && h.pendingTXID > h.txid {
+		return h.pendingTXID
+	}
+	return h.txid
+}
+
+// checkContinuity verifies that the hydrator's applied base TXID matches
+// expectedBase before applying or certifying an incremental poll batch.
+// Caller must hold h.applyMu.
+func (h *Hydrator) checkContinuity(expectedBase ltx.TXID) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.tainted.Load() || h.err != nil {
+		return nil
+	}
+	base := h.appliedBaseTXID()
+	if base != expectedBase {
+		return fmt.Errorf("hydration continuity gap: hydrator at txid %s, poll started at %s", base, expectedBase)
+	}
+	return nil
 }
 
 // recordAppliedTXID records the TXID of a successfully applied poll batch.
@@ -3283,6 +3312,9 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 			if snapshotErr != nil {
 				return fmt.Errorf("snapshot header: %w", snapshotErr)
 			}
+			if hdr.Commit == 0 {
+				return fmt.Errorf("unsupported zero-page ltx deletion: level=%d txid=%s-%s", snapshot.Level, snapshot.MinTXID, snapshot.MaxTXID)
+			}
 			level0, err = f.pollLevel(ctx, 0, snapshot.MaxTXID, hdr.Commit, true, 0)
 			if err != nil {
 				return fmt.Errorf("poll L0 after snapshot: %w", err)
@@ -3478,7 +3510,10 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 		infos = append(infos, level0.infos...)
 		infos = append(infos, level1.infos...)
 		var applyErr error
-		if len(applied) > 0 {
+		if advanceHydratorTXID && !replaceIndex {
+			applyErr = hydrator.checkContinuity(pos.TXID)
+		}
+		if applyErr == nil && len(applied) > 0 {
 			applyErr = hydrator.applyUpdates(ctx, applied, infos)
 		}
 		var truncateErr error
@@ -3651,6 +3686,9 @@ func (f *VFSFile) pollLevel(ctx context.Context, level int, prevMaxTXID ltx.TXID
 			hdr, err := FetchLTXHeader(ctx, f.client, info)
 			if err != nil {
 				return nil, applied, fmt.Errorf("fetch header: %w", err)
+			}
+			if hdr.Commit == 0 {
+				return nil, applied, fmt.Errorf("unsupported zero-page ltx deletion: level=%d txid=%s-%s", info.Level, info.MinTXID, info.MaxTXID)
 			}
 
 			if hdr.IsSnapshot() {

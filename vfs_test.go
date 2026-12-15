@@ -5877,15 +5877,36 @@ func TestVFSFile_HydrationPersistsAppliedPosition(t *testing.T) {
 			pollDone <- f.pollReplicaClient(context.Background())
 		}()
 
-		<-inApply
+		select {
+		case <-inApply:
+		case err := <-pollDone:
+			t.Fatalf("poll finished before blocking in apply: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for applyUpdates to block")
+		}
 
 		unlockDone := make(chan error, 1)
 		go func() {
 			unlockDone <- f.Unlock(sqlite3vfs.LockNone)
 		}()
 
-		// Give Unlock a moment to contend on applyMu, then release the blocked apply.
-		time.Sleep(10 * time.Millisecond)
+		// Wait until Unlock has acquired f.mu and is contending on hydrator.applyMu.
+		contendDeadline := time.NewTimer(5 * time.Second)
+		defer contendDeadline.Stop()
+		for {
+			if !f.mu.TryLock() {
+				break
+			}
+			f.mu.Unlock()
+			select {
+			case err := <-unlockDone:
+				t.Fatalf("unlock completed before apply released: %v", err)
+			case <-contendDeadline.C:
+				t.Fatal("timed out waiting for unlock to acquire f.mu and contend on applyMu")
+			default:
+				runtime.Gosched()
+			}
+		}
 		close(releaseApply)
 
 		if err := <-pollDone; err != nil {
@@ -6013,6 +6034,310 @@ func TestHydrator_ApplyLTX_ReaderCloseErrorAfterMutation(t *testing.T) {
 			t.Fatal(closeErr)
 		}
 
+		meta, err := os.ReadFile(path + ".meta")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.TrimSpace(string(meta)); got != "1" {
+			t.Fatalf("saved applied position = %s, want 1", got)
+		}
+	})
+}
+
+func TestVFSFile_HydrationContinuityGapDisablesAndDiscards(t *testing.T) {
+	client := newWriteTestReplicaClient()
+	fx1 := buildLTXFixtureWithPages(t, 1, 4096, []uint32{1, 2}, 'a')
+	if _, err := client.WriteLTXFile(context.Background(), 0, 1, 1, bytes.NewReader(fx1.data)); err != nil {
+		t.Fatal(err)
+	}
+
+	vfs := NewVFS(client, slog.Default())
+	dir := t.TempDir()
+	hydrationPath := filepath.Join(dir, "hydrated.db")
+
+	newHandle := func(name, bufName string, withHydration bool) *VFSFile {
+		f := NewVFSFile(client, name, slog.Default())
+		f.vfs = vfs
+		f.replicaURL = "test://shared"
+		f.PollInterval = time.Hour
+		f.writeEnabled = true
+		f.dirty = make(map[uint32]int64)
+		f.syncInterval = 0
+		f.bufferPath = filepath.Join(dir, bufName)
+		if withHydration {
+			f.hydrationPath = hydrationPath
+			f.hydrationPersistent = true
+		}
+		if err := f.Open(); err != nil {
+			t.Fatalf("open %s: %v", name, err)
+		}
+		return f
+	}
+
+	waitHydration := func(f *VFSFile) {
+		t.Helper()
+		deadline := time.NewTimer(5 * time.Second)
+		defer deadline.Stop()
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		for !f.hydrator.Complete() {
+			select {
+			case <-deadline.C:
+				t.Fatalf("timed out waiting for hydration (err=%v)", f.hydrator.Err())
+			case <-ticker.C:
+			}
+		}
+	}
+
+	a := newHandle("a.db", "buf-a", true)
+	waitHydration(a)
+	b := newHandle("b.db", "buf-b", false)
+	defer b.Close()
+
+	// B writes page 2 as 'b' and syncs TX2.
+	if err := b.Lock(sqlite3vfs.LockShared); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Lock(sqlite3vfs.LockReserved); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.WriteAt(bytes.Repeat([]byte{'b'}, 4096), 4096); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Unlock(sqlite3vfs.LockNone); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Sync(0); err != nil {
+		t.Fatal(err)
+	}
+
+	// A takes SHARED then RESERVED and unlocks without writing.
+	// Lock(RESERVED) copies vfs.lastSyncedTXID (2) into A's f.pos without applying TX2 to A's hydrator.
+	if err := a.Lock(sqlite3vfs.LockShared); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Lock(sqlite3vfs.LockReserved); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Unlock(sqlite3vfs.LockNone); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.Pos().TXID; got != 2 {
+		t.Fatalf("A pos = %s, want 2", got)
+	}
+	if got := a.hydrator.TXID(); got != 1 {
+		t.Fatalf("A hydrator TXID = %s, want 1", got)
+	}
+
+	// B writes only page 1 as 'c' and syncs TX3.
+	if err := b.Lock(sqlite3vfs.LockShared); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Lock(sqlite3vfs.LockReserved); err != nil {
+		t.Fatal(err)
+	}
+	page1 := make([]byte, 4096)
+	if _, err := b.ReadAt(page1, 0); err != nil {
+		t.Fatal(err)
+	}
+	page1[128] = 'c'
+	if _, err := b.WriteAt(page1, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Unlock(sqlite3vfs.LockNone); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Sync(0); err != nil {
+		t.Fatal(err)
+	}
+
+	// A polls TX3 (starting from f.pos=2 while hydrator is at 1).
+	// Continuity is broken, so A must disable and discard the unproven hydration copy.
+	err := a.pollReplicaClient(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "continuity") {
+		t.Fatalf("A poll error = %v, want hydration continuity error", err)
+	}
+	if a.hydrator.Complete() {
+		t.Fatal("expected A hydrator to be disabled on continuity gap")
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unproven hydration file and .meta must not be certified as TX3.
+	if _, statErr := os.Stat(hydrationPath + ".meta"); !os.IsNotExist(statErr) {
+		meta, _ := os.ReadFile(hydrationPath + ".meta")
+		t.Fatalf("expected .meta to be discarded after continuity gap, got %q (stat err: %v)", strings.TrimSpace(string(meta)), statErr)
+	}
+
+	// Reopening A with persistent hydration must restore TX1..TX3 and read page 2 = 'b' and page 1 = 'c'.
+	a2 := newHandle("a2.db", "buf-a2", true)
+	defer a2.Close()
+	waitHydration(a2)
+
+	buf := make([]byte, 4096)
+	if _, err := a2.ReadAt(buf, 4096); err != nil {
+		t.Fatal(err)
+	}
+	if buf[128] != 'b' {
+		t.Fatalf("reopened page 2 marker = %q, want 'b'", buf[128])
+	}
+	if _, err := a2.ReadAt(buf, 0); err != nil {
+		t.Fatal(err)
+	}
+	if buf[128] != 'c' {
+		t.Fatalf("reopened page 1 marker = %q, want 'c'", buf[128])
+	}
+}
+
+func buildZeroPageDeletionFixture(t *testing.T, txid ltx.TXID, preApplyChecksum ltx.Checksum) *ltxFixture {
+	t.Helper()
+	var buf bytes.Buffer
+	enc, err := ltx.NewEncoder(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := enc.EncodeHeader(ltx.Header{
+		Version:          ltx.Version,
+		PageSize:         4096,
+		Commit:           0,
+		MinTXID:          txid,
+		MaxTXID:          txid,
+		Timestamp:        time.Now().UnixMilli(),
+		PreApplyChecksum: preApplyChecksum,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	enc.SetPostApplyChecksum(ltx.ChecksumFlag)
+	if err := enc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data := buf.Bytes()
+	return &ltxFixture{
+		info: &ltx.FileInfo{
+			Level:     0,
+			MinTXID:   txid,
+			MaxTXID:   txid,
+			Size:      int64(len(data)),
+			CreatedAt: time.Now(),
+		},
+		data: data,
+	}
+}
+
+func TestVFSFile_ZeroPageLTXDeletionRejected(t *testing.T) {
+	// Build a checksum-verified TX1 (2 pages) and TX2 (Commit=0 deletion).
+	var buf1 bytes.Buffer
+	enc1, err := ltx.NewEncoder(&buf1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := enc1.EncodeHeader(ltx.Header{
+		Version:   ltx.Version,
+		PageSize:  4096,
+		Commit:    2,
+		MinTXID:   1,
+		MaxTXID:   1,
+		Timestamp: time.Now().UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var chksum ltx.Checksum
+	for _, pgno := range []uint32{1, 2} {
+		page := bytes.Repeat([]byte{'a'}, 4096)
+		if pgno == 1 {
+			copy(page[:16], "SQLite format 3\x00")
+			binary.BigEndian.PutUint16(page[16:18], 4096)
+		}
+		if err := enc1.EncodePage(ltx.PageHeader{Pgno: pgno}, page); err != nil {
+			t.Fatal(err)
+		}
+		chksum = ltx.ChecksumFlag | (chksum ^ ltx.ChecksumPage(pgno, page))
+	}
+	enc1.SetPostApplyChecksum(chksum)
+	if err := enc1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data1 := buf1.Bytes()
+	fx1 := &ltxFixture{
+		info: &ltx.FileInfo{Level: 0, MinTXID: 1, MaxTXID: 1, Size: int64(len(data1)), CreatedAt: time.Now()},
+		data: data1,
+	}
+	fx2 := buildZeroPageDeletionFixture(t, 2, chksum)
+
+	t.Run("poll_rejects_commit_zero", func(t *testing.T) {
+		client := newMockReplicaClient()
+		client.addFixture(t, fx1)
+
+		f := NewVFSFile(client, "zero-poll.db", slog.Default())
+		f.PollInterval = time.Hour
+		if err := f.Open(); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(t.TempDir(), "hydrated.db")
+		f.hydrator = NewHydrator(path, true, 4096, client, slog.Default())
+		if err := f.hydrator.Init(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.hydrator.Restore(context.Background(), []*ltx.FileInfo{fx1.info}); err != nil {
+			t.Fatal(err)
+		}
+		f.hydrator.SetComplete()
+
+		client.addFixture(t, fx2)
+		err := f.pollReplicaClient(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "zero-page") {
+			t.Fatalf("poll error = %v, want unsupported zero-page deletion error", err)
+		}
+		if got := f.Pos().TXID; got != 1 {
+			t.Fatalf("Pos().TXID = %s, want 1", got)
+		}
+		if got := f.hydrator.TXID(); got != 1 {
+			t.Fatalf("hydrator TXID = %s, want 1", got)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		meta, err := os.ReadFile(path + ".meta")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.TrimSpace(string(meta)); got != "1" {
+			t.Fatalf("saved applied position = %s, want 1", got)
+		}
+	})
+
+	t.Run("catchup_rejects_commit_zero", func(t *testing.T) {
+		client := newMockReplicaClient()
+		client.addFixture(t, fx1)
+
+		path := filepath.Join(t.TempDir(), "hydrated.db")
+		h := NewHydrator(path, true, 4096, client, slog.Default())
+		if err := h.Init(); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Restore(context.Background(), []*ltx.FileInfo{fx1.info}); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		client.addFixture(t, fx2)
+		h2 := NewHydrator(path, true, 4096, client, slog.Default())
+		if err := h2.Init(); err != nil {
+			t.Fatal(err)
+		}
+		err := h2.CatchUp(context.Background(), 1, 2)
+		if err == nil || !strings.Contains(err.Error(), "zero-page") {
+			t.Fatalf("CatchUp error = %v, want unsupported zero-page deletion error", err)
+		}
+		if got := h2.TXID(); got != 1 {
+			t.Fatalf("hydrator TXID = %s, want 1", got)
+		}
+		if err := h2.Close(); err != nil {
+			t.Fatal(err)
+		}
 		meta, err := os.ReadFile(path + ".meta")
 		if err != nil {
 			t.Fatal(err)
