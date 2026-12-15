@@ -2645,26 +2645,39 @@ func (f *VFSFile) syncToRemoteWithLock() error {
 		f.vfs.writeMu.Unlock()
 	}
 
-	// Reconcile any deferred poll updates from older TXIDs before merging our
-	// newly synced pages so Unlock(LockNone) cannot later regress f.commit or
-	// overwrite f.index with stale pending state.
-	hadPendingTruncate := f.pendingReplace || f.pendingShrinkCommit > 0
-	if f.pendingReplace {
-		f.index = f.pending
-		f.cache.Purge()
-	} else if f.pendingShrinkCommit > 0 || len(f.pending) > 0 {
-		if f.pendingShrinkCommit > 0 {
-			prunePageIndexAndCache(f.index, f.cache, f.pendingShrinkCommit)
+	// Keep remote pending updates deferred while SHARED is held so sync does
+	// not publish another handle's pages into a pinned read snapshot. When
+	// SHARED is held, overlay our locally synced pages onto f.pending so
+	// Unlock(LockNone) preserves them and clear stale pending commit state
+	// superseded by this sync.
+	var hadPendingTruncate bool
+	if f.lockType < sqlite3vfs.LockShared {
+		hadPendingTruncate = f.pendingReplace || f.pendingShrinkCommit > 0
+		if f.pendingReplace {
+			f.index = f.pending
+			f.cache.Purge()
+		} else if f.pendingShrinkCommit > 0 || len(f.pending) > 0 {
+			if f.pendingShrinkCommit > 0 {
+				prunePageIndexAndCache(f.index, f.cache, f.pendingShrinkCommit)
+			}
+			mergePageIndexes(f.index, nil, f.pending, nil)
+			for k := range f.pending {
+				f.cache.Remove(k)
+			}
 		}
-		mergePageIndexes(f.index, nil, f.pending, nil)
-		for k := range f.pending {
-			f.cache.Remove(k)
+		f.pending = make(map[uint32]ltx.PageIndexElem)
+		f.pendingReplace = false
+		f.pendingCommit = 0
+		f.pendingShrinkCommit = 0
+	} else {
+		if f.pendingReplace || len(f.pending) > 0 {
+			mergePageIndexes(f.pending, nil, encoded.index, nil)
+		}
+		f.pendingCommit = 0
+		if f.pendingShrinkCommit > 0 && f.commit > f.pendingShrinkCommit {
+			f.pendingShrinkCommit = 0
 		}
 	}
-	f.pending = make(map[uint32]ltx.PageIndexElem)
-	f.pendingReplace = false
-	f.pendingCommit = 0
-	f.pendingShrinkCommit = 0
 
 	mergePageIndexes(f.index, nil, encoded.index, nil)
 
@@ -2958,6 +2971,12 @@ func (f *VFSFile) Lock(elock sqlite3vfs.LockType) error {
 	}
 
 	if f.writeEnabled && elock >= sqlite3vfs.LockReserved && !f.inTransaction {
+		// Reject a write upgrade when remote updates are deferred behind a
+		// pinned SHARED snapshot so a writer cannot encode against a stale
+		// index or pre-shrink commit size.
+		if f.pendingReplace || f.pendingCommit > 0 || f.pendingShrinkCommit > 0 || len(f.pending) > 0 {
+			return sqlite3vfs.BusyError
+		}
 		if f.vfs != nil {
 			f.vfs.writeMu.Lock()
 			if f.vfs.writeFile != nil && f.vfs.writeFile != f {

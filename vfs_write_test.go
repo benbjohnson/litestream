@@ -2411,7 +2411,7 @@ func TestVFSFile_WritableFileSizeAfterSyncFlush(t *testing.T) {
 	// reporting "database disk image is malformed".
 	for trial := range 10 {
 		client := newWriteTestReplicaClient()
-		vfs := NewVFS(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		vfs := &snapshotTestVFS{VFS: NewVFS(client, slog.New(slog.NewTextHandler(io.Discard, nil)))}
 		vfs.WriteEnabled = true
 		vfs.WriteSyncInterval = 25 * time.Millisecond
 		vfs.PollInterval = time.Hour // Keep poll from repopulating index between sync and read.
@@ -2460,20 +2460,60 @@ func TestVFSFile_WritableFileSizeAfterSyncFlush(t *testing.T) {
 			t.Fatalf("trial %d: commit: %v", trial, err)
 		}
 
-		// Delete a few rows to exercise freelist updates, then wait for background sync flush.
+		// Record uploaded L0 count before final DELETE so the wait below cannot
+		// be satisfied by an earlier CREATE/INSERT upload.
+		client.mu.Lock()
+		l0BeforeDelete := len(client.ltxFiles[0])
+		client.mu.Unlock()
+
+		// Delete a few rows to exercise freelist updates, then wait deterministically
+		// for the final upload to land and f.dirty to be cleared.
 		if _, err := db.Exec(`DELETE FROM items WHERE id <= 10`); err != nil {
 			_ = db.Close()
 			t.Fatalf("trial %d: delete: %v", trial, err)
 		}
+		if vfs.file == nil {
+			_ = db.Close()
+			t.Fatalf("trial %d: VFSFile was not captured", trial)
+		}
 		deadline := time.Now().Add(2 * time.Second)
+		flushed := false
 		for time.Now().Before(deadline) {
 			client.mu.Lock()
-			n := len(client.ltxFiles[0])
+			l0Count := len(client.ltxFiles[0])
 			client.mu.Unlock()
-			if n > 0 {
+			vfs.file.mu.Lock()
+			dirtyN := len(vfs.file.dirty)
+			vfs.file.mu.Unlock()
+			if l0Count > l0BeforeDelete && dirtyN == 0 {
+				flushed = true
 				break
 			}
 			time.Sleep(10 * time.Millisecond)
+		}
+		if !flushed {
+			_ = db.Close()
+			t.Fatalf("trial %d: timed out waiting for final sync flush and dirty clear", trial)
+		}
+
+		// Assert FileSize() matches SQLite's page_count * page_size before any poll runs.
+		var pageCount, pageSize int64
+		if err := db.QueryRow(`PRAGMA page_count`).Scan(&pageCount); err != nil {
+			_ = db.Close()
+			t.Fatalf("trial %d: pragma page_count: %v", trial, err)
+		}
+		if err := db.QueryRow(`PRAGMA page_size`).Scan(&pageSize); err != nil {
+			_ = db.Close()
+			t.Fatalf("trial %d: pragma page_size: %v", trial, err)
+		}
+		gotSize, err := vfs.file.FileSize()
+		if err != nil {
+			_ = db.Close()
+			t.Fatalf("trial %d: FileSize: %v", trial, err)
+		}
+		if wantSize := pageCount * pageSize; gotSize != wantSize {
+			_ = db.Close()
+			t.Fatalf("trial %d: FileSize() = %d, want %d (%d pages * %d)", trial, gotSize, wantSize, pageCount, pageSize)
 		}
 
 		var count int
@@ -2544,8 +2584,20 @@ func TestVFSFile_WritableSyncClearsStalePendingCommit(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Upgrade to RESERVED/EXCLUSIVE (syncing expectedTXID via lastSyncedTXID),
-		// grow DB to 6 pages, end transaction to SHARED, and flush via Sync(0).
+		// Stale upgrade to RESERVED while remote pending updates exist must return BusyError
+		// so the connection releases its pinned SHARED snapshot before writing.
+		if err := f.Lock(sqlite3vfs.LockReserved); !errors.Is(err, sqlite3vfs.BusyError) {
+			t.Fatalf("stale Lock(RESERVED) = %v, want BusyError", err)
+		}
+		if err := f.Unlock(sqlite3vfs.LockNone); err != nil {
+			t.Fatal(err)
+		}
+
+		// Re-acquire locks against the refreshed TXID 2 base, grow DB to 6 pages,
+		// end transaction to SHARED, and flush via Sync(0).
+		if err := f.Lock(sqlite3vfs.LockShared); err != nil {
+			t.Fatal(err)
+		}
 		if err := f.Lock(sqlite3vfs.LockReserved); err != nil {
 			t.Fatal(err)
 		}
@@ -2864,4 +2916,279 @@ func TestVFSFile_WritableTruncate_HydratorFailureDisablesAndTaints(t *testing.T)
 		t.Fatal("expected hydrator to be tainted after Truncate failure")
 	}
 	_ = f.Close()
+}
+
+func TestVFSFile_WritableDeferredShrink(t *testing.T) {
+	const pageSize = 4096
+
+	for _, hydrated := range []bool{false, true} {
+		for _, regrow := range []bool{false, true} {
+			name := fmt.Sprintf("hydrated=%t/regrow=%t", hydrated, regrow)
+			t.Run(name, func(t *testing.T) {
+				client := newWriteTestReplicaClient()
+				createTestLTXFile(t, client, 1, pageSize, 4, map[uint32][]byte{
+					1: bytes.Repeat([]byte{'a'}, pageSize),
+					2: bytes.Repeat([]byte{'a'}, pageSize),
+					3: bytes.Repeat([]byte{'a'}, pageSize),
+					4: bytes.Repeat([]byte{'a'}, pageSize),
+				})
+
+				vfs := NewVFS(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+				vfs.WriteEnabled = true
+				vfs.PollInterval = time.Hour
+				vfs.WriteSyncInterval = 0
+				vfs.HydrationEnabled = hydrated
+				vfs.WriteBufferPath = filepath.Join(t.TempDir(), "write-buffer")
+
+				a := openWriteVFSFile(t, vfs)
+				b := openWriteVFSFile(t, vfs)
+				if hydrated {
+					waitForHydration(t, a)
+					waitForHydration(t, b)
+				}
+
+				// A holds SHARED pinned at TXID 1 (4 pages).
+				if err := a.Lock(sqlite3vfs.LockShared); err != nil {
+					t.Fatal(err)
+				}
+
+				// B shrinks to 2 pages, writes page 1, and syncs TXID 2.
+				if err := b.Lock(sqlite3vfs.LockShared); err != nil {
+					t.Fatal(err)
+				}
+				if err := b.Lock(sqlite3vfs.LockReserved); err != nil {
+					t.Fatal(err)
+				}
+				if err := b.Lock(sqlite3vfs.LockExclusive); err != nil {
+					t.Fatal(err)
+				}
+				if err := b.Truncate(2 * pageSize); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := b.WriteAt(bytes.Repeat([]byte{'b'}, pageSize), 0); err != nil {
+					t.Fatal(err)
+				}
+				if err := b.Unlock(sqlite3vfs.LockShared); err != nil {
+					t.Fatal(err)
+				}
+				if err := b.Sync(0); err != nil {
+					t.Fatal(err)
+				}
+				if err := b.Unlock(sqlite3vfs.LockNone); err != nil {
+					t.Fatal(err)
+				}
+
+				// A polls while holding SHARED; TXID 2 shrink is deferred.
+				if err := a.pollReplicaClient(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+
+				// Stale upgrade on A must be rejected with BusyError so A cannot
+				// encode against the pre-shrink 4-page base.
+				if err := a.Lock(sqlite3vfs.LockReserved); !errors.Is(err, sqlite3vfs.BusyError) {
+					t.Fatalf("stale Lock(RESERVED) = %v, want BusyError", err)
+				}
+
+				// A releases SHARED to NONE, applying the deferred shrink to 2 pages.
+				if err := a.Unlock(sqlite3vfs.LockNone); err != nil {
+					t.Fatal(err)
+				}
+
+				// A retries from the refreshed 2-page base.
+				if err := a.Lock(sqlite3vfs.LockShared); err != nil {
+					t.Fatal(err)
+				}
+				if err := a.Lock(sqlite3vfs.LockReserved); err != nil {
+					t.Fatal(err)
+				}
+				if err := a.Lock(sqlite3vfs.LockExclusive); err != nil {
+					t.Fatal(err)
+				}
+				if regrow {
+					if _, err := a.WriteAt(bytes.Repeat([]byte{'d'}, pageSize), 3*pageSize); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					if _, err := a.WriteAt(bytes.Repeat([]byte{'c'}, pageSize), pageSize); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := a.Unlock(sqlite3vfs.LockShared); err != nil {
+					t.Fatal(err)
+				}
+				if err := a.Sync(0); err != nil {
+					t.Fatal(err)
+				}
+				if err := a.Unlock(sqlite3vfs.LockNone); err != nil {
+					t.Fatal(err)
+				}
+
+				wantPages := uint32(2)
+				if regrow {
+					wantPages = 4
+				}
+				wantSize := int64(wantPages) * pageSize
+
+				// 1. LTX header for TXID 3 must agree on commit size.
+				hdr, err := FetchLTXHeader(t.Context(), client, &ltx.FileInfo{Level: 0, MinTXID: 3, MaxTXID: 3})
+				if err != nil {
+					t.Fatalf("fetch TXID 3 header: %v", err)
+				}
+				if hdr.Commit != wantPages {
+					t.Fatalf("TXID 3 header commit = %d, want %d", hdr.Commit, wantPages)
+				}
+
+				// 2. FileSize() must agree.
+				gotSize, err := a.FileSize()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if gotSize != wantSize {
+					t.Fatalf("FileSize() = %d, want %d", gotSize, wantSize)
+				}
+
+				// 3. Index and hydrated file must agree on page 4.
+				a.mu.Lock()
+				_, hasPage4 := a.index[4]
+				a.mu.Unlock()
+				if hasPage4 != regrow {
+					t.Fatalf("index contains page 4 = %t, want %t", hasPage4, regrow)
+				}
+				if hydrated {
+					fi, err := os.Stat(a.hydrator.path)
+					if err != nil {
+						t.Fatalf("stat hydrated file: %v", err)
+					}
+					if fi.Size() != wantSize {
+						t.Fatalf("hydrated file size = %d, want %d", fi.Size(), wantSize)
+					}
+				}
+
+				// 4. ReadAt on page 4 must never expose stale TXID 1 'a' data.
+				buf := make([]byte, pageSize)
+				n, err := a.ReadAt(buf, 3*pageSize)
+				if err != nil {
+					t.Fatalf("ReadAt page 4: %v", err)
+				}
+				if regrow {
+					if n != pageSize || buf[0] != 'd' {
+						t.Fatalf("regrown page 4: n=%d marker=%q, want n=%d marker='d'", n, buf[0], pageSize)
+					}
+				} else {
+					if hydrated {
+						if n != 0 {
+							t.Fatalf("hydrated ReadAt beyond shrunk end: n=%d first=%q, want 0", n, buf[0])
+						}
+					} else if bytes.Contains(buf[:n], []byte{'a'}) {
+						t.Fatalf("unhydrated ReadAt beyond shrunk end leaked stale TXID 1 data")
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestVFSFile_WritableSyncPreservesSharedSnapshot(t *testing.T) {
+	const pageSize = 4096
+
+	client := newWriteTestReplicaClient()
+	createTestLTXFile(t, client, 1, pageSize, 3, map[uint32][]byte{
+		1: bytes.Repeat([]byte{'a'}, pageSize),
+		2: bytes.Repeat([]byte{'a'}, pageSize),
+		3: bytes.Repeat([]byte{'a'}, pageSize),
+	})
+
+	vfs := NewVFS(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	vfs.WriteEnabled = true
+	vfs.PollInterval = time.Hour
+	vfs.WriteSyncInterval = 0
+	vfs.WriteBufferPath = filepath.Join(t.TempDir(), "write-buffer")
+
+	a := openWriteVFSFile(t, vfs)
+	b := openWriteVFSFile(t, vfs)
+
+	readPage2 := func(label string) byte {
+		t.Helper()
+		buf := make([]byte, pageSize)
+		if _, err := a.ReadAt(buf, pageSize); err != nil {
+			t.Fatalf("%s: ReadAt page 2: %v", label, err)
+		}
+		return buf[0]
+	}
+
+	// A acquires SHARED and reads page 2 -> 'a'.
+	if err := a.Lock(sqlite3vfs.LockShared); err != nil {
+		t.Fatal(err)
+	}
+	if got := readPage2("before poll"); got != 'a' {
+		t.Fatalf("before poll: page 2 = %q, want 'a'", got)
+	}
+
+	// B updates page 2 -> 'b' and syncs TXID 2.
+	if err := b.Lock(sqlite3vfs.LockShared); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Lock(sqlite3vfs.LockReserved); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Lock(sqlite3vfs.LockExclusive); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.WriteAt(bytes.Repeat([]byte{'b'}, pageSize), pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Unlock(sqlite3vfs.LockShared); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Sync(0); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Unlock(sqlite3vfs.LockNone); err != nil {
+		t.Fatal(err)
+	}
+
+	// A polls while holding SHARED; page 2 update is deferred in f.pending.
+	if err := a.pollReplicaClient(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := readPage2("after poll"); got != 'a' {
+		t.Fatalf("after poll: page 2 = %q, want 'a'", got)
+	}
+
+	// Stale RESERVED upgrade on A must be rejected with BusyError.
+	if err := a.Lock(sqlite3vfs.LockReserved); !errors.Is(err, sqlite3vfs.BusyError) {
+		t.Fatalf("stale Lock(RESERVED) = %v, want BusyError", err)
+	}
+
+	// Even if a local write and Sync occur while SHARED is held (bypassing LockReserved),
+	// sync must NOT publish B's deferred page 2 into A's pinned SHARED snapshot.
+	a.mu.Lock()
+	a.expectedTXID = 2
+	a.pendingTXID = 3
+	a.mu.Unlock()
+	if _, err := a.WriteAt(bytes.Repeat([]byte{'c'}, pageSize), 2*pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Sync(0); err != nil {
+		t.Fatal(err)
+	}
+	if got := readPage2("after sync under SHARED"); got != 'a' {
+		t.Fatalf("after sync under SHARED: page 2 = %q, want 'a'", got)
+	}
+
+	// Releasing SHARED to NONE publishes B's deferred page 2 while preserving A's page 3.
+	if err := a.Unlock(sqlite3vfs.LockNone); err != nil {
+		t.Fatal(err)
+	}
+	if got := readPage2("after unlock"); got != 'b' {
+		t.Fatalf("after unlock: page 2 = %q, want 'b'", got)
+	}
+	a.cache.Purge()
+	buf := make([]byte, pageSize)
+	if _, err := a.ReadAt(buf, 2*pageSize); err != nil {
+		t.Fatalf("after unlock: ReadAt page 3: %v", err)
+	}
+	if buf[0] != 'c' {
+		t.Fatalf("after unlock: page 3 = %q, want 'c'", buf[0])
+	}
 }
