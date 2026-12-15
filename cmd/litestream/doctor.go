@@ -101,7 +101,7 @@ func (c *DoctorCommand) Run(ctx context.Context, args []string) error {
 	fs.SetOutput(stderr)
 	configPath, noExpandEnv := registerConfigFlag(fs)
 	checkS3 := fs.Bool("check-s3", false, "query S3 GetBucketLocation and ListObjectsV2 to verify bucket regions and access")
-	fix := fs.Bool("fix", false, "write discovered explicit region: entries into the config file (implies -check-s3)")
+	fix := fs.Bool("fix", false, "apply safe in-place config fixes (pin discovered S3 regions, migrate single-element replicas: to replica:; implies -check-s3)")
 	jsonOutput := fs.Bool("json", false, "output raw JSON")
 	fs.Usage = c.Usage
 	if err := fs.Parse(args); err != nil {
@@ -144,6 +144,7 @@ func (c *DoctorCommand) Run(ctx context.Context, args []string) error {
 	}
 	var (
 		fixes             []replicaFix
+		replicasFixes     []replicasFix
 		hasUnfixableError bool
 	)
 
@@ -239,6 +240,12 @@ func (c *DoctorCommand) Run(ctx context.Context, args []string) error {
 		}
 
 		repType := repCfg.ReplicaType()
+		if legacyIndex >= 0 {
+			findingIdx := len(report.Findings)
+			finding, repFix := diagnoseDeprecatedReplicas(dbPath, repType, resolvedPath, isStdin, findingIdx, dbIdx)
+			report.Findings = append(report.Findings, finding)
+			replicasFixes = append(replicasFixes, repFix)
+		}
 		if repType != s3.ReplicaClientType {
 			report.Findings = append(report.Findings, DoctorFinding{
 				DBPath:      dbPath,
@@ -261,7 +268,7 @@ func (c *DoctorCommand) Run(ctx context.Context, args []string) error {
 
 	report.Findings = append(report.Findings, diagnoseLegacyCredentialEnv(rawBytes, expandEnv, c.copiedLegacyEnv)...)
 
-	if *fix && len(fixes) > 0 {
+	if *fix && (len(fixes) > 0 || len(replicasFixes) > 0) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -298,13 +305,13 @@ func (c *DoctorCommand) Run(ctx context.Context, args []string) error {
 			return fmt.Errorf("snapshot config before fix: %w", err)
 		}
 
-		updated, err := applyYAMLRegionFixes(rawBytes, fixes)
+		updated, err := applyYAMLFixes(rawBytes, fixes, replicasFixes)
 		if err != nil {
 			_ = writeDoctorOutput(stdout, report, *jsonOutput)
 			return fmt.Errorf("apply config fixes: %w", err)
 		}
 
-		if err := verifyFixedConfig(rawBytes, updated, expandEnv, beforeSnapshots, fixes); err != nil {
+		if err := verifyFixedConfig(rawBytes, updated, expandEnv, beforeSnapshots, fixes, replicasFixes); err != nil {
 			_ = writeDoctorOutput(stdout, report, *jsonOutput)
 			return fmt.Errorf("verify updated config: %w", err)
 		}
@@ -325,6 +332,13 @@ func (c *DoctorCommand) Run(ctx context.Context, args []string) error {
 				f.ListAccess = "ok"
 			}
 			f.Message = fmt.Sprintf("pinned region: %s in %s", fx.targetRegion, resolvedPath)
+			f.Suggestion = ""
+		}
+		for _, fx := range replicasFixes {
+			f := &report.Findings[fx.findingIndex]
+			f.Fixed = true
+			f.Status = "ok"
+			f.Message = fmt.Sprintf("migrated deprecated 'replicas' list to singular 'replica' in %s", resolvedPath)
 			f.Suggestion = ""
 		}
 	}
@@ -753,13 +767,13 @@ func unmarshalRawConfigV2(raw []byte, expandEnv bool) (Config, error) {
 	return rawCfg, nil
 }
 
-// applyYAMLRegionFixes updates only the targeted region entries in the raw YAML
-// bytes using yaml.v3 AST positions so all untouched bytes (comments,
-// formatting, escaped literal dollar signs like "\x24VAR", and unrelated
-// $ENV_VAR placeholders) remain byte-for-byte identical. Multi-document YAML
-// files, YAML aliases/merges, anchored nodes, duplicate keys, and templated
-// region values are rejected rather than corrupted.
-func applyYAMLRegionFixes(raw []byte, fixes []replicaFix) ([]byte, error) {
+// applyYAMLFixes updates only the targeted region and deprecated replicas:
+// entries in the raw YAML bytes using yaml.v3 AST positions so all untouched
+// bytes (comments, formatting, escaped literal dollar signs like "\x24VAR", and
+// unrelated $ENV_VAR placeholders) remain byte-for-byte identical.
+// Multi-document YAML files, YAML aliases/merges, anchored nodes, duplicate
+// keys, and templated region values are rejected rather than corrupted.
+func applyYAMLFixes(raw []byte, fixes []replicaFix, replicasFixes []replicasFix) ([]byte, error) {
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	var doc yaml.Node
 	if err := dec.Decode(&doc); err != nil {
@@ -792,7 +806,15 @@ func applyYAMLRegionFixes(raw []byte, fixes []replicaFix) ([]byte, error) {
 
 	lineStarts := computeLineStarts(raw)
 	eol := detectLineEnding(raw)
-	edits := make([]byteSpanEdit, 0, len(fixes))
+	edits := make([]byteSpanEdit, 0, len(fixes)+len(replicasFixes)*3)
+
+	for _, fx := range replicasFixes {
+		repEdits, err := planReplicasRewriteEdits(raw, lineStarts, dbsNode, fx)
+		if err != nil {
+			return nil, err
+		}
+		edits = append(edits, repEdits...)
+	}
 
 	for _, fix := range fixes {
 		if fix.dbIndex < 0 || fix.dbIndex >= len(dbsNode.Content) {
@@ -1139,10 +1161,13 @@ func snapshotS3Replicas(cfg Config) (map[[2]int]replicaSnapshot, error) {
 	return snaps, nil
 }
 
-func verifyFixedConfig(original, updated []byte, expandEnv bool, before map[[2]int]replicaSnapshot, fixes []replicaFix) error {
+func verifyFixedConfig(original, updated []byte, expandEnv bool, before map[[2]int]replicaSnapshot, fixes []replicaFix, replicasFixes []replicasFix) error {
 	afterCfg, err := ParseConfigNoLog(bytes.NewReader(updated), expandEnv)
 	if err != nil {
 		return fmt.Errorf("reparse updated config: %w", err)
+	}
+	if err := verifyMigratedReplicas(afterCfg, replicasFixes); err != nil {
+		return err
 	}
 	after, err := snapshotS3Replicas(afterCfg)
 	if err != nil {
@@ -1156,9 +1181,17 @@ func verifyFixedConfig(original, updated []byte, expandEnv bool, before map[[2]i
 	for _, fx := range fixes {
 		fixedTargets[[2]int{fx.dbIndex, fx.legacyIndex}] = fx.targetRegion
 	}
+	migratedDBs := make(map[int]bool, len(replicasFixes))
+	for _, fx := range replicasFixes {
+		migratedDBs[fx.dbIndex] = true
+	}
 
 	for key, prev := range before {
-		cur, ok := after[key]
+		afterKey := key
+		if prev.legacyIndex == 0 && migratedDBs[prev.dbIndex] {
+			afterKey = [2]int{prev.dbIndex, -1}
+		}
+		cur, ok := after[afterKey]
 		if !ok {
 			return fmt.Errorf("replica %v missing after update", key)
 		}
@@ -1177,24 +1210,24 @@ func verifyFixedConfig(original, updated []byte, expandEnv bool, before map[[2]i
 	// Verify full YAML semantic preservation across both literal (unexpanded)
 	// and synthetic alternate environment expansion so escaped literal dollar
 	// signs (such as \x24VAR or \u0024VAR) or unrelated fields can never drift.
-	if err := verifyRawYAMLSemanticsUnchanged(original, updated, false, nil, fixes); err != nil {
+	if err := verifyRawYAMLSemanticsUnchanged(original, updated, false, nil, fixes, replicasFixes); err != nil {
 		return err
 	}
 	if expandEnv {
-		if err := verifyRawYAMLSemanticsUnchanged(original, updated, true, os.Getenv, fixes); err != nil {
+		if err := verifyRawYAMLSemanticsUnchanged(original, updated, true, os.Getenv, fixes, replicasFixes); err != nil {
 			return err
 		}
 		probeGetenv := func(k string) string {
 			return "__LITESTREAM_DOCTOR_PROBE_" + k + "__"
 		}
-		if err := verifyRawYAMLSemanticsUnchanged(original, updated, true, probeGetenv, fixes); err != nil {
+		if err := verifyRawYAMLSemanticsUnchanged(original, updated, true, probeGetenv, fixes, replicasFixes); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func verifyRawYAMLSemanticsUnchanged(original, updated []byte, expandEnv bool, getenv func(string) string, fixes []replicaFix) error {
+func verifyRawYAMLSemanticsUnchanged(original, updated []byte, expandEnv bool, getenv func(string) string, fixes []replicaFix, replicasFixes []replicasFix) error {
 	origBytes, updBytes := original, updated
 	if expandEnv {
 		origBytes = []byte(expandConfigEnvWithLookup(string(original), getenv))
@@ -1209,9 +1242,15 @@ func verifyRawYAMLSemanticsUnchanged(original, updated []byte, expandEnv bool, g
 		return fmt.Errorf("decode updated YAML for verification: %w", err)
 	}
 
-	// Normalize only the expected fixed replica region fields before deep comparison.
+	// Normalize only the expected fixed replica region fields and migrated
+	// replicas: lists before deep comparison.
 	for _, fx := range fixes {
 		if err := setDecodedReplicaRegion(origDoc, fx.dbIndex, fx.legacyIndex, fx.targetRegion); err != nil {
+			return fmt.Errorf("normalize original YAML for verification: %w", err)
+		}
+	}
+	for _, fx := range replicasFixes {
+		if err := migrateDecodedReplicasToReplica(origDoc, fx.dbIndex); err != nil {
 			return fmt.Errorf("normalize original YAML for verification: %w", err)
 		}
 	}
@@ -1452,10 +1491,12 @@ Arguments:
 	    actual bucket regions, credentials, and regional access.
 
 	-fix
-	    Pin discovered regions directly in the configuration file (implies
-	    -check-s3). Preserves existing YAML comments and unrelated environment
-	    variable placeholders; refuses multi-document files, symlinks, YAML
-	    aliases/merges, and templated region values.
+	    Apply safe in-place fixes directly in the configuration file (pin
+	    discovered S3 regions and migrate single-element deprecated replicas:
+	    lists to singular replica:; implies -check-s3). Preserves existing
+	    YAML comments and unrelated environment variable placeholders; refuses
+	    multi-document files, symlinks, YAML aliases/merges, and templated
+	    region values.
 
 	-json
 	    Output raw JSON instead of human-readable text.
