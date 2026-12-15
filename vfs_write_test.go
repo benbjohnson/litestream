@@ -5,6 +5,7 @@ package litestream
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -2401,4 +2402,466 @@ func TestVFSFile_Hydration_SyncBeforeDeferredActivation(t *testing.T) {
 	if page[100] != 'b' {
 		t.Fatalf("hydrated read after sync = %q, want 'b'", page[100])
 	}
+}
+
+func TestVFSFile_WritableFileSizeAfterSyncFlush(t *testing.T) {
+	// Reproduces benbjohnson/litestream#1271: after syncToRemoteWithLock flushes
+	// dirty pages and clears f.dirty (before any poll runs), SQLite must still
+	// observe the full FileSize() and pass PRAGMA integrity_check without
+	// reporting "database disk image is malformed".
+	for trial := range 10 {
+		client := newWriteTestReplicaClient()
+		vfs := NewVFS(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		vfs.WriteEnabled = true
+		vfs.WriteSyncInterval = 25 * time.Millisecond
+		vfs.PollInterval = time.Hour // Keep poll from repopulating index between sync and read.
+		vfs.WriteBufferPath = filepath.Join(t.TempDir(), fmt.Sprintf("write-buffer-%d", trial))
+
+		vfsName := fmt.Sprintf("litestream-issue-1271-%d-%d", trial, time.Now().UnixNano())
+		if err := sqlite3vfs.RegisterVFS(vfsName, vfs); err != nil {
+			t.Fatalf("trial %d: register vfs: %v", trial, err)
+		}
+
+		db, err := sql.Open("sqlite3", "file:db.sqlite?vfs="+vfsName)
+		if err != nil {
+			t.Fatalf("trial %d: open db: %v", trial, err)
+		}
+		db.SetMaxOpenConns(1)
+
+		if _, err := db.Exec(`CREATE TABLE items (id INTEGER PRIMARY KEY, payload TEXT)`); err != nil {
+			_ = db.Close()
+			t.Fatalf("trial %d: create table: %v", trial, err)
+		}
+
+		// Bulk insert enough rows to grow the database well past initial pages (~45+ pages).
+		tx, err := db.Begin()
+		if err != nil {
+			_ = db.Close()
+			t.Fatalf("trial %d: begin: %v", trial, err)
+		}
+		stmt, err := tx.Prepare(`INSERT INTO items (id, payload) VALUES (?, ?)`)
+		if err != nil {
+			_ = tx.Rollback()
+			_ = db.Close()
+			t.Fatalf("trial %d: prepare: %v", trial, err)
+		}
+		payload := strings.Repeat("x", 1800)
+		for i := 1; i <= 100; i++ {
+			if _, err := stmt.Exec(i, payload); err != nil {
+				_ = stmt.Close()
+				_ = tx.Rollback()
+				_ = db.Close()
+				t.Fatalf("trial %d: insert %d: %v", trial, i, err)
+			}
+		}
+		_ = stmt.Close()
+		if err := tx.Commit(); err != nil {
+			_ = db.Close()
+			t.Fatalf("trial %d: commit: %v", trial, err)
+		}
+
+		// Delete a few rows to exercise freelist updates, then wait for background sync flush.
+		if _, err := db.Exec(`DELETE FROM items WHERE id <= 10`); err != nil {
+			_ = db.Close()
+			t.Fatalf("trial %d: delete: %v", trial, err)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			client.mu.Lock()
+			n := len(client.ltxFiles[0])
+			client.mu.Unlock()
+			if n > 0 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		var count int
+		if err := db.QueryRow(`SELECT count(*) FROM items`).Scan(&count); err != nil {
+			_ = db.Close()
+			t.Fatalf("trial %d: select count after sync flush: %v", trial, err)
+		}
+		if count != 90 {
+			_ = db.Close()
+			t.Fatalf("trial %d: count = %d, want 90", trial, count)
+		}
+
+		var integrity string
+		if err := db.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil {
+			_ = db.Close()
+			t.Fatalf("trial %d: integrity_check: %v", trial, err)
+		}
+		if integrity != "ok" {
+			_ = db.Close()
+			t.Fatalf("trial %d: integrity_check = %q, want ok", trial, integrity)
+		}
+
+		if err := db.Close(); err != nil {
+			t.Fatalf("trial %d: close: %v", trial, err)
+		}
+	}
+}
+
+func TestVFSFile_WritableSyncClearsStalePendingCommit(t *testing.T) {
+	const pageSize = 4096
+
+	t.Run("PendingCommitAndPages", func(t *testing.T) {
+		client := newWriteTestReplicaClient()
+		createTestLTXFile(t, client, 1, pageSize, 2, map[uint32][]byte{
+			1: bytes.Repeat([]byte{'a'}, pageSize),
+			2: bytes.Repeat([]byte{'a'}, pageSize),
+		})
+
+		vfs := NewVFS(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		vfs.WriteEnabled = true
+		vfs.PollInterval = time.Hour
+		vfs.WriteSyncInterval = 0
+		vfs.WriteBufferPath = filepath.Join(t.TempDir(), "write-buffer")
+
+		f := setupWriteableVFSFile(t, client)
+		f.vfs = vfs
+		f.replicaURL = "test://replica"
+		f.PollInterval = time.Hour
+		f.syncInterval = 0
+		if err := f.Open(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = f.Close() })
+
+		// Hold SHARED lock while another writer publishes TXID 2 (3 pages) and poll queues it in f.pending*.
+		if err := f.Lock(sqlite3vfs.LockShared); err != nil {
+			t.Fatal(err)
+		}
+		createTestLTXFile(t, client, 2, pageSize, 3, map[uint32][]byte{
+			2: bytes.Repeat([]byte{'b'}, pageSize),
+			3: bytes.Repeat([]byte{'b'}, pageSize),
+		})
+		vfs.writeMu.Lock()
+		vfs.lastSyncedTXID[f.replicaURL] = 2
+		vfs.writeMu.Unlock()
+
+		if err := f.pollReplicaClient(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		// Upgrade to RESERVED/EXCLUSIVE (syncing expectedTXID via lastSyncedTXID),
+		// grow DB to 6 pages, end transaction to SHARED, and flush via Sync(0).
+		if err := f.Lock(sqlite3vfs.LockReserved); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Lock(sqlite3vfs.LockExclusive); err != nil {
+			t.Fatal(err)
+		}
+		for pgno := uint32(4); pgno <= 6; pgno++ {
+			if _, err := f.WriteAt(bytes.Repeat([]byte{'c'}, pageSize), int64(pgno-1)*pageSize); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := f.Unlock(sqlite3vfs.LockShared); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Sync(0); err != nil {
+			t.Fatal(err)
+		}
+
+		// Release to NONE: stale pendingCommit (3) must NOT regress f.commit (6).
+		if err := f.Unlock(sqlite3vfs.LockNone); err != nil {
+			t.Fatal(err)
+		}
+
+		size, err := f.FileSize()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := int64(6 * pageSize); size != want {
+			t.Fatalf("FileSize() after unlock = %d, want %d", size, want)
+		}
+
+		// Unchanged page from TXID 2 (page 3) and newly synced page from TXID 3 (page 6) must both be readable.
+		f.cache.Purge()
+		buf := make([]byte, pageSize)
+		if _, err := f.ReadAt(buf, 2*pageSize); err != nil {
+			t.Fatalf("read page 3: %v", err)
+		}
+		if buf[0] != 'b' {
+			t.Fatalf("page 3 marker = %q, want 'b'", buf[0])
+		}
+		if _, err := f.ReadAt(buf, 5*pageSize); err != nil {
+			t.Fatalf("read page 6: %v", err)
+		}
+		if buf[0] != 'c' {
+			t.Fatalf("page 6 marker = %q, want 'c'", buf[0])
+		}
+	})
+
+	t.Run("PendingReplace", func(t *testing.T) {
+		client := newWriteTestReplicaClient()
+		createTestLTXFile(t, client, 1, pageSize, 2, map[uint32][]byte{
+			1: bytes.Repeat([]byte{'a'}, pageSize),
+			2: bytes.Repeat([]byte{'a'}, pageSize),
+		})
+
+		f := setupWriteableVFSFile(t, client)
+		f.PollInterval = time.Hour
+		if err := f.Open(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = f.Close() })
+
+		if err := f.Lock(sqlite3vfs.LockShared); err != nil {
+			t.Fatal(err)
+		}
+
+		// Simulate a deferred snapshot replacement queued while SHARED is held.
+		f.mu.Lock()
+		f.pendingReplace = true
+		f.pendingCommit = 2
+		f.pending = map[uint32]ltx.PageIndexElem{
+			1: f.index[1],
+			2: f.index[2],
+		}
+		f.mu.Unlock()
+
+		// Write new pages 3..5 and sync while still under SHARED.
+		for pgno := uint32(3); pgno <= 5; pgno++ {
+			if _, err := f.WriteAt(bytes.Repeat([]byte{'d'}, pageSize), int64(pgno-1)*pageSize); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := f.Sync(0); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Unlock(sqlite3vfs.LockNone); err != nil {
+			t.Fatal(err)
+		}
+
+		size, err := f.FileSize()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := int64(5 * pageSize); size != want {
+			t.Fatalf("FileSize() after unlock = %d, want %d", size, want)
+		}
+		f.cache.Purge()
+		buf := make([]byte, pageSize)
+		if _, err := f.ReadAt(buf, 4*pageSize); err != nil {
+			t.Fatalf("read page 5 after pendingReplace sync: %v", err)
+		}
+		if buf[0] != 'd' {
+			t.Fatalf("page 5 marker = %q, want 'd'", buf[0])
+		}
+	})
+}
+
+func TestHydrator_WritePage_InvalidatesMetaAndTaintsOnFailure(t *testing.T) {
+	const pageSize = 4096
+	dir := t.TempDir()
+	path := filepath.Join(dir, "hydration.db")
+
+	client := newWriteTestReplicaClient()
+	createTestLTXFile(t, client, 1, pageSize, 2, map[uint32][]byte{
+		1: bytes.Repeat([]byte{'a'}, pageSize),
+		2: bytes.Repeat([]byte{'a'}, pageSize),
+	})
+
+	h1 := NewHydrator(path, true, pageSize, client, slog.Default())
+	if err := h1.Init(); err != nil {
+		t.Fatalf("init h1: %v", err)
+	}
+	if err := h1.Restore(t.Context(), client.ltxFiles[0]); err != nil {
+		t.Fatalf("restore h1: %v", err)
+	}
+	if err := h1.Close(); err != nil {
+		t.Fatalf("close h1: %v", err)
+	}
+
+	// Reopen persistent hydrator; .meta exists at TXID 1.
+	h2 := NewHydrator(path, true, pageSize, client, slog.Default())
+	if err := h2.Init(); err != nil {
+		t.Fatalf("init h2: %v", err)
+	}
+	if _, err := os.Stat(h2.metaPath()); err != nil {
+		t.Fatalf("expected .meta to exist before WritePage: %v", err)
+	}
+
+	// Writing a page must invalidate .meta before mutating the hydration file.
+	if err := h2.WritePage(2, bytes.Repeat([]byte{'b'}, pageSize)); err != nil {
+		t.Fatalf("WritePage: %v", err)
+	}
+	if _, err := os.Stat(h2.metaPath()); !os.IsNotExist(err) {
+		t.Fatalf(".meta still exists after WritePage: err=%v", err)
+	}
+
+	// Force a WritePage failure by closing the underlying file.
+	if err := h2.file.Close(); err != nil {
+		t.Fatalf("close underlying file: %v", err)
+	}
+	if err := h2.WritePage(1, bytes.Repeat([]byte{'c'}, pageSize)); err == nil {
+		t.Fatal("expected WritePage to fail on closed file")
+	}
+	if !h2.tainted.Load() {
+		t.Fatal("expected hydrator to be tainted after WritePage failure")
+	}
+	_ = h2.Close()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("tainted persistent hydration file still exists after Close: err=%v", err)
+	}
+}
+
+func TestVFSFile_WritableSync_HydratorWritePageFailure(t *testing.T) {
+	const pageSize = 4096
+	dir := t.TempDir()
+	hydrationPath := filepath.Join(dir, "hydration.db")
+
+	client := newWriteTestReplicaClient()
+	createTestLTXFile(t, client, 1, pageSize, 2, map[uint32][]byte{
+		1: bytes.Repeat([]byte{'a'}, pageSize),
+		2: bytes.Repeat([]byte{'a'}, pageSize),
+	})
+
+	// Seed a persistent hydration file at TXID 1 so .meta exists on disk.
+	seed := NewHydrator(hydrationPath, true, pageSize, client, slog.Default())
+	if err := seed.Init(); err != nil {
+		t.Fatalf("init seed hydrator: %v", err)
+	}
+	if err := seed.Restore(t.Context(), client.ltxFiles[0]); err != nil {
+		t.Fatalf("restore seed hydrator: %v", err)
+	}
+	if err := seed.Close(); err != nil {
+		t.Fatalf("close seed hydrator: %v", err)
+	}
+
+	f := setupWriteableVFSFile(t, client)
+	f.PollInterval = time.Hour
+	if err := f.Open(); err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewHydrator(hydrationPath, true, pageSize, client, slog.Default())
+	if err := h.Init(); err != nil {
+		t.Fatalf("init hydrator: %v", err)
+	}
+	h.SetComplete()
+	f.mu.Lock()
+	f.hydrator = h
+	f.mu.Unlock()
+
+	// Write two dirty pages.
+	if _, err := f.WriteAt(bytes.Repeat([]byte{'b'}, pageSize), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(bytes.Repeat([]byte{'b'}, pageSize), pageSize); err != nil {
+		t.Fatal(err)
+	}
+
+	// Close the underlying hydration file so WritePage fails during Sync.
+	if err := h.file.Close(); err != nil {
+		t.Fatalf("close hydration file: %v", err)
+	}
+
+	// Sync must surface the hydration apply failure while still clearing f.dirty
+	// so the already-committed remote upload is not retried.
+	if err := f.Sync(0); err == nil {
+		t.Fatal("expected Sync to return error when Hydrator.WritePage fails")
+	}
+
+	f.mu.Lock()
+	dirtyN := len(f.dirty)
+	f.mu.Unlock()
+	if dirtyN != 0 {
+		t.Fatalf("dirty pages after failed hydration apply = %d, want 0", dirtyN)
+	}
+	if h.Complete() {
+		t.Fatal("expected hydrator to be disabled after WritePage failure")
+	}
+	if !h.tainted.Load() {
+		t.Fatal("expected hydrator to be tainted after WritePage failure")
+	}
+	if h.Err() == nil {
+		t.Fatal("expected hydrator Err() to be recorded after WritePage failure")
+	}
+	if _, err := os.Stat(h.metaPath()); !os.IsNotExist(err) {
+		t.Fatalf(".meta still exists after WritePage failure: err=%v", err)
+	}
+
+	// A subsequent Sync must be a no-op and must not retry uploading the committed TXID.
+	client.mu.Lock()
+	l0CountBefore := len(client.ltxFiles[0])
+	client.mu.Unlock()
+	if l0CountBefore != 2 {
+		t.Fatalf("remote L0 count = %d, want 2", l0CountBefore)
+	}
+	if err := f.Sync(0); err != nil {
+		t.Fatalf("second Sync after cleared dirty state failed: %v", err)
+	}
+	client.mu.Lock()
+	l0CountAfter := len(client.ltxFiles[0])
+	client.mu.Unlock()
+	if l0CountAfter != l0CountBefore {
+		t.Fatalf("remote L0 count after second Sync = %d, want %d (must not retry committed upload)", l0CountAfter, l0CountBefore)
+	}
+
+	// Reads must fall back to cache/index and return the synced 'b' page, not stale 'a'.
+	buf := make([]byte, pageSize)
+	if _, err := f.ReadAt(buf, pageSize); err != nil {
+		t.Fatalf("ReadAt fallback after hydration failure: %v", err)
+	}
+	if buf[100] != 'b' {
+		t.Fatalf("ReadAt page 2 = %q, want 'b'", buf[100])
+	}
+
+	// Close must remove the tainted hydration file instead of persisting stale .meta.
+	_ = f.Close()
+	if _, err := os.Stat(hydrationPath); !os.IsNotExist(err) {
+		t.Fatalf("tainted hydration file was not removed on Close: err=%v", err)
+	}
+	if _, err := os.Stat(h.metaPath()); !os.IsNotExist(err) {
+		t.Fatalf("tainted hydration .meta was not removed on Close: err=%v", err)
+	}
+}
+
+func TestVFSFile_WritableTruncate_HydratorFailureDisablesAndTaints(t *testing.T) {
+	const pageSize = 4096
+	dir := t.TempDir()
+	hydrationPath := filepath.Join(dir, "hydration.db")
+
+	client := newWriteTestReplicaClient()
+	createTestLTXFile(t, client, 1, pageSize, 3, map[uint32][]byte{
+		1: bytes.Repeat([]byte{'a'}, pageSize),
+		2: bytes.Repeat([]byte{'a'}, pageSize),
+		3: bytes.Repeat([]byte{'a'}, pageSize),
+	})
+
+	f := setupWriteableVFSFile(t, client)
+	f.PollInterval = time.Hour
+	if err := f.Open(); err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewHydrator(hydrationPath, true, pageSize, client, slog.Default())
+	if err := h.Init(); err != nil {
+		t.Fatalf("init hydrator: %v", err)
+	}
+	if err := h.Restore(t.Context(), client.ltxFiles[0]); err != nil {
+		t.Fatalf("restore hydrator: %v", err)
+	}
+	h.SetComplete()
+	f.mu.Lock()
+	f.hydrator = h
+	f.mu.Unlock()
+
+	if err := h.file.Close(); err != nil {
+		t.Fatalf("close hydration file: %v", err)
+	}
+
+	if err := f.Truncate(pageSize); err == nil {
+		t.Fatal("expected Truncate to return error when Hydrator.Truncate fails")
+	}
+	if h.Complete() {
+		t.Fatal("expected hydrator to be disabled after Truncate failure")
+	}
+	if !h.tainted.Load() {
+		t.Fatal("expected hydrator to be tainted after Truncate failure")
+	}
+	_ = f.Close()
 }
