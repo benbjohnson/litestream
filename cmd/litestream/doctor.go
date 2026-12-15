@@ -242,11 +242,13 @@ func (c *DoctorCommand) Run(ctx context.Context, args []string) error {
 		repType := repCfg.ReplicaType()
 		if repType != s3.ReplicaClientType {
 			if repType == file.ReplicaClientType {
-				finding := diagnoseFileReplica(dbPath, repCfg)
-				report.Findings = append(report.Findings, finding)
-				if finding.Status == "error" {
-					hasUnfixableError = true
+				findings := diagnoseFileReplica(dbCfg, dbPath, repCfg)
+				for _, f := range findings {
+					if f.Status == "error" {
+						hasUnfixableError = true
+					}
 				}
+				report.Findings = append(report.Findings, findings...)
 				continue
 			}
 			report.Findings = append(report.Findings, DoctorFinding{
@@ -344,7 +346,7 @@ func (c *DoctorCommand) Run(ctx context.Context, args []string) error {
 
 	for _, f := range report.Findings {
 		if f.Status == "error" {
-			return fmt.Errorf("doctor found S3 region configuration errors")
+			return fmt.Errorf("doctor found configuration errors")
 		}
 	}
 	return nil
@@ -1441,9 +1443,10 @@ func doctorFindingScope(f DoctorFinding) string {
 // Usage prints the help screen to STDOUT.
 func (c *DoctorCommand) Usage() {
 	fmt.Printf(`
-The doctor command inspects a Litestream configuration for S3 region
-configuration issues (such as unpinned buckets relying on ambient AWS SDK
-settings or cross-region mismatches) and can optionally pin discovered
+The doctor command inspects a Litestream configuration for common issues
+(such as unpinned S3 buckets relying on ambient AWS SDK settings, cross-region
+mismatches, legacy file:// replica URL layouts, unrecognized YAML keys, and
+legacy credential environment variables) and can optionally pin discovered S3
 regions with -fix.
 
 Usage:
