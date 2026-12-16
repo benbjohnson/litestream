@@ -1066,6 +1066,45 @@ func TestRestoreCommand_Exec_SecondSignalForcesShutdown(t *testing.T) {
 	}
 }
 
+func TestRestoreCommand_FollowResumeListingError(t *testing.T) {
+	replicaURL := newRestoreS3URL(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("prefix") == "prefix/0000/" {
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, `<Error><Code>AccessDenied</Code><Message>denied</Message></Error>`)
+			return
+		}
+		fmt.Fprint(w, `<ListBucketResult/>`)
+	})
+	outputPath := filepath.Join(t.TempDir(), "follower.db")
+	var before []byte
+	cmd := &RestoreCommand{
+		restoreFn: func(ctx context.Context, r *litestream.Replica, opt litestream.RestoreOptions) error {
+			// The database can appear after loadFromURL checks the output path.
+			testingutil.MustCloseSQLDB(t, testingutil.MustOpenSQLDB(t, outputPath))
+			if err := litestream.WriteTXIDFile(outputPath, 1); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			if before, err = os.ReadFile(outputPath); err != nil {
+				t.Fatal(err)
+			}
+			opt.OnRestored = func() error {
+				t.Error("OnRestored called before validating L0 access")
+				return errors.New("unexpected resume")
+			}
+			return r.Restore(ctx, opt)
+		},
+	}
+	if err := cmd.Run(t.Context(), []string{"-f", "-o", outputPath, replicaURL}); err == nil || !strings.Contains(err.Error(), "AccessDenied") {
+		t.Errorf("expected listing error, got %v", err)
+	}
+	if after, err := os.ReadFile(outputPath); err != nil {
+		t.Fatal(err)
+	} else if !bytes.Equal(before, after) {
+		t.Error("follower database changed despite listing error")
+	}
+}
+
 func TestRestoreCommand_Exec_RunsOnResumePath(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("requires shell signal handling")

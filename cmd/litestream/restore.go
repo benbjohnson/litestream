@@ -127,7 +127,11 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 		mu               sync.Mutex
 	)
 
+	fromURL := litestream.IsURL(fs.Arg(0))
 	if opt.Follow {
+		if fromURL {
+			ctx = context.WithValue(ctx, internal.URLRestoreKey{}, true)
+		}
 		var ch <-chan os.Signal
 		if c.signalChanFn != nil {
 			ch = c.signalChanFn()
@@ -207,7 +211,7 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 	// Determine replica to restore from.
 	var r *litestream.Replica
 	var beforeRemove func() error
-	if litestream.IsURL(fs.Arg(0)) {
+	if fromURL {
 		if *configPath != "" {
 			return fmt.Errorf("cannot specify a replica URL and the -config flag")
 		}

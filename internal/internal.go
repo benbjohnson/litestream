@@ -10,6 +10,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
 
+// URLRestoreKey marks a CLI replica URL restore for storage validation on resume.
+type URLRestoreKey struct{}
+
 // ReadCloser wraps a reader to also attach a separate closer.
 type ReadCloser struct {
 	r io.Reader

@@ -869,6 +869,14 @@ func (r *Replica) restore(ctx context.Context, opt RestoreOptions, restoredTXID 
 	// by reading the last applied TXID from the sidecar file.
 	if opt.Follow {
 		if _, statErr := os.Stat(opt.OutputPath); statErr == nil {
+			// Check URL storage here, not at URL parsing time: the database may
+			// have appeared since then. Without a snapshot, follow can change
+			// the header and start -exec before its first L0 poll.
+			if fromURL, _ := ctx.Value(internal.URLRestoreKey{}).(bool); fromURL {
+				if _, err := r.CalcRestoreTarget(ctx, opt); err != nil {
+					return err
+				}
+			}
 			txid, readErr := ReadTXIDFile(opt.OutputPath)
 			if readErr != nil {
 				return fmt.Errorf("read txid file for crash recovery: %w", readErr)
