@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -233,16 +234,20 @@ func TestRestoreCommand_RunDryRunJSONOutput(t *testing.T) {
 	}
 }
 
-func TestRestoreCommand_LoadFromURLWithoutTimestamp(t *testing.T) {
+func newRestoreS3URL(t *testing.T, handler http.HandlerFunc) string {
+	t.Helper()
 	t.Setenv("AWS_ACCESS_KEY_ID", "test")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	return fmt.Sprintf("s3://test-bucket/prefix?endpoint=%s&forcePathStyle=true&region=us-east-1", srv.URL)
+}
+
+func TestRestoreCommand_LoadFromURLWithoutTimestamp(t *testing.T) {
+	replicaURL := newRestoreS3URL(t, func(w http.ResponseWriter, r *http.Request) {
 		t.Errorf("unexpected request during URL loading: %s", r.URL)
 		w.WriteHeader(http.StatusForbidden)
-	}))
-	defer srv.Close()
-
-	replicaURL := fmt.Sprintf("s3://test-bucket/prefix?endpoint=%s&forcePathStyle=true&region=us-east-1", srv.URL)
+	})
 	opt := litestream.NewRestoreOptions()
 	opt.OutputPath = filepath.Join(t.TempDir(), "restore.db")
 	if _, err := (&RestoreCommand{}).loadFromURL(t.Context(), replicaURL, false, &opt); err != nil {
@@ -250,23 +255,91 @@ func TestRestoreCommand_LoadFromURLWithoutTimestamp(t *testing.T) {
 	}
 }
 
-func TestRestoreCommand_RunForceListingError(t *testing.T) {
-	// A file in place of the LTX directory makes listing fail.
-	replicaPath := t.TempDir()
-	if err := os.WriteFile(filepath.Join(replicaPath, "ltx"), nil, 0600); err != nil {
+func TestRestoreCommand_PrepareOutputPathRechecksBeforeRemoval(t *testing.T) {
+	outputPath := filepath.Join(t.TempDir(), "restore.db")
+	if err := os.WriteFile(outputPath, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
+
+	cmd := &RestoreCommand{}
+	err := cmd.prepareOutputPath(outputPath, false, func() error {
+		return os.WriteFile(outputPath, []byte("new data"), 0600)
+	})
+	if err == nil || !strings.Contains(err.Error(), "not empty") {
+		t.Errorf("expected non-empty output error, got %v", err)
+	}
+	if data, err := os.ReadFile(outputPath); err != nil || string(data) != "new data" {
+		t.Fatalf("output after preflight: %q, %v", data, err)
+	}
+}
+
+func TestRestoreCommand_RunForceListingError(t *testing.T) {
+	replicaURL := newRestoreS3URL(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("list-type") != "2" {
+			t.Errorf("unexpected request: %s", r.URL)
+		}
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, `<Error><Code>AccessDenied</Code><Message>denied</Message></Error>`)
+	})
 	outputPath := filepath.Join(t.TempDir(), "restore.db")
 	if err := os.WriteFile(outputPath, []byte("existing"), 0600); err != nil {
 		t.Fatal(err)
 	}
 
 	cmd := &RestoreCommand{}
-	if err := cmd.Run(t.Context(), []string{"-force", "-o", outputPath, "file://" + replicaPath}); err == nil {
-		t.Fatal("expected listing error")
+	if err := cmd.Run(t.Context(), []string{"-force", "-o", outputPath, replicaURL}); err == nil || !strings.Contains(err.Error(), "AccessDenied") {
+		t.Errorf("expected listing error, got %v", err)
 	}
 	if data, err := os.ReadFile(outputPath); err != nil || string(data) != "existing" {
 		t.Fatalf("existing output after listing error: %q, %v", data, err)
+	}
+}
+
+func TestRestoreCommand_RunForceWithTimestamp(t *testing.T) {
+	replicaPath, outputPath := createRestoreCommandTestData(t, t.Context())
+	snapshot, err := os.ReadFile(litestream.LTXFilePath(replicaPath, litestream.SnapshotLevel, 1, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const timestamp = "2026-06-01T12:00:00Z"
+	key := fmt.Sprintf("prefix/%04x/%s", litestream.SnapshotLevel, ltx.FormatFilename(1, 1))
+	var lists atomic.Int64
+	replicaURL := newRestoreS3URL(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("list-type") == "2" {
+			lists.Add(1)
+			fmt.Fprint(w, `<ListBucketResult>`)
+			if strings.HasPrefix(key, r.URL.Query().Get("prefix")) {
+				fmt.Fprintf(w, `<Contents><Key>%s</Key><Size>%d</Size><LastModified>%s</LastModified></Contents>`, key, len(snapshot), timestamp)
+			}
+			fmt.Fprint(w, `</ListBucketResult>`)
+			return
+		}
+		if r.URL.Path != "/test-bucket/"+key {
+			http.NotFound(w, r)
+			return
+		}
+		// The snapshot was captured before its S3 LastModified time.
+		if r.Method == http.MethodHead {
+			w.Header().Set("X-Amz-Meta-Litestream-Timestamp", "2026-06-01T11:59:59Z")
+			return
+		}
+		w.Write(snapshot)
+	})
+
+	// Timestamp validation already lists the replica. Overwriting the first
+	// restore should not require another pass before removing the output.
+	restore := func() int64 {
+		t.Helper()
+		cmd := &RestoreCommand{}
+		if err := cmd.Run(t.Context(), []string{"-timestamp", timestamp, "-force", "-o", outputPath, replicaURL}); err != nil {
+			t.Fatal(err)
+		}
+		assertRestoreCommandDB(t, outputPath)
+		return lists.Swap(0)
+	}
+	fresh := restore()
+	if overwrite := restore(); overwrite != fresh {
+		t.Fatalf("LIST requests on overwrite = %d, want %d as on fresh restore", overwrite, fresh)
 	}
 }
 
