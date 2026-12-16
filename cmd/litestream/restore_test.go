@@ -233,6 +233,43 @@ func TestRestoreCommand_RunDryRunJSONOutput(t *testing.T) {
 	}
 }
 
+func TestRestoreCommand_LoadFromURLWithoutTimestamp(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "test")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected request during URL loading: %s", r.URL)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv.Close()
+
+	replicaURL := fmt.Sprintf("s3://test-bucket/prefix?endpoint=%s&forcePathStyle=true&region=us-east-1", srv.URL)
+	opt := litestream.NewRestoreOptions()
+	opt.OutputPath = filepath.Join(t.TempDir(), "restore.db")
+	if _, err := (&RestoreCommand{}).loadFromURL(t.Context(), replicaURL, false, &opt); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRestoreCommand_RunForceListingError(t *testing.T) {
+	// A file in place of the LTX directory makes listing fail.
+	replicaPath := t.TempDir()
+	if err := os.WriteFile(filepath.Join(replicaPath, "ltx"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	outputPath := filepath.Join(t.TempDir(), "restore.db")
+	if err := os.WriteFile(outputPath, []byte("existing"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := &RestoreCommand{}
+	if err := cmd.Run(t.Context(), []string{"-force", "-o", outputPath, "file://" + replicaPath}); err == nil {
+		t.Fatal("expected listing error")
+	}
+	if data, err := os.ReadFile(outputPath); err != nil || string(data) != "existing" {
+		t.Fatalf("existing output after listing error: %q, %v", data, err)
+	}
+}
+
 func TestRestoreCommand_RunRequiresForceForExistingOutput(t *testing.T) {
 	ctx := context.Background()
 	replicaPath, restorePath := createRestoreCommandTestData(t, ctx)

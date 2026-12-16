@@ -206,6 +206,7 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 
 	// Determine replica to restore from.
 	var r *litestream.Replica
+	var beforeRemove func() error
 	if litestream.IsURL(fs.Arg(0)) {
 		if *configPath != "" {
 			return fmt.Errorf("cannot specify a replica URL and the -config flag")
@@ -224,6 +225,14 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 				return nil
 			}
 			return err
+		}
+		// Keep the storage preflight before deleting an existing database or
+		// sidecar. Timestamp validation already did this in loadFromURL.
+		if opt.Timestamp.IsZero() {
+			beforeRemove = func() error {
+				_, err := r.CalcRestoreTarget(ctx, opt)
+				return err
+			}
 		}
 	} else {
 		if r, err = c.loadFromConfig(ctx, fs.Arg(0), *configPath, !*noExpandEnv, *ifDBNotExists, &opt); errors.Is(err, errSkipDBExists) {
@@ -254,7 +263,7 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 	}
 
 	if !opt.Follow {
-		if err := c.prepareOutputPath(opt.OutputPath, *force); err != nil {
+		if err := c.prepareOutputPath(opt.OutputPath, *force, beforeRemove); err != nil {
 			return err
 		}
 	}
@@ -447,7 +456,7 @@ func (c *RestoreCommand) restore(ctx context.Context, r *litestream.Replica, opt
 	return result, nil
 }
 
-func (c *RestoreCommand) prepareOutputPath(path string, force bool) error {
+func (c *RestoreCommand) prepareOutputPath(path string, force bool, beforeRemove func() error) error {
 	var removePaths []string
 	info, err := os.Stat(path)
 	if err != nil && !os.IsNotExist(err) {
@@ -472,6 +481,14 @@ func (c *RestoreCommand) prepareOutputPath(path string, force bool) error {
 			return fmt.Errorf("cannot restore, SQLite sidecar path already exists: %s. Use -force to overwrite", sidecarPath)
 		}
 		removePaths = append(removePaths, sidecarPath)
+	}
+
+	if len(removePaths) > 0 && beforeRemove != nil {
+		if err := beforeRemove(); err != nil {
+			return err
+		}
+		// Recheck the local files after the remote calls.
+		return c.prepareOutputPath(path, force, nil)
 	}
 
 	for _, removePath := range removePaths {
@@ -540,7 +557,9 @@ func (c *RestoreCommand) loadFromURL(ctx context.Context, replicaURL string, ifD
 	if err != nil {
 		return nil, err
 	}
-	_, err = r.CalcRestoreTarget(ctx, *opt)
+	if !opt.Timestamp.IsZero() {
+		_, err = r.CalcRestoreTarget(ctx, *opt)
+	}
 	return r, err
 }
 

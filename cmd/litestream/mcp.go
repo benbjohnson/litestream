@@ -953,7 +953,7 @@ func newRestoreTool(opts MCPOptions, locks *pathAdmission) (*mcp.Tool, mcp.ToolH
 		}
 
 		restoreCmd := &RestoreCommand{}
-		if err := restoreCmd.prepareOutputPath(opt.OutputPath, false); err != nil {
+		if err := restoreCmd.prepareOutputPath(opt.OutputPath, false, nil); err != nil {
 			return nil, restoreOutput{}, err
 		}
 
