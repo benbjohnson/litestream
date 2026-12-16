@@ -890,6 +890,83 @@ func TestParseReplicaURL_FilePath(t *testing.T) {
 	}
 }
 
+// On Windows, a file URL that names a drive (file:///C:/backups) replicates to
+// that drive's path, C:/backups. Elsewhere the URL path is used unchanged.
+func TestParseReplicaURL_WindowsDrivePath(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		url         string
+		wantWindows string
+		wantOther   string
+	}{
+		{name: "ThreeSlashes", url: "file:///C:/backups/db", wantWindows: "C:/backups/db", wantOther: "/C:/backups/db"},
+		{name: "DriveAsHost", url: "file://C:/backups/db", wantWindows: "C:/backups/db", wantOther: "/C:/backups/db"},
+		{name: "DriveRoot", url: "file:///D:/", wantWindows: "D:/", wantOther: "/D:"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			want := tt.wantOther
+			if runtime.GOOS == "windows" {
+				want = tt.wantWindows
+			}
+			_, _, path, err := litestream.ParseReplicaURL(tt.url)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if path != want {
+				t.Fatalf("ParseReplicaURL(%q) path = %q, want %q", tt.url, path, want)
+			}
+			client, err := litestream.NewReplicaClientFromURL(tt.url)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := client.(*file.ReplicaClient).Path(); got != want {
+				t.Fatalf("file replica path = %q, want %q", got, want)
+			}
+		})
+	}
+
+	t.Run("Escaped", func(t *testing.T) {
+		rawURL := "file:///C:/daily%20backup"
+		want := "/C:/daily backup"
+		if runtime.GOOS == "windows" {
+			base := filepath.ToSlash(t.TempDir())
+			rawURL = "file:///" + strings.ReplaceAll(base, " ", "%20") + "/daily%20backup"
+			want = base + "/daily backup"
+		}
+		_, _, path, err := litestream.ParseReplicaURL(rawURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if path != want {
+			t.Fatalf("ParseReplicaURL(%q) path = %q, want %q", rawURL, path, want)
+		}
+		client, err := litestream.NewReplicaClientFromURL(rawURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := client.(*file.ReplicaClient).Path(); got != want {
+			t.Fatalf("file replica path = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("CreatesDirectoryOnWindows", func(t *testing.T) {
+		if runtime.GOOS != "windows" {
+			t.Skip("a drive-letter path is only a real path on Windows")
+		}
+		dir := filepath.Join(t.TempDir(), "replica")
+		_, _, path, err := litestream.ParseReplicaURL("file:///" + filepath.ToSlash(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q): %v", path, err)
+		}
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatalf("replica directory not created at %q: %v", dir, err)
+		}
+	})
+}
+
 func TestResolveLegacyFileReplicaPath(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("file URLs in this test use POSIX paths")
@@ -1570,6 +1647,57 @@ func TestS3ProviderDefaults_QueryParamOverrides(t *testing.T) {
 		s3Client := client.(*s3.ReplicaClient)
 		if s3Client.RequireContentMD5 != true {
 			t.Errorf("RequireContentMD5 = %v, want true (explicit override)", s3Client.RequireContentMD5)
+		}
+	})
+}
+
+func TestParseReplicaURL_BareBucketNoTrailingSlash(t *testing.T) {
+	tests := []struct {
+		name       string
+		rawURL     string
+		wantScheme string
+		wantHost   string
+		wantPath   string
+	}{
+		{name: "S3Bare", rawURL: "s3://mybucket", wantScheme: "s3", wantHost: "mybucket", wantPath: ""},
+		{name: "S3TrailingSlash", rawURL: "s3://mybucket/", wantScheme: "s3", wantHost: "mybucket", wantPath: ""},
+		{name: "S3DotPath", rawURL: "s3://mybucket/.", wantScheme: "s3", wantHost: "mybucket", wantPath: ""},
+		{name: "OSSBare", rawURL: "oss://mybucket", wantScheme: "oss", wantHost: "mybucket", wantPath: ""},
+		{name: "OSSTrailingSlash", rawURL: "oss://mybucket/", wantScheme: "oss", wantHost: "mybucket", wantPath: ""},
+		{name: "GSBareUnchanged", rawURL: "gs://mybucket", wantScheme: "gs", wantHost: "mybucket", wantPath: "."},
+		{name: "ABSBareUnchanged", rawURL: "abs://mycontainer", wantScheme: "abs", wantHost: "mycontainer", wantPath: "."},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scheme, host, urlPath, err := litestream.ParseReplicaURL(tt.rawURL)
+			if err != nil {
+				t.Fatalf("ParseReplicaURL(%q) error = %v", tt.rawURL, err)
+			}
+			if scheme != tt.wantScheme || host != tt.wantHost || urlPath != tt.wantPath {
+				t.Fatalf("ParseReplicaURL(%q) = (%q, %q, %q), want (%q, %q, %q)",
+					tt.rawURL, scheme, host, urlPath, tt.wantScheme, tt.wantHost, tt.wantPath)
+			}
+		})
+	}
+
+	t.Run("S3BareClientHasEmptyPath", func(t *testing.T) {
+		client, err := litestream.NewReplicaClientFromURL("s3://mybucket")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := client.(*s3.ReplicaClient).Path; got != "" {
+			t.Fatalf("s3.ReplicaClient.Path = %q, want empty", got)
+		}
+	})
+
+	t.Run("OSSBareClientHasEmptyPath", func(t *testing.T) {
+		client, err := litestream.NewReplicaClientFromURL("oss://mybucket")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := client.(*oss.ReplicaClient).Path; got != "" {
+			t.Fatalf("oss.ReplicaClient.Path = %q, want empty", got)
 		}
 	})
 }

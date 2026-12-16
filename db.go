@@ -10,6 +10,7 @@ import (
 	"hash/crc64"
 	"io"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -39,6 +40,9 @@ const (
 	DefaultShutdownSyncTimeout  = 30 * time.Second
 	DefaultShutdownSyncInterval = 500 * time.Millisecond
 
+	// Minimum interval between idle local LTX directory scans for metrics.
+	defaultLocalLTXMetricsInterval = 15 * time.Second
+
 	// Sync error backoff configuration.
 	// When sync errors occur repeatedly (e.g., disk full), backoff doubles each time.
 	DefaultSyncBackoffMax = 5 * time.Minute  // Maximum backoff between retries
@@ -65,26 +69,38 @@ const (
 // with indefinite write blocking (issue #724). All checkpoints now use either
 // PASSIVE (non-blocking) or TRUNCATE (emergency only) modes.
 type DB struct {
-	mu        sync.RWMutex
-	execSem   *semaphore.Weighted
-	path      string        // part to database
-	metaPath  string        // Path to the database metadata.
-	db        *sql.DB       // target database
-	f         *os.File      // long-running db file descriptor
-	rtx       *sql.Tx       // long running read transaction
-	pageSize  int           // page size, in bytes
-	notify    chan struct{} // closes on WAL change
-	chkMu     sync.RWMutex  // checkpoint lock
-	opened    bool          // true if Open() was called and Close() not yet called
-	syncState syncState
-	syncDiag  diagState
+	mu       sync.RWMutex
+	execSem  *semaphore.Weighted
+	path     string        // part to database
+	metaPath string        // Path to the database metadata.
+	db       *sql.DB       // target database
+	f        *os.File      // long-running db file descriptor
+	rtx      *sql.Tx       // long running read transaction
+	pageSize int           // page size, in bytes
+	notify   chan struct{} // closes on WAL change
+	chkMu    sync.RWMutex  // checkpoint lock
+	// maintenanceMu serializes snapshots & compactions per database; held via
+	// TryLock by Store.CompactDB so overlapping maintenance is refused with
+	// ErrMaintenanceBusy rather than queued (issue #1477).
+	maintenanceMu sync.Mutex
+	opened        bool // true if Open() was called and Close() not yet called
+	syncState     syncState
+	syncDiag      diagState
 
-	lastLTXPage *verifiedLTXPage
+	lastLTXPage                *verifiedLTXPage
+	replicaInitialized         bool
+	startupVerified            bool
+	afterPassiveBarrierRelease func()
 
 	// last file info for each level
 	maxLTXFileInfos struct {
 		sync.Mutex
 		m map[int]*ltx.FileInfo
+	}
+
+	l0Retention struct {
+		sem         *semaphore.Weighted
+		nextCheckAt time.Time
 	}
 
 	// Cached position from the latest L0 LTX file.
@@ -116,6 +132,10 @@ type DB struct {
 	syncErrorNCounter           prometheus.Counter
 	syncSecondsCounter          prometheus.Counter
 	diskFullGauge               prometheus.Gauge
+	localLTXFilesGauge          prometheus.Gauge
+	localLTXBytesGauge          prometheus.Gauge
+	localLTXMetricsMu           sync.Mutex
+	lastLocalLTXMetricsAt       time.Time
 	checkpointNCounterVec       *prometheus.CounterVec
 	checkpointErrorNCounterVec  *prometheus.CounterVec
 	checkpointSecondsCounterVec *prometheus.CounterVec
@@ -225,6 +245,7 @@ func (enc *verifyingLTXEncoder) EncodePage(hdr ltx.PageHeader, data []byte) erro
 // These fields are threaded through sync/checkpoint methods via pointer.
 type syncState struct {
 	truncatePassiveFailed bool
+	walContinuityVerified bool
 
 	// syncedSinceCheckpoint tracks whether any data has been synced since
 	// the last checkpoint. Used to prevent time-based checkpoints from
@@ -232,12 +253,6 @@ type syncState struct {
 	// otherwise create unnecessary LTX files. See issue #896.
 	syncedSinceCheckpoint bool
 
-	// syncedToWALEnd tracks whether the last successful sync reached the
-	// exact end of the WAL file. When true, a subsequent WAL truncation
-	// (from checkpoint) is expected and should NOT trigger a full snapshot.
-	// This prevents issue #927 where every checkpoint triggers unnecessary
-	// full snapshots because verify() sees the old LTX position exceeds
-	// the new (truncated) WAL size.
 	syncedToWALEnd bool
 
 	// lastSyncedWALOffset tracks the logical end of the WAL content after
@@ -250,6 +265,7 @@ type syncState struct {
 }
 
 type syncExecutor struct {
+	writeTx             *sql.Tx
 	state               syncState
 	pos                 ltx.Pos
 	posChanged          bool
@@ -355,6 +371,7 @@ func NewDB(path string) *DB {
 		ShutdownSyncInterval: DefaultShutdownSyncInterval,
 		Logger:               slog.With(LogKeyDB, filepath.Base(path)),
 	}
+	db.l0Retention.sem = semaphore.NewWeighted(1)
 	db.maxLTXFileInfos.m = make(map[int]*ltx.FileInfo)
 	db.openLTXFile = defaultOpenLTXFile
 
@@ -372,9 +389,15 @@ func NewDB(path string) *DB {
 		return info, ok
 	}
 	db.compactor.CacheSetter = func(level int, info *ltx.FileInfo) {
-		db.maxLTXFileInfos.Lock()
-		defer db.maxLTXFileInfos.Unlock()
-		db.maxLTXFileInfos.m[level] = info
+		db.recordMaxLTXFile(level, info)
+	}
+	db.compactor.SourceGapHandler = func(srcLevel int, expectedMinTXID, actualMinTXID ltx.TXID) {
+		// Only L0 gaps are recoverable: the replica re-uploads the missing
+		// files from disk once its position is invalidated.
+		if srcLevel != 0 || db.Replica == nil {
+			return
+		}
+		db.Replica.InvalidatePos()
 	}
 
 	return db
@@ -400,6 +423,8 @@ func (db *DB) initMetrics() {
 	db.syncErrorNCounter = syncErrorNCounterVec.WithLabelValues(db.path)
 	db.syncSecondsCounter = syncSecondsCounterVec.WithLabelValues(db.path)
 	db.diskFullGauge = diskFullGaugeVec.WithLabelValues(db.path)
+	db.localLTXFilesGauge = localLTXFilesGaugeVec.WithLabelValues(db.path)
+	db.localLTXBytesGauge = localLTXBytesGaugeVec.WithLabelValues(db.path)
 	db.checkpointNCounterVec = checkpointNCounterVec.MustCurryWith(prometheus.Labels{"db": db.path})
 	db.checkpointErrorNCounterVec = checkpointErrorNCounterVec.MustCurryWith(prometheus.Labels{"db": db.path})
 	db.checkpointSecondsCounterVec = checkpointSecondsCounterVec.MustCurryWith(prometheus.Labels{"db": db.path})
@@ -442,6 +467,20 @@ func (db *DB) deleteMetrics() {
 	checkpointNCounterVec.DeletePartialMatch(labels)
 	checkpointErrorNCounterVec.DeletePartialMatch(labels)
 	checkpointSecondsCounterVec.DeletePartialMatch(labels)
+	localLTXFilesGaugeVec.DeletePartialMatch(labels)
+	localLTXBytesGaugeVec.DeletePartialMatch(labels)
+}
+
+// publishMetrics runs fn while holding dbMetricOwners if this DB's metrics are
+// still registered, preventing a late refresh from recreating series after Close.
+func (db *DB) publishMetrics(fn func()) bool {
+	dbMetricOwners.Lock()
+	defer dbMetricOwners.Unlock()
+	if !db.metricsRegistered {
+		return false
+	}
+	fn()
+	return true
 }
 
 // SetLogger updates the database logger and propagates to subsystems.
@@ -605,6 +644,12 @@ func (db *DB) LTXDir() string {
 // This is useful for recovering from corrupted or missing LTX files.
 // The database file itself is not modified.
 func (db *DB) ResetLocalState(ctx context.Context) error {
+	if err := db.l0Retention.sem.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer db.l0Retention.sem.Release(1)
+	db.l0Retention.nextCheckAt = time.Time{}
+
 	db.Logger.Info("resetting local litestream state",
 		"meta_path", db.metaPath,
 		"ltx_dir", db.LTXDir())
@@ -657,6 +702,111 @@ func (db *DB) deleteLocalLTXFile(level int, minTXID, maxTXID ltx.TXID) error {
 	return nil
 }
 
+// LTXStats holds aggregated statistics about LTX files.
+type LTXStats struct {
+	TotalFiles int64
+	TotalBytes int64
+	ByLevel    map[int]LTXLevelStats
+}
+
+// LTXLevelStats holds statistics for a single compaction level.
+type LTXLevelStats struct {
+	Files int64
+	Bytes int64
+}
+
+// LocalLTXStats returns statistics about local LTX files in the metadata directory.
+// Scans the LTX directory and aggregates file counts and sizes across all levels.
+func (db *DB) LocalLTXStats() (LTXStats, error) {
+	stats := LTXStats{ByLevel: make(map[int]LTXLevelStats)}
+
+	ltxDir := db.LTXDir()
+	entries, err := os.ReadDir(ltxDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return stats, nil
+	} else if err != nil {
+		return stats, fmt.Errorf("read ltx dir: %w", err)
+	}
+
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+
+		// Skip non-numeric or non-canonical directories (e.g., "00", "-1").
+		level, err := strconv.Atoi(entry.Name())
+		if err != nil || level < 0 || strconv.Itoa(level) != entry.Name() {
+			continue
+		}
+
+		subdir := filepath.Join(ltxDir, entry.Name())
+		files, err := os.ReadDir(subdir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return stats, fmt.Errorf("read ltx level dir %d: %w", level, err)
+		}
+
+		var levelStats LTXLevelStats
+		for _, file := range files {
+			if file.IsDir() {
+				continue
+			}
+			if _, _, err := ltx.ParseFilename(file.Name()); err != nil {
+				continue // skip non-LTX files
+			}
+
+			info, err := file.Info()
+			if errors.Is(err, os.ErrNotExist) {
+				continue // file removed concurrently by retention
+			} else if err != nil {
+				return stats, fmt.Errorf("stat ltx file %s: %w", file.Name(), err)
+			}
+
+			levelStats.Files++
+			levelStats.Bytes += info.Size()
+		}
+
+		if levelStats.Files > 0 {
+			stats.ByLevel[level] = levelStats
+			stats.TotalFiles += levelStats.Files
+			stats.TotalBytes += levelStats.Bytes
+		}
+	}
+
+	return stats, nil
+}
+
+// updateLocalLTXMetrics updates Prometheus metrics for local LTX files.
+func (db *DB) updateLocalLTXMetrics() {
+	stats, err := db.LocalLTXStats()
+	if err != nil {
+		db.Logger.Debug("failed to collect local LTX stats", "error", err)
+		return
+	}
+
+	db.publishMetrics(func() {
+		db.localLTXFilesGauge.Set(float64(stats.TotalFiles))
+		db.localLTXBytesGauge.Set(float64(stats.TotalBytes))
+	})
+}
+
+// maybeUpdateLocalLTXMetrics refreshes local LTX metrics outside execSem.
+// When synced is true it updates immediately; idle ticks are throttled.
+func (db *DB) maybeUpdateLocalLTXMetrics(synced bool) {
+	if !db.localLTXMetricsMu.TryLock() {
+		return
+	}
+	defer db.localLTXMetricsMu.Unlock()
+
+	if !synced && !db.lastLocalLTXMetricsAt.IsZero() && time.Since(db.lastLocalLTXMetricsAt) < defaultLocalLTXMetricsInterval {
+		return
+	}
+
+	db.updateLocalLTXMetrics()
+	db.lastLocalLTXMetricsAt = time.Now()
+}
+
 // MaxLTX returns the last LTX file written to level 0.
 func (db *DB) MaxLTX() (minTXID, maxTXID ltx.TXID, err error) {
 	ents, err := os.ReadDir(db.LTXLevelDir(0))
@@ -675,6 +825,107 @@ func (db *DB) MaxLTX() (minTXID, maxTXID ltx.TXID, err error) {
 		}
 	}
 	return minTXID, maxTXID, nil
+}
+
+// openLevel0Anchor opens the local L0 file with MaxTXID == maxTXID (either a
+// snapshot [1, maxTXID], including [1,1], or a [maxTXID, maxTXID] file for maxTXID > 1).
+func (db *DB) openLevel0Anchor(maxTXID ltx.TXID) (f *os.File, minTXID ltx.TXID, err error) {
+	minTXID = maxTXID
+	path := db.LTXPath(0, minTXID, maxTXID)
+	f, err = os.Open(path)
+	if errors.Is(err, os.ErrNotExist) && maxTXID > 1 {
+		minTXID = 1
+		path = db.LTXPath(0, minTXID, maxTXID)
+		f, err = os.Open(path)
+	}
+	if err != nil {
+		return nil, 0, NewLTXError("open", path, 0, uint64(minTXID), uint64(maxTXID), err)
+	}
+	return f, minTXID, nil
+}
+
+// uploadTarget resolves the local L0 file to upload for fromTXID and its
+// destination remote level: [1, k] snapshots (including the initial [1,1] base)
+// go to SnapshotLevel (L9); [k, k] files with k > 1 (increments and full
+// checkpoint-boundary images) go to L0. Returned maxTXID may exceed fromTXID
+// when a wider local snapshot subsumes it.
+func (db *DB) uploadTarget(fromTXID ltx.TXID) (minTXID, maxTXID ltx.TXID, remoteLevel int, err error) {
+	if _, err := os.Stat(db.LTXPath(0, 1, fromTXID)); err == nil {
+		return 1, fromTXID, SnapshotLevel, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return 0, 0, 0, err
+	}
+	if _, err := os.Stat(db.LTXPath(0, fromTXID, fromTXID)); err == nil {
+		return fromTXID, fromTXID, 0, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return 0, 0, 0, err
+	}
+
+	if k, err := db.currentSnapshotMaxTXID(); err != nil {
+		return 0, 0, 0, err
+	} else if k >= fromTXID {
+		return 1, k, SnapshotLevel, nil
+	}
+
+	path := db.LTXPath(0, fromTXID, fromTXID)
+	return 0, 0, 0, NewLTXError("open", path, 0, uint64(fromTXID), uint64(fromTXID), os.ErrNotExist)
+}
+
+// currentSnapshotMaxTXID returns the highest MaxTXID among local L0 snapshot
+// files ([1, k]), or 0 if none exist.
+func (db *DB) currentSnapshotMaxTXID() (ltx.TXID, error) {
+	ents, err := os.ReadDir(db.LTXLevelDir(0))
+	if err != nil {
+		return 0, err
+	}
+	var maxTXID ltx.TXID
+	for _, ent := range ents {
+		min, max, err := ltx.ParseFilename(ent.Name())
+		if err != nil {
+			continue
+		}
+		if min == 1 && max > maxTXID {
+			maxTXID = max
+		}
+	}
+	return maxTXID, nil
+}
+
+func (db *DB) reconcileLocalSnapshots(remoteTXID ltx.TXID) error {
+	entries, err := os.ReadDir(db.LTXLevelDir(0))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		minTXID, maxTXID, err := ltx.ParseFilename(entry.Name())
+		if err != nil || minTXID != 1 || maxTXID >= remoteTXID {
+			continue
+		}
+		if err := os.Remove(filepath.Join(db.LTXLevelDir(0), entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+// deleteSupersededLocalSnapshot removes the local staging copy of a sync-path
+// snapshot once the replica advances past it. Sync-path snapshots upload to L9
+// and are not cleaned up by EnforceL0RetentionByTime.
+func (db *DB) deleteSupersededLocalSnapshot(prevTXID, curMinTXID, curMaxTXID ltx.TXID) {
+	if prevTXID == 0 {
+		return
+	}
+	stalePath := db.LTXPath(0, 1, prevTXID)
+	if stalePath == db.LTXPath(0, curMinTXID, curMaxTXID) {
+		return
+	}
+	// Best-effort cleanup; reconcileLocalSnapshots removes leftovers on resume.
+	if err := os.Remove(stalePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		db.Logger.Debug("failed to remove superseded local snapshot file", "path", stalePath, "error", err)
+	}
 }
 
 // FileInfo returns the cached file stats for the database file when it was initialized.
@@ -746,6 +997,15 @@ func (db *DB) PageSize() int {
 	return db.pageSize
 }
 
+func (db *DB) checkStartupReady() error {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if !db.startupVerified {
+		return &DBNotReadyError{Reason: "startup WAL verification pending"}
+	}
+	return nil
+}
+
 // RecordSuccessfulSync marks the current time as a successful sync.
 // Used by heartbeat monitoring to determine if a ping should be sent.
 func (db *DB) RecordSuccessfulSync() {
@@ -769,8 +1029,8 @@ type SyncStatus struct {
 }
 
 // SyncStatus returns the current replication status of the database, comparing
-// the local transaction position against the remote replica position. The remote
-// position is queried from the replica storage, so this method may perform I/O.
+// the local transaction position against the replica's calculated resume
+// position. This method may perform remote I/O.
 func (db *DB) SyncStatus(ctx context.Context) (SyncStatus, error) {
 	if db.Replica == nil {
 		return SyncStatus{}, fmt.Errorf("no replica configured")
@@ -781,7 +1041,7 @@ func (db *DB) SyncStatus(ctx context.Context) (SyncStatus, error) {
 		return SyncStatus{}, fmt.Errorf("local position: %w", err)
 	}
 
-	remotePos, err := db.Replica.calcPos(ctx)
+	remotePos, _, err := db.Replica.calcPos(ctx)
 	if err != nil {
 		return SyncStatus{}, fmt.Errorf("remote position: %w", err)
 	}
@@ -857,6 +1117,7 @@ func (db *DB) Open() (err error) {
 	}
 	// Recreate context for fresh start (handles reopen after close)
 	db.ctx, db.cancel = context.WithCancel(context.Background())
+	db.syncState.walContinuityVerified = false
 	db.mu.Unlock()
 
 	// Close deletes the per-database series, so recreate them.
@@ -882,11 +1143,19 @@ func (db *DB) Open() (err error) {
 	db.compactor.VerifyCompaction = db.VerifyCompaction
 	db.compactor.RetentionEnabled = db.RetentionEnabled
 	db.compactor.client = db.Replica.Client
+	db.compactor.SpillDir = db.metaPath
+
+	db.mu.Lock()
+	err = db.initLocal(db.ctx)
+	db.mu.Unlock()
+	if err != nil {
+		db.cancel()
+		return fmt.Errorf("initialize local database: %w", err)
+	}
 
 	// Start monitoring SQLite database in a separate goroutine.
 	if db.MonitorInterval > 0 {
-		db.wg.Add(1)
-		go func() { defer db.wg.Done(); db.monitor() }()
+		db.wg.Go(db.monitor)
 	}
 
 	// Mark as opened only after successful initialization.
@@ -903,6 +1172,15 @@ func (db *DB) Open() (err error) {
 func (db *DB) Close(ctx context.Context) (err error) {
 	db.cancel()
 	db.wg.Wait()
+
+	// Stop the replica monitor before acquiring execSem so an in-flight replica
+	// sync taking a fallback snapshot cannot deadlock waiting for execSem while
+	// Close waits for syncSem.
+	if db.Replica != nil {
+		if e := db.Replica.Stop(false); e != nil && err == nil {
+			err = e
+		}
+	}
 
 	// Acquire without honoring caller cancellation: the cleanup below
 	// (read lock release, handle closes, state reset) must always run or
@@ -924,11 +1202,13 @@ func (db *DB) Close(ctx context.Context) (err error) {
 	// Ensure replicas perform a final sync and stop replicating.
 	if db.Replica != nil {
 		if db.db != nil {
-			if e := db.syncReplicaWithRetry(ctx); e != nil && err == nil {
+			if e := db.syncReplicaWithRetry(withExecHeld(ctx)); e != nil && err == nil {
 				err = e
 			}
 		}
-		db.Replica.Stop(true)
+		if e := db.Replica.Stop(true); e != nil && err == nil {
+			err = e
+		}
 	}
 
 	// Release the read lock to allow other applications to handle checkpointing.
@@ -944,6 +1224,9 @@ func (db *DB) Close(ctx context.Context) (err error) {
 	db.db = nil
 	db.f = nil
 	db.opened = false
+	db.replicaInitialized = false
+	db.startupVerified = false
+	db.syncState = syncState{}
 	db.rtx = nil
 	db.mu.Unlock()
 
@@ -1085,33 +1368,53 @@ func (db *DB) syncReplicaWithRetry(ctx context.Context) error {
 	}
 }
 
-// setPersistWAL sets the PERSIST_WAL file control on the database connection.
-// This prevents SQLite from removing the WAL file when connections close.
-func (db *DB) setPersistWAL(ctx context.Context) error {
-	conn, err := db.db.Conn(ctx)
-	if err != nil {
-		return fmt.Errorf("get connection: %w", err)
-	}
-	defer conn.Close()
+const persistWALDriverName = "litestream-sqlite"
 
-	return conn.Raw(func(driverConn interface{}) error {
-		fc, ok := driverConn.(sqlite.FileControl)
+func init() {
+	drv := &sqlite.Driver{}
+	drv.RegisterConnectionHook(func(conn sqlite.ExecQuerierContext, _ string) error {
+		fc, ok := conn.(sqlite.FileControl)
 		if !ok {
 			return fmt.Errorf("driver does not implement FileControl")
 		}
-
-		_, err := fc.FileControlPersistWAL("main", 1)
-		if err != nil {
+		if _, err := fc.FileControlPersistWAL("main", 1); err != nil {
 			return fmt.Errorf("FileControlPersistWAL: %w", err)
 		}
-
 		return nil
 	})
+	sql.Register(persistWALDriverName, drv)
+}
+
+func sqliteFileURI(path string) string {
+	return "file:" + url.PathEscape(path)
 }
 
 // init initializes the connection to the database.
 // Skipped if already initialized or if the database file does not exist.
-func (db *DB) init(ctx context.Context) (err error) {
+func (db *DB) init(ctx context.Context) error {
+	if err := db.initLocal(ctx); err != nil {
+		return err
+	} else if db.db == nil || db.replicaInitialized {
+		return nil
+	}
+
+	if db.Replica != nil {
+		if err := db.checkDatabaseBehindReplica(ctx); err != nil {
+			return fmt.Errorf("check database behind replica: %w", err)
+		}
+	}
+
+	if db.Replica != nil {
+		if err := db.Replica.Start(db.ctx); err != nil {
+			return err
+		}
+	}
+
+	db.replicaInitialized = true
+	return nil
+}
+
+func (db *DB) initLocal(ctx context.Context) (err error) {
 	// Exit if already initialized.
 	if db.db != nil {
 		return nil
@@ -1132,21 +1435,18 @@ func (db *DB) init(ctx context.Context) (err error) {
 	}
 	db.dirInfo = fi
 
-	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(%d)&_pragma=wal_autocheckpoint(0)",
-		db.path, db.BusyTimeout.Milliseconds())
+	dsn := fmt.Sprintf("%s?_pragma=busy_timeout(%d)&_pragma=wal_autocheckpoint(0)",
+		sqliteFileURI(db.path), db.BusyTimeout.Milliseconds())
 
-	if db.db, err = sql.Open("sqlite", dsn); err != nil {
+	if db.db, err = sql.Open(persistWALDriverName, dsn); err != nil {
 		return err
-	}
-
-	// Set PERSIST_WAL to prevent WAL file removal when database connections close.
-	if err := db.setPersistWAL(ctx); err != nil {
-		return fmt.Errorf("set PERSIST_WAL: %w", err)
 	}
 
 	// Open long-running database file descriptor. Required for non-OFD locks.
 	if db.f, err = os.Open(db.path); err != nil {
-		return fmt.Errorf("open db file descriptor: %w", err)
+		err = errors.Join(fmt.Errorf("open db file descriptor: %w", err), db.db.Close())
+		db.db = nil
+		return err
 	}
 
 	// Ensure database is closed if init fails.
@@ -1157,6 +1457,7 @@ func (db *DB) init(ctx context.Context) (err error) {
 			db.db.Close()
 			db.f.Close()
 			db.db, db.f = nil, nil
+			db.pageSize = 0
 		}
 	}()
 
@@ -1202,26 +1503,6 @@ func (db *DB) init(ctx context.Context) (err error) {
 	// Ensure WAL has at least one frame in it.
 	if err := db.ensureWALExists(ctx); err != nil {
 		return fmt.Errorf("ensure wal exists: %w", err)
-	}
-
-	// Check if database is behind replica (issue #781).
-	// This must happen before replica.Start() to detect restore scenarios.
-	if db.Replica != nil {
-		if err := db.checkDatabaseBehindReplica(ctx); err != nil {
-			return fmt.Errorf("check database behind replica: %w", err)
-		}
-	}
-
-	// If we have an existing replication files, ensure the headers match.
-	// if err := db.verifyHeadersMatch(); err != nil {
-	// 	return fmt.Errorf("cannot determine last wal position: %w", err)
-	// }
-
-	// TODO(gen): Generate diff of current LTX snapshot and save as next LTX file.
-
-	// Start replication.
-	if db.Replica != nil {
-		db.Replica.Start(db.ctx)
 	}
 
 	return nil
@@ -1328,12 +1609,17 @@ func (db *DB) Sync(ctx context.Context) error {
 }
 
 func (db *DB) syncOnce(ctx context.Context, maxSyncWALBytes int64) (syncResult, error) {
-	if err := db.lockExec(ctx); err != nil {
-		return syncResult{}, err
+	result, err := func() (syncResult, error) {
+		if err := db.lockExec(ctx); err != nil {
+			return syncResult{}, err
+		}
+		defer db.execSem.Release(1)
+		return db.syncLocked(ctx, maxSyncWALBytes)
+	}()
+	if err == nil && !result.limited {
+		db.maybeUpdateLocalLTXMetrics(result.synced)
 	}
-	defer db.execSem.Release(1)
-
-	return db.syncLocked(ctx, maxSyncWALBytes)
+	return result, err
 }
 
 func (db *DB) lockExec(ctx context.Context) error {
@@ -1383,7 +1669,14 @@ func (db *DB) syncLocked(ctx context.Context, maxSyncWALBytes int64) (result syn
 		db.Logger.Debug("sync: no database found")
 		return result, nil
 	}
-	defer db.applySyncExecutor(exec, true)
+	defer func() {
+		db.applySyncExecutor(exec, true)
+		if err == nil {
+			db.mu.Lock()
+			db.startupVerified = true
+			db.mu.Unlock()
+		}
+	}()
 
 	// Ensure WAL has at least one frame in it.
 	db.setSyncDiagPhase(diagPhaseEnsureWAL, func(s *diagState) {
@@ -1451,6 +1744,10 @@ func (db *DB) verifyAndSync(ctx context.Context, checkpointing bool, state *sync
 }
 
 func (db *DB) verifyAndSyncWithExecutor(ctx context.Context, checkpointing bool, exec *syncExecutor, maxSyncWALBytes int64) (syncResult, error) {
+	return db.verifyAndSyncWithProof(ctx, checkpointing, exec, maxSyncWALBytes, nil)
+}
+
+func (db *DB) verifyAndSyncWithProof(ctx context.Context, checkpointing bool, exec *syncExecutor, maxSyncWALBytes int64, proof *walResetProof) (syncResult, error) {
 	db.setSyncDiagPhase(diagPhaseStatWAL, func(s *diagState) {
 		s.txID = exec.pos.TXID + 1
 		s.lastSyncedWALOffset = exec.state.lastSyncedWALOffset
@@ -1473,7 +1770,7 @@ func (db *DB) verifyAndSyncWithExecutor(ctx context.Context, checkpointing bool,
 	// This ensures that the last sync position of the real WAL hasn't
 	// been overwritten by another process.
 	db.setSyncDiagPhase(diagPhaseVerify)
-	info, err := db.verifyWithExecutor(ctx, exec)
+	info, err := db.verifyWithExecutor(ctx, exec, proof)
 	if err != nil {
 		return syncResult{}, fmt.Errorf("cannot verify wal state: %w", err)
 	}
@@ -1664,8 +1961,24 @@ func calcWALSize(pageSize uint32, pageN uint32) int64 {
 	return int64(WALHeaderSize) + (int64(WALFrameHeaderSize+pageSize) * int64(pageN))
 }
 
-func (db *DB) bumpLitestreamSeq(ctx context.Context) error {
-	_, err := db.db.ExecContext(ctx, `INSERT INTO _litestream_seq (id, seq) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET seq = seq + 1`)
+func (db *DB) bumpLitestreamSeq(ctx context.Context) (err error) {
+	conn, err := db.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("get sequence connection: %w", err)
+	}
+	defer func() { err = errors.Join(err, conn.Close()) }()
+	if pageN := db.effectiveTruncatePageN(); pageN > 0 && db.pageSize > 0 {
+		limit := calcWALSize(uint32(db.pageSize), uint32(pageN))
+		defer func() {
+			if _, restoreErr := conn.ExecContext(context.WithoutCancel(ctx), "PRAGMA journal_size_limit = -1"); restoreErr != nil {
+				err = errors.Join(err, fmt.Errorf("restore persistent journal size limit: %w", restoreErr))
+			}
+		}()
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA journal_size_limit = %d", limit)); err != nil {
+			return fmt.Errorf("set restart journal size limit: %w", err)
+		}
+	}
+	_, err = conn.ExecContext(ctx, `INSERT INTO _litestream_seq (id, seq) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET seq = seq + 1`)
 	return err
 }
 
@@ -1680,12 +1993,10 @@ func (db *DB) ensureWALExists(ctx context.Context) (err error) {
 	return db.bumpLitestreamSeq(ctx)
 }
 
-// checkDatabaseBehindReplica detects when a database has been restored to an
-// earlier state and the replica has a higher TXID. This handles issue #781.
-//
-// If detected, it clears local L0 files and fetches the latest L0 LTX file
-// from the replica to establish a baseline. The next DB.sync() will detect
-// the mismatch and trigger a snapshot at the current database state.
+// checkDatabaseBehindReplica detects when local LTX state lags the replica's
+// durable head (e.g. after restoring to a fresh volume, issue #781). It stages
+// the remote head file (from L0 or L9) as the local L0 anchor and seeds the
+// replica position so the next sync continues the same lineage monotonically.
 func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 	// Get database position from local L0 files
 	dbPos, err := db.Pos()
@@ -1693,22 +2004,23 @@ func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 		return fmt.Errorf("get database position: %w", err)
 	}
 
-	// Get replica position from remote
-	replicaInfo, err := db.Replica.MaxLTXFileInfo(ctx, 0)
+	// Check both L0 and L9 so a snapshot-only replica head is not treated as empty.
+	headInfo, headLevel, err := db.Replica.remoteHead(ctx)
 	if err != nil {
-		return fmt.Errorf("get replica position: %w", err)
-	} else if replicaInfo.MaxTXID == 0 {
+		return fmt.Errorf("get replica head: %w", err)
+	} else if headInfo.MaxTXID == 0 {
 		return nil // No remote replica data yet
 	}
 
 	// Check if database is behind replica
-	if dbPos.TXID >= replicaInfo.MaxTXID {
+	if dbPos.TXID >= headInfo.MaxTXID {
 		return nil // Database is ahead or equal
 	}
 
 	db.Logger.Info("detected database behind replica",
 		"db_txid", dbPos.TXID,
-		"replica_txid", replicaInfo.MaxTXID)
+		"replica_txid", headInfo.MaxTXID,
+		"replica_level", headLevel)
 
 	// Clear local L0 files
 	l0Dir := db.LTXLevelDir(0)
@@ -1720,11 +2032,10 @@ func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 		return fmt.Errorf("recreate L0 directory: %w", err)
 	}
 
-	// Fetch latest L0 LTX file from replica
-	minTXID, maxTXID := replicaInfo.MinTXID, replicaInfo.MaxTXID
-	reader, err := db.Replica.Client.OpenLTXFile(ctx, 0, minTXID, maxTXID, 0, 0)
+	minTXID, maxTXID := headInfo.MinTXID, headInfo.MaxTXID
+	reader, err := db.Replica.Client.OpenLTXFile(ctx, headLevel, minTXID, maxTXID, 0, 0)
 	if err != nil {
-		return fmt.Errorf("open remote L0 file: %w", err)
+		return fmt.Errorf("open remote head file: %w", err)
 	}
 	defer func() { _ = reader.Close() }()
 
@@ -1740,7 +2051,7 @@ func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 
 	if _, err := io.Copy(tmpFile, reader); err != nil {
 		_ = tmpFile.Close()
-		return fmt.Errorf("copy L0 file: %w", err)
+		return fmt.Errorf("copy head file: %w", err)
 	}
 
 	if err := tmpFile.Sync(); err != nil {
@@ -1758,9 +2069,14 @@ func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 	}
 	db.invalidatePosCache()
 
-	db.Logger.Info("fetched latest L0 file from replica",
+	// Seed replica position to the staged head; safe because L0 was just cleared
+	// down to this single anchor, avoiding re-uploading a snapshot head (k > 1).
+	db.Replica.SetPos(ltx.Pos{TXID: maxTXID})
+
+	db.Logger.Info("fetched replica head file",
 		"min_txid", minTXID,
-		"max_txid", maxTXID)
+		"max_txid", maxTXID,
+		"ltx_level", headLevel)
 
 	return nil
 }
@@ -1776,30 +2092,39 @@ func (db *DB) verify(ctx context.Context, state *syncState) (info syncInfo, err 
 	return db.verifyWithExecutor(ctx, &syncExecutor{
 		state: *state,
 		pos:   pos,
-	})
+	}, nil)
 }
 
-func (db *DB) verifyWithExecutor(ctx context.Context, exec *syncExecutor) (info syncInfo, err error) {
+type walResetProof struct {
+	pos              ltx.Pos
+	offset           int64
+	salt1            uint32
+	salt2            uint32
+	backfilledReader *sql.Tx
+}
+
+func (db *DB) verifyWithExecutor(ctx context.Context, exec *syncExecutor, proof *walResetProof) (info syncInfo, err error) {
 	frameSize := int64(db.pageSize + WALFrameHeaderSize)
 	info.snapshotting = true
 
 	if exec.pos.TXID == 0 {
 		info.offset = WALHeaderSize
+		exec.state.walContinuityVerified = true
 		return info, nil // first sync
 	}
 
 	// Determine last WAL offset we save from.
-	ltxPath := db.LTXPath(0, exec.pos.TXID, exec.pos.TXID)
-	ltxFile, err := os.Open(ltxPath)
+	ltxFile, minTXID, err := db.openLevel0Anchor(exec.pos.TXID)
 	if err != nil {
-		return info, NewLTXError("open", ltxPath, 0, uint64(exec.pos.TXID), uint64(exec.pos.TXID), err)
+		return info, err
 	}
 	defer func() { _ = ltxFile.Close() }()
 
 	dec := ltx.NewDecoder(ltxFile)
 	if err := dec.DecodeHeader(); err != nil {
 		// Decode failure indicates corruption
-		ltxErr := NewLTXError("decode", ltxPath, 0, uint64(exec.pos.TXID), uint64(exec.pos.TXID), fmt.Errorf("%w: %w", ErrLTXCorrupted, err))
+		ltxPath := db.LTXPath(0, minTXID, exec.pos.TXID)
+		ltxErr := NewLTXError("decode", ltxPath, 0, uint64(minTXID), uint64(exec.pos.TXID), fmt.Errorf("%w: %w", ErrLTXCorrupted, err))
 		return info, ltxErr
 	}
 	info.offset = dec.Header().WALOffset + dec.Header().WALSize
@@ -1807,50 +2132,68 @@ func (db *DB) verifyWithExecutor(ctx context.Context, exec *syncExecutor) (info 
 	info.salt2 = dec.Header().WALSalt2
 	info.prevCommit = dec.Header().Commit
 
-	// If LTX WAL offset is larger than real WAL then the WAL has been truncated.
-	if fi, err := os.Stat(db.WALPath()); err != nil {
-		return info, fmt.Errorf("open wal file: %w", err)
-	} else if info.offset > fi.Size() {
-		exec.state.truncatePassiveFailed = false
-
-		// If we previously synced to the exact end of the WAL, this truncation
-		// is expected (normal checkpoint behavior). Reset position and continue
-		// incrementally rather than triggering a full snapshot. See issue #927.
-		if exec.state.syncedToWALEnd {
-			// Read new WAL header to get current salt values
-			hdr, err := readWALHeader(db.WALPath())
-			if err != nil {
-				return info, fmt.Errorf("read wal header after expected truncation: %w", err)
-			}
-
-			info.offset = WALHeaderSize
-			info.salt1 = binary.BigEndian.Uint32(hdr[16:])
-			info.salt2 = binary.BigEndian.Uint32(hdr[20:])
-			info.snapshotting = false
-			info.reason = ""
-			info.clearSyncedToWALEnd = true
-
-			db.Logger.Log(ctx, internal.LevelTrace, "wal truncated after sync to end (expected checkpoint)",
-				"new_salt1", info.salt1,
-				"new_salt2", info.salt2)
-
-			return info, nil
-		}
-
-		info.reason = "wal truncated by another process"
-		return info, nil
+	fi, err := os.Stat(db.WALPath())
+	if err != nil {
+		return info, fmt.Errorf("stat wal file: %w", err)
 	}
-
-	// Compare WAL headers. Restart from beginning of WAL if different.
 	hdr0, err := readWALHeader(db.WALPath())
 	if err != nil {
 		return info, fmt.Errorf("cannot read wal header: %w", err)
 	}
 	salt1 := binary.BigEndian.Uint32(hdr0[16:])
 	salt2 := binary.BigEndian.Uint32(hdr0[20:])
-	saltMatch := salt1 == dec.Header().WALSalt1 && salt2 == dec.Header().WALSalt2
-	if !saltMatch {
-		exec.state.truncatePassiveFailed = false
+	saltMatch := salt1 == info.salt1 && salt2 == info.salt2
+	if info.offset > fi.Size() || !saltMatch {
+		proven := proof != nil && proof.pos == exec.pos &&
+			proof.offset == info.offset && proof.salt1 == info.salt1 && proof.salt2 == info.salt2 &&
+			salt1 == proof.salt1+1
+		if proven && proof.backfilledReader != nil && proof.backfilledReader != db.rtx {
+			proven = false
+		}
+		fullyBackfilled := proven && proof.backfilledReader != nil
+		if proven && !fullyBackfilled {
+			proven = info.offset <= fi.Size() && info.offset > WALHeaderSize+frameSize
+		}
+		if proven && !fullyBackfilled {
+			proven, err = db.lastPageMatch(ctx, dec, info.offset-frameSize, frameSize)
+			if err != nil {
+				return info, fmt.Errorf("verify sealed wal frame: %w", err)
+			}
+		}
+		if proven && !fullyBackfilled {
+			tail, err := readWALFileAt(db.WALPath(), info.offset, WALFrameHeaderSize)
+			if err != nil && (!errors.Is(err, io.EOF) || len(tail) != 0) {
+				return info, fmt.Errorf("verify sealed wal tail: %w", err)
+			}
+			if len(tail) != 0 && binary.BigEndian.Uint32(tail[8:]) == proof.salt1 && binary.BigEndian.Uint32(tail[12:]) == proof.salt2 {
+				proven = false
+			}
+		}
+		info.reason = "wal salt reset"
+		if info.offset > fi.Size() {
+			info.reason = "wal truncated"
+		}
+		info.offset = WALHeaderSize
+		info.salt1, info.salt2 = salt1, salt2
+		info.snapshotting = !proven
+		info.resetWAL = true
+		db.Logger.Debug("wal reset", "reason", info.reason, "proof_available", proof != nil, "continuity_proven", proven, "snapshotting", info.snapshotting)
+		return info, nil
+	} else if !exec.state.walContinuityVerified && info.offset > WALHeaderSize {
+		ok, err := db.verifyWALContinuity(ctx, uint64(exec.pos.TXID), info.offset, info.salt1, info.salt2)
+		if err != nil {
+			return info, fmt.Errorf("verify wal continuity: %w", err)
+		}
+		if !ok {
+			info.offset = WALHeaderSize
+			info.salt1, info.salt2 = salt1, salt2
+			info.snapshotting = true
+			info.reason = "wal continuity checksum mismatch or unavailable"
+			return info, nil
+		}
+		exec.state.walContinuityVerified = true
+	} else {
+		exec.state.walContinuityVerified = true
 	}
 
 	// Handle edge case where we're at WAL header (WALOffset=32, WALSize=0).
@@ -1860,11 +2203,7 @@ func (db *DB) verifyWithExecutor(ctx context.Context, exec *syncExecutor) (info 
 	// See: https://github.com/benbjohnson/litestream/issues/900
 	if info.offset == WALHeaderSize {
 		db.Logger.Debug("verify", "saltMatch", saltMatch, "atWALHeader", true)
-		if saltMatch {
-			info.snapshotting = false
-			return info, nil
-		}
-		info.reason = "wal header salt reset, snapshotting"
+		info.snapshotting = false
 		return info, nil
 	}
 
@@ -1873,12 +2212,7 @@ func (db *DB) verifyWithExecutor(ctx context.Context, exec *syncExecutor) (info 
 	db.Logger.Debug("verify", "saltMatch", saltMatch, "prevWALOffset", prevWALOffset)
 
 	if prevWALOffset == WALHeaderSize {
-		if saltMatch { // No writes occurred since last sync, salt still matches
-			info.snapshotting = false
-			return info, nil
-		}
-		// Salt has changed but we don't know if writes occurred since last sync
-		info.reason = "wal header salt reset, snapshotting"
+		info.snapshotting = false
 		return info, nil
 	} else if prevWALOffset < WALHeaderSize {
 		return info, fmt.Errorf("prev WAL offset is less than the header size: %d", prevWALOffset)
@@ -1898,30 +2232,44 @@ func (db *DB) verifyWithExecutor(ctx context.Context, exec *syncExecutor) (info 
 
 	db.Logger.Debug("verify.2", "lastPageMatch", lastPageMatch)
 
-	// Salt has changed which could indicate a FULL checkpoint.
-	// If we have a last page match, then we can assume that the WAL has not been overwritten.
-	if !saltMatch {
-		db.Logger.Log(ctx, internal.LevelTrace, "wal restarted",
-			"salt1", salt1,
-			"salt2", salt2)
-
-		info.offset = WALHeaderSize
-		info.salt1, info.salt2 = salt1, salt2
-
-		if detected, err := db.detectFullCheckpoint(ctx, [][2]uint32{{salt1, salt2}, {dec.Header().WALSalt1, dec.Header().WALSalt2}}); err != nil {
-			return info, fmt.Errorf("detect full checkpoint: %w", err)
-		} else if detected {
-			info.reason = "full or restart checkpoint detected, snapshotting"
-		} else {
-			info.snapshotting = false
-		}
-
-		return info, nil
-	}
-
 	info.snapshotting = false
 
 	return info, nil
+}
+
+func (db *DB) walIndexMaxFrame(ctx context.Context, salt1, salt2 uint32) (int, error) {
+	const maxAttempts = 10
+	var err error
+	for attempt := range maxAttempts {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			case <-time.After(time.Millisecond):
+			}
+		}
+		var busy, n, backfill int
+		err = db.db.QueryRowContext(ctx, `PRAGMA main.wal_checkpoint(NOOP)`).Scan(&busy, &n, &backfill)
+		if err != nil {
+			if isSQLiteBusyError(err) {
+				continue
+			}
+			return 0, fmt.Errorf("query committed WAL frames: %w", err)
+		} else if busy != 0 {
+			err = fmt.Errorf("SQLITE_BUSY: committed WAL boundary unavailable")
+			continue
+		} else if n < 0 {
+			return 0, fmt.Errorf("committed WAL boundary unavailable: frames=%d", n)
+		}
+		hdr, err := readWALHeader(db.WALPath())
+		if err != nil {
+			return 0, fmt.Errorf("verify WAL generation: %w", err)
+		} else if binary.BigEndian.Uint32(hdr[16:]) != salt1 || binary.BigEndian.Uint32(hdr[20:]) != salt2 {
+			return 0, fmt.Errorf("WAL generation changed while reading committed boundary")
+		}
+		return n, nil
+	}
+	return 0, fmt.Errorf("query committed WAL frames after %d attempts: %w", maxAttempts, err)
 }
 
 // lastPageMatch checks if the last page read in the WAL exists in the last LTX file.
@@ -1971,49 +2319,18 @@ func (db *DB) lastPageMatch(ctx context.Context, dec *ltx.Decoder, prevWALOffset
 	}
 }
 
-// detectFullCheckpoint attempts to detect checks if a FULL or RESTART checkpoint
-// has occurred and we may have missed some frames.
-func (db *DB) detectFullCheckpoint(ctx context.Context, knownSalts [][2]uint32) (bool, error) {
-	walFile, err := os.Open(db.WALPath())
-	if err != nil {
-		return false, fmt.Errorf("open wal file: %w", err)
-	}
-	defer walFile.Close()
-
-	var lastKnownSalt [2]uint32
-	if len(knownSalts) > 0 {
-		lastKnownSalt = knownSalts[len(knownSalts)-1]
-	}
-
-	rd, err := NewWALReader(walFile, db.Logger.With(LogKeySubsystem, LogSubsystemWALReader))
-	if err != nil {
-		return false, fmt.Errorf("new wal reader: %w", err)
-	}
-	m, err := rd.FrameSaltsUntil(ctx, lastKnownSalt)
-	if err != nil {
-		return false, fmt.Errorf("frame salts until: %w", err)
-	}
-
-	// Remove known salts from the map.
-	for _, salt := range knownSalts {
-		delete(m, salt)
-	}
-
-	// If we have more than one unknown salt, then we have a FULL or RESTART checkpoint.
-	return len(m) >= 1, nil
-}
-
 type syncInfo struct {
-	offset              int64 // end of the previous LTX read
-	salt1               uint32
-	salt2               uint32
-	prevCommit          uint32
-	snapshotting        bool   // if true, a full snapshot is required
-	reason              string // reason for snapshot
-	clearSyncedToWALEnd bool
+	offset       int64 // end of the previous LTX read
+	salt1        uint32
+	salt2        uint32
+	prevCommit   uint32
+	snapshotting bool   // if true, a full snapshot is required
+	reason       string // reason for snapshot
+	resetWAL     bool
 }
 
 type syncResult struct {
+	resetWAL       bool
 	origWALSize    int64
 	newWALSize     int64
 	synced         bool
@@ -2024,6 +2341,9 @@ type syncResult struct {
 }
 
 func (db *DB) applySyncResult(state *syncState, result syncResult) {
+	if result.resetWAL {
+		state.truncatePassiveFailed = false
+	}
 	state.lastSyncedWALOffset = result.newWALSize
 	state.syncedToWALEnd = result.syncedToWALEnd
 	if result.pos != nil {
@@ -2032,9 +2352,7 @@ func (db *DB) applySyncResult(state *syncState, result syncResult) {
 		db.pos.Unlock()
 	}
 	if result.l0FileInfo != nil {
-		db.maxLTXFileInfos.Lock()
-		db.maxLTXFileInfos.m[0] = result.l0FileInfo
-		db.maxLTXFileInfos.Unlock()
+		db.recordMaxLTXFile(0, result.l0FileInfo)
 	}
 }
 
@@ -2046,6 +2364,9 @@ func (db *DB) newSyncExecutor(ctx context.Context) (*syncExecutor, error) {
 		return nil, err
 	} else if db.db == nil {
 		return nil, nil
+	}
+	if err := db.acquireReadLock(ctx); err != nil {
+		return nil, fmt.Errorf("acquire read lock: %w", err)
 	}
 
 	pos, err := db.Pos()
@@ -2075,10 +2396,7 @@ func (db *DB) applySyncExecutor(exec *syncExecutor, notify bool) {
 	}
 
 	if exec.l0FileInfo != nil {
-		db.maxLTXFileInfos.Lock()
-		info := *exec.l0FileInfo
-		db.maxLTXFileInfos.m[0] = &info
-		db.maxLTXFileInfos.Unlock()
+		db.recordMaxLTXFile(0, exec.l0FileInfo)
 	}
 
 	db.mu.Lock()
@@ -2091,6 +2409,9 @@ func (db *DB) applySyncExecutor(exec *syncExecutor, notify bool) {
 }
 
 func (exec *syncExecutor) applySyncResult(result syncResult) {
+	if result.resetWAL {
+		exec.state.truncatePassiveFailed = false
+	}
 	exec.state.lastSyncedWALOffset = result.newWALSize
 	exec.state.syncedToWALEnd = result.syncedToWALEnd
 	if result.pos != nil {
@@ -2107,9 +2428,10 @@ func (exec *syncExecutor) applySyncResult(result syncResult) {
 // sync copies pending bytes from the real WAL to LTX.
 // Returns synced=true if an LTX file was created (i.e., there were new pages to sync).
 func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, info syncInfo, maxSyncWALBytes int64) (result syncResult, err error) {
+	result.resetWAL = info.resetWAL
 	result.newWALSize = exec.state.lastSyncedWALOffset
 	result.syncedToWALEnd = exec.state.syncedToWALEnd
-	if info.clearSyncedToWALEnd {
+	if info.resetWAL {
 		result.syncedToWALEnd = false
 	}
 
@@ -2122,7 +2444,8 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 			s.reason = info.reason
 		})
 
-	filename := db.LTXPath(0, txID, txID)
+	minTXID := txID
+	filename := db.LTXPath(0, minTXID, txID)
 
 	logArgs := []any{
 		"txid", txID.String(),
@@ -2145,12 +2468,34 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 		defer db.chkMu.RUnlock()
 	}
 
-	fi, err := db.f.Stat()
-	if err != nil {
-		return result, err
+	var snapshotTx *sql.Tx
+	defer func() {
+		if snapshotTx != nil {
+			if rollbackErr := rollback(snapshotTx); rollbackErr != nil {
+				err = errors.Join(err, fmt.Errorf("rollback snapshot barrier: %w", rollbackErr))
+			}
+		}
+	}()
+	lockSnapshot := func() error {
+		if exec.writeTx == nil {
+			var err error
+			snapshotTx, err = db.db.BeginTx(ctx, nil)
+			if err != nil {
+				return fmt.Errorf("begin snapshot barrier: %w", err)
+			}
+			if _, err := snapshotTx.ExecContext(ctx, `INSERT INTO _litestream_lock (id) VALUES (1);`); err != nil {
+				return fmt.Errorf("acquire snapshot barrier: %w", err)
+			}
+		}
+		info.snapshotting = true
+		info.offset = WALHeaderSize
+		return nil
 	}
-	mode := fi.Mode()
-	commit := uint32(fi.Size() / int64(db.pageSize))
+	if info.snapshotting {
+		if err := lockSnapshot(); err != nil {
+			return result, err
+		}
+	}
 
 	walFile, err := os.Open(db.WALPath())
 	if err != nil {
@@ -2168,15 +2513,34 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 		// If we cannot verify the previous frame
 		var pfmError *PrevFrameMismatchError
 		if rd, err = NewWALReaderWithOffset(ctx, walFile, info.offset, info.salt1, info.salt2, walReaderLogger); errors.As(err, &pfmError) {
-			db.Logger.Log(ctx, internal.LevelTrace, "prev frame mismatch, snapshotting", "err", pfmError.Err)
-			info.offset = WALHeaderSize
+			if err := lockSnapshot(); err != nil {
+				return result, err
+			}
+			info.reason = "wal changed after verification"
+			result.resetWAL = true
+			result.syncedToWALEnd = false
+			db.Logger.Debug("wal reset", "reason", info.reason, "proof_available", false, "continuity_proven", false, "snapshotting", true)
 			if rd, err = NewWALReader(walFile, walReaderLogger); err != nil {
-				return result, fmt.Errorf("new wal reader, after reset")
+				return result, fmt.Errorf("new wal reader after reset: %w", err)
 			}
 		} else if err != nil {
 			return result, fmt.Errorf("new wal reader with offset: %w", err)
 		}
 	}
+
+	// Never read past the last frame committed to the wal-index.
+	n, err := db.walIndexMaxFrame(ctx, rd.salt1, rd.salt2)
+	if err != nil {
+		return result, fmt.Errorf("read committed wal boundary: %w", err)
+	}
+	rd.SetEnd(WALHeaderSize + int64(n)*int64(db.pageSize+WALFrameHeaderSize))
+
+	fi, err := db.f.Stat()
+	if err != nil {
+		return result, err
+	}
+	mode := fi.Mode()
+	commit := uint32(fi.Size() / int64(db.pageSize))
 
 	// Build a mapping of changed page numbers and their latest content.
 	db.setSyncDiagPhase(diagPhaseSyncPageMap,
@@ -2188,7 +2552,7 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 	if info.snapshotting {
 		maxSyncWALBytes = 0
 	}
-	pageMap, maxOffset, walCommit, limited, err := rd.pageMap(ctx, maxSyncWALBytes)
+	pageMap, maxOffset, walCommit, limited, err := rd.pageMap(ctx, maxSyncWALBytes, 0)
 	if err != nil {
 		return result, fmt.Errorf("page map: %w", err)
 	}
@@ -2250,16 +2614,21 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 		"salt2", rd.salt2)
 
 	timestamp := time.Now()
-	enc, err := ltx.NewEncoder(ltxFile)
+	enc, err := db.newEncoder(ltxFile)
 	if err != nil {
 		return result, fmt.Errorf("new ltx encoder: %w", err)
 	}
+	defer func() {
+		if cleanupErr := enc.Cleanup(); cleanupErr != nil {
+			err = errors.Join(err, fmt.Errorf("cleanup ltx encoder: %w", cleanupErr))
+		}
+	}()
 	if err := enc.EncodeHeader(ltx.Header{
 		Version:   ltx.Version,
 		Flags:     ltx.HeaderFlagNoChecksum,
 		PageSize:  uint32(db.pageSize),
 		Commit:    commit,
-		MinTXID:   txID,
+		MinTXID:   minTXID,
 		MaxTXID:   txID,
 		Timestamp: timestamp.UnixMilli(),
 		WALOffset: info.offset,
@@ -2328,6 +2697,14 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 		return result, fmt.Errorf("close ltx encoder: %w", err)
 	}
 
+	hdr, err := readWALHeader(db.WALPath())
+	if err != nil {
+		return result, fmt.Errorf("verify wal after copying pages: %w", err)
+	}
+	if binary.BigEndian.Uint32(hdr[16:]) != rd.salt1 || binary.BigEndian.Uint32(hdr[20:]) != rd.salt2 {
+		return result, errors.New("wal changed while copying pages")
+	}
+
 	// Sync & close LTX file.
 	db.setSyncDiagPhase(diagPhaseFsyncLTX, func(s *diagState) {
 		s.txID = txID
@@ -2345,6 +2722,8 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 		}
 		return result, fmt.Errorf("close ltx file: %w", err)
 	}
+	finalOffset := info.offset + sz
+	checksum1, checksum2 := rd.CommitChecksum()
 
 	// Atomically rename file to final path.
 	db.setSyncDiagPhase(diagPhaseRenameLTX, func(s *diagState) {
@@ -2365,6 +2744,9 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 		db.invalidatePosCache()
 		return result, fmt.Errorf("sync ltx dir: %w", err)
 	}
+	if err := db.writeWALContinuityChecksum(uint64(txID), finalOffset, rd.salt1, rd.salt2, checksum1, checksum2); err != nil {
+		db.Logger.Warn("failed to persist wal continuity checksum", "error", err)
+	}
 
 	db.lastLTXPage = nil
 	if pageEncoder.page.data != nil {
@@ -2372,12 +2754,16 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 	}
 
 	result.synced = true
-	result.l0FileInfo = &ltx.FileInfo{
-		Level:     0,
-		MinTXID:   txID,
-		MaxTXID:   txID,
-		CreatedAt: time.Now(),
-		Size:      enc.N(),
+	// The initial image goes directly to L9. All later files, including
+	// checkpoint-boundary images, advance the L0 compaction cache.
+	if txID > 1 {
+		result.l0FileInfo = &ltx.FileInfo{
+			Level:     0,
+			MinTXID:   txID,
+			MaxTXID:   txID,
+			CreatedAt: time.Now(),
+			Size:      enc.N(),
+		}
 	}
 
 	encPos := enc.PostApplyPos()
@@ -2387,12 +2773,9 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 	// This is the WALOffset + WALSize from the LTX we just created.
 	// Using this instead of file size prevents issue #997 where stale
 	// frames with old salt values cause perpetual checkpoint triggering.
-	finalOffset := info.offset + sz
 	result.newWALSize = finalOffset
+	exec.state.walContinuityVerified = true
 
-	// Track if we synced to the exact end of the WAL file.
-	// This is used by verify() to distinguish expected checkpoint truncation
-	// from unexpected external WAL modifications. See issue #927.
 	if walSize, err := db.walFileSize(); err == nil {
 		result.syncedToWALEnd = finalOffset == walSize
 	} else {
@@ -2561,10 +2944,7 @@ func (db *DB) checkpoint(ctx context.Context, mode string, state *syncState) err
 	db.pos.value = &pos
 	db.pos.Unlock()
 	if exec.l0FileInfo != nil {
-		db.maxLTXFileInfos.Lock()
-		info := *exec.l0FileInfo
-		db.maxLTXFileInfos.m[0] = &info
-		db.maxLTXFileInfos.Unlock()
+		db.recordMaxLTXFile(0, exec.l0FileInfo)
 	}
 	return nil
 }
@@ -2615,6 +2995,7 @@ func (db *DB) checkpointWithExecutor(ctx context.Context, mode string, exec *syn
 	}
 	exec.applySyncResult(result)
 
+	var proof *walResetProof
 	var barrierTx *sql.Tx
 	if mode == CheckpointModePassive {
 		barrierTx, err = db.db.BeginTx(ctx, nil)
@@ -2631,11 +3012,21 @@ func (db *DB) checkpointWithExecutor(ctx context.Context, mode string, exec *syn
 			return false, fmt.Errorf("_litestream_lock: %w", err)
 		}
 
+		exec.writeTx = barrierTx
+		defer func() { exec.writeTx = nil }()
+
 		result, err = db.verifyAndSyncWithExecutor(ctx, true, exec, 0)
 		if err != nil {
 			return false, fmt.Errorf("cannot seal wal before passive checkpoint: %w", err)
 		}
 		exec.applySyncResult(result)
+		sealed, err := db.verifyWithExecutor(ctx, exec, nil)
+		if err != nil {
+			return false, fmt.Errorf("verify sealed wal before passive checkpoint: %w", err)
+		}
+		if !sealed.snapshotting {
+			proof = &walResetProof{pos: exec.pos, offset: sealed.offset, salt1: sealed.salt1, salt2: sealed.salt2}
+		}
 	}
 
 	frameSize := int64(db.pageSize + WALFrameHeaderSize)
@@ -2651,16 +3042,23 @@ func (db *DB) checkpointWithExecutor(ctx context.Context, mode string, exec *syn
 			s.checkpointMode = mode
 			s.lastSyncedWALOffset = exec.state.lastSyncedWALOffset
 		})
-	walFrameN, err := db.execCheckpoint(ctx, mode)
+	walFrameN, ckptFrameN, err := db.execCheckpoint(ctx, mode)
 	if err != nil {
 		return false, err
 	}
 
 	if barrierTx != nil {
+		if proof != nil && proof.offset >= WALHeaderSize && walFrameN == ckptFrameN && walFrameN == int((proof.offset-WALHeaderSize)/frameSize) {
+			proof.backfilledReader = db.rtx
+		}
 		if err = rollback(barrierTx); err != nil {
 			return false, fmt.Errorf("rollback passive checkpoint barrier: %w", err)
 		}
 		barrierTx = nil
+		exec.writeTx = nil
+		if db.afterPassiveBarrierRelease != nil {
+			db.afterPassiveBarrierRelease()
+		}
 	}
 
 	if err = db.bumpLitestreamSeq(ctx); err != nil {
@@ -2680,10 +3078,8 @@ func (db *DB) checkpointWithExecutor(ctx context.Context, mode string, exec *syn
 		exec.state.syncedSinceCheckpoint = false
 		return false, nil
 	}
-	exec.state.truncatePassiveFailed = false
-
 	if mode == CheckpointModePassive {
-		result, err = db.verifyAndSyncWithExecutor(ctx, true, exec, 0)
+		result, err = db.verifyAndSyncWithProof(ctx, true, exec, 0, proof)
 		if err != nil {
 			return false, fmt.Errorf("cannot copy wal after passive checkpoint: %w", err)
 		}
@@ -2728,6 +3124,9 @@ func (db *DB) checkpointWithExecutor(ctx context.Context, mode string, exec *syn
 		return false, fmt.Errorf("_litestream_lock: %w", err)
 	}
 
+	exec.writeTx = tx
+	defer func() { exec.writeTx = nil }()
+
 	// Copy anything that may have occurred after the checkpoint.
 	db.setSyncDiagPhase(diagPhaseCheckpointSnapshotBoundary,
 		func(s *diagState) {
@@ -2740,6 +3139,7 @@ func (db *DB) checkpointWithExecutor(ctx context.Context, mode string, exec *syn
 		salt2:        binary.BigEndian.Uint32(other[20:]),
 		snapshotting: true,
 		reason:       "checkpoint boundary snapshot",
+		resetWAL:     true,
 	}
 	result, err = db.sync(ctx, true, exec, snapshotInfo, 0)
 	if err != nil {
@@ -2760,10 +3160,10 @@ func (db *DB) checkpointWithExecutor(ctx context.Context, mode string, exec *syn
 
 // execCheckpoint issues a wal_checkpoint PRAGMA in the given mode and returns
 // the number of frames in the WAL as reported by the checkpoint.
-func (db *DB) execCheckpoint(ctx context.Context, mode string) (walFrameN int, err error) {
+func (db *DB) execCheckpoint(ctx context.Context, mode string) (walFrameN, ckptFrameN int, err error) {
 	// Ignore if there is no underlying database.
 	if db.db == nil {
-		return 0, nil
+		return 0, 0, nil
 	}
 
 	// Track checkpoint metrics.
@@ -2780,9 +3180,13 @@ func (db *DB) execCheckpoint(ctx context.Context, mode string) (walFrameN int, e
 	// Ensure the read lock has been removed before issuing a checkpoint.
 	// We defer the re-acquire to ensure it occurs even on an early return.
 	if err := db.releaseReadLock(); err != nil {
-		return 0, fmt.Errorf("release read lock: %w", err)
+		return 0, 0, fmt.Errorf("release read lock: %w", err)
 	}
-	defer func() { _ = db.acquireReadLock(ctx) }()
+	defer func() {
+		if e := db.acquireReadLock(context.WithoutCancel(ctx)); e != nil {
+			err = errors.Join(err, fmt.Errorf("reacquire read lock: %w", e))
+		}
+	}()
 
 	// A non-forced checkpoint is issued as "PASSIVE". This will only checkpoint
 	// if there are not pending transactions. A forced checkpoint ("RESTART")
@@ -2794,22 +3198,24 @@ func (db *DB) execCheckpoint(ctx context.Context, mode string) (walFrameN int, e
 
 	var row [3]int
 	if err := db.db.QueryRowContext(ctx, rawsql).Scan(&row[0], &row[1], &row[2]); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	db.Logger.Debug("checkpoint", "mode", mode, "result", fmt.Sprintf("%d,%d,%d", row[0], row[1], row[2]))
 
 	// Reacquire the read lock immediately after the checkpoint.
 	if err := db.acquireReadLock(ctx); err != nil {
-		return 0, fmt.Errorf("reacquire read lock: %w", err)
+		return 0, 0, fmt.Errorf("reacquire read lock: %w", err)
 	}
 
-	return row[1], nil
+	return row[1], row[2], nil
 }
 
 type snapshotReadPosition struct {
 	pos          ltx.Pos
 	pageSize     int
 	walEndOffset int64
+	salt1        uint32
+	salt2        uint32
 	db           *DB
 	closeOnce    sync.Once
 }
@@ -2820,12 +3226,24 @@ func (p *snapshotReadPosition) close() {
 
 type snapshotReadCloser struct {
 	*io.PipeReader
-	pos *snapshotReadPosition
+	pos        *snapshotReadPosition
+	cancel     context.CancelFunc // stops the producing goroutine
+	done       <-chan struct{}    // closed when the producing goroutine has exited
+	cleanupErr *error
 }
 
+// Close stops the producing goroutine and waits for it to exit, so that no
+// snapshot state (WAL page map, LTX encoder page index) outlives the reader.
+// Cancelling the producer's context interrupts the WAL scan that runs before
+// the first pipe write; closing the pipe interrupts any write in progress.
+// Store.CompactDB relies on this to keep a failed snapshot's memory from
+// overlapping the next maintenance operation.
 func (r *snapshotReadCloser) Close() error {
-	defer r.pos.close()
-	return r.PipeReader.Close()
+	r.cancel()
+	err := r.PipeReader.Close()
+	<-r.done
+	r.pos.close()
+	return errors.Join(err, *r.cleanupErr)
 }
 
 // SnapshotReader returns the current position of the database & a reader that contains a full database snapshot.
@@ -2846,11 +3264,31 @@ func (db *DB) SnapshotReader(ctx context.Context) (ltx.Pos, io.ReadCloser, error
 	return pos.pos, r, nil
 }
 
+type execHeldContextKey struct{}
+
+func withExecHeld(ctx context.Context) context.Context {
+	return context.WithValue(ctx, execHeldContextKey{}, true)
+}
+
+func isExecHeld(ctx context.Context) bool {
+	held, _ := ctx.Value(execHeldContextKey{}).(bool)
+	return held
+}
+
 func (db *DB) snapshotPosition(ctx context.Context) (*snapshotReadPosition, error) {
-	if err := db.lockExec(ctx); err != nil {
+	if !isExecHeld(ctx) {
+		if err := db.lockExec(ctx); err != nil {
+			return nil, err
+		}
+		defer db.execSem.Release(1)
+	}
+
+	if err := db.checkStartupReady(); err != nil {
 		return nil, err
 	}
-	defer db.execSem.Release(1)
+	if db.rtx == nil {
+		return nil, &DBNotReadyError{Reason: "snapshot requires a protecting read transaction"}
+	}
 
 	pageSize := db.PageSize()
 	pos, err := db.Pos()
@@ -2867,6 +3305,13 @@ func (db *DB) snapshotPosition(ctx context.Context) (*snapshotReadPosition, erro
 	if err != nil {
 		return nil, err
 	}
+	verified, err := db.verifyWithExecutor(ctx, &syncExecutor{pos: pos, state: db.syncState}, nil)
+	if err != nil {
+		return nil, fmt.Errorf("verify snapshot position: %w", err)
+	}
+	if verified.snapshotting {
+		return nil, &DBNotReadyError{Reason: "WAL reset requires sync before snapshot"}
+	}
 	if walEndOffset < WALHeaderSize {
 		walEndOffset = WALHeaderSize
 	}
@@ -2881,31 +3326,29 @@ func (db *DB) snapshotPosition(ctx context.Context) (*snapshotReadPosition, erro
 		pos:          pos,
 		pageSize:     pageSize,
 		walEndOffset: walEndOffset,
+		salt1:        verified.salt1,
+		salt2:        verified.salt2,
 		db:           db,
 	}, nil
 }
 
 // snapshotWALEndOffset returns the WAL offset a snapshot may read up to for
-// the given position. db.syncState is read without db.mu because every writer
-// mutates it while holding execSem, which the caller also holds.
+// the given position.
 func (db *DB) snapshotWALEndOffset(pos ltx.Pos) (int64, error) {
-	if db.syncState.lastSyncedWALOffset > 0 {
-		return db.syncState.lastSyncedWALOffset, nil
-	}
 	if pos.TXID == 0 {
 		return WALHeaderSize, nil
 	}
 
-	ltxPath := db.LTXPath(0, pos.TXID, pos.TXID)
-	f, err := os.Open(ltxPath)
+	f, minTXID, err := db.openLevel0Anchor(pos.TXID)
 	if err != nil {
-		return 0, NewLTXError("open", ltxPath, 0, uint64(pos.TXID), uint64(pos.TXID), err)
+		return 0, err
 	}
 	defer func() { _ = f.Close() }()
 
 	dec := ltx.NewDecoder(f)
 	if err := dec.DecodeHeader(); err != nil {
-		return 0, NewLTXError("decode", ltxPath, 0, uint64(pos.TXID), uint64(pos.TXID), fmt.Errorf("%w: %w", ErrLTXCorrupted, err))
+		ltxPath := db.LTXPath(0, minTXID, pos.TXID)
+		return 0, NewLTXError("decode", ltxPath, 0, uint64(minTXID), uint64(pos.TXID), fmt.Errorf("%w: %w", ErrLTXCorrupted, err))
 	}
 
 	// Compare WAL headers. If the WAL was restarted since this LTX file was
@@ -2939,31 +3382,43 @@ func (db *DB) snapshotReader(ctx context.Context, pos *snapshotReadPosition) (io
 
 	// Execute encoding in a separate goroutine so the caller can initialize before reading.
 	pr, pw := io.Pipe()
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	var cleanupErr error
 	go func() {
+		defer close(done)
+		var snapshotErr error
+		defer func() { _ = pw.CloseWithError(snapshotErr) }()
 		defer pos.close()
+		defer cancel() // release the derived context even if the reader is never closed
 
 		walFile, err := os.Open(db.WALPath())
 		if err != nil {
-			pw.CloseWithError(err)
+			snapshotErr = err
 			return
 		}
 		defer walFile.Close()
 
 		rd, err := NewWALReader(walFile, db.Logger.With(LogKeySubsystem, LogSubsystemWALReader))
 		if err != nil {
-			pw.CloseWithError(fmt.Errorf("new wal reader: %w", err))
+			snapshotErr = fmt.Errorf("new wal reader: %w", err)
+			return
+		}
+		if rd.salt1 != pos.salt1 || rd.salt2 != pos.salt2 {
+			snapshotErr = errors.New("wal changed before snapshot page copy")
 			return
 		}
 
-		// Build a mapping of changed page numbers and their latest content.
-		maxBytes := pos.walEndOffset - WALHeaderSize
+		// Map each changed page to the WAL offset of its latest committed version.
+		// Only include transactions committed within the snapshot's advertised WAL
+		// range, so later writes cannot change the state represented by this snapshot.
 		pageMap := make(map[uint32]int64)
 		var maxOffset int64
 		var walCommit uint32
-		if maxBytes > 0 {
-			pageMap, maxOffset, walCommit, _, err = rd.pageMap(ctx, maxBytes)
+		if pos.walEndOffset > WALHeaderSize {
+			pageMap, maxOffset, walCommit, _, err = rd.pageMap(ctx, 0, pos.walEndOffset)
 			if err != nil {
-				pw.CloseWithError(fmt.Errorf("page map: %w", err))
+				snapshotErr = fmt.Errorf("page map: %w", err)
 				return
 			}
 		}
@@ -2972,7 +3427,7 @@ func (db *DB) snapshotReader(ctx context.Context, pos *snapshotReadPosition) (io
 		}
 
 		if maxOffset > pos.walEndOffset {
-			pw.CloseWithError(fmt.Errorf("snapshot wal read exceeded bound: max offset %d > end offset %d", maxOffset, pos.walEndOffset))
+			snapshotErr = fmt.Errorf("snapshot wal read exceeded bound: max offset %d > end offset %d", maxOffset, pos.walEndOffset)
 			return
 		}
 		walOffset, walSize := snapshotHeaderWALRange(maxOffset, int64(WALFrameHeaderSize+pos.pageSize))
@@ -2986,11 +3441,20 @@ func (db *DB) snapshotReader(ctx context.Context, pos *snapshotReadPosition) (io
 			"salt1", rd.salt1,
 			"salt2", rd.salt2)
 
-		enc, err := ltx.NewEncoder(pw)
+		enc, err := db.newEncoder(pw)
 		if err != nil {
-			pw.CloseWithError(fmt.Errorf("new ltx encoder: %w", err))
+			snapshotErr = fmt.Errorf("new ltx encoder: %w", err)
 			return
 		}
+		// Very large snapshots spill their page index into the meta
+		// directory rather than holding it in memory; Cleanup covers the
+		// cancellation paths that never reach enc.Close.
+		defer func() {
+			if err := enc.Cleanup(); err != nil {
+				cleanupErr = fmt.Errorf("cleanup snapshot encoder: %w", err)
+				snapshotErr = errors.Join(snapshotErr, cleanupErr)
+			}
+		}()
 		if err := enc.EncodeHeader(ltx.Header{
 			Version:   ltx.Version,
 			Flags:     ltx.HeaderFlagNoChecksum,
@@ -3004,23 +3468,31 @@ func (db *DB) snapshotReader(ctx context.Context, pos *snapshotReadPosition) (io
 			WALSalt1:  rd.salt1,
 			WALSalt2:  rd.salt2,
 		}); err != nil {
-			pw.CloseWithError(fmt.Errorf("encode ltx snapshot header: %w", err))
+			snapshotErr = fmt.Errorf("encode ltx snapshot header: %w", err)
 			return
 		}
 
 		if err := db.writeLTXFromDB(ctx, enc, walFile, commit, pageMap); err != nil {
-			pw.CloseWithError(fmt.Errorf("write snapshot ltx: %w", err))
+			snapshotErr = fmt.Errorf("write snapshot ltx: %w", err)
+			return
+		}
+		hdr, err := readWALHeader(db.WALPath())
+		if err != nil {
+			snapshotErr = fmt.Errorf("verify wal after snapshot page copy: %w", err)
+			return
+		}
+		if binary.BigEndian.Uint32(hdr[16:]) != pos.salt1 || binary.BigEndian.Uint32(hdr[20:]) != pos.salt2 {
+			snapshotErr = errors.New("wal changed during snapshot page copy")
 			return
 		}
 
 		if err := enc.Close(); err != nil {
-			pw.CloseWithError(fmt.Errorf("close ltx snapshot encoder: %w", err))
+			snapshotErr = fmt.Errorf("close ltx snapshot encoder: %w", err)
 			return
 		}
-		_ = pw.Close()
 	}()
 
-	return &snapshotReadCloser{PipeReader: pr, pos: pos}, nil
+	return &snapshotReadCloser{PipeReader: pr, pos: pos, cancel: cancel, done: done, cleanupErr: &cleanupErr}, nil
 }
 
 func snapshotHeaderWALRange(maxOffset, frameSize int64) (offset, size int64) {
@@ -3031,47 +3503,43 @@ func snapshotHeaderWALRange(maxOffset, frameSize int64) (offset, size int64) {
 	return offset, maxOffset - offset
 }
 
-// Compact performs a compaction of the LTX file at the previous level into dstLevel.
-// Returns metadata for the newly written compaction file. Returns ErrNoCompaction
-// if no new files are available to be compacted.
+// Compact compacts LTX files at the previous level into dstLevel.
+// Returns metadata for the last published file even if cleanup fails. Returns
+// ErrNoCompaction if no new files are available to be compacted.
 func (db *DB) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, error) {
-	info, err := db.compactor.Compact(ctx, dstLevel)
-	if err != nil {
+	if err := db.checkStartupReady(); err != nil {
 		return nil, err
 	}
 
+	info, err := db.compactor.Compact(ctx, dstLevel)
+
 	// If this is L1, clean up L0 files using the time-based retention policy.
-	if dstLevel == 1 {
-		if err := db.EnforceL0RetentionByTime(ctx); err != nil {
-			// Don't log context cancellation errors during shutdown
-			if !isShutdownError(ctx, err) {
-				db.Logger.Error("enforce L0 time retention", "error", err)
-			}
+	if info != nil && dstLevel == 1 {
+		if retentionErr := db.EnforceL0RetentionByTime(ctx); retentionErr != nil {
+			err = errors.Join(err, fmt.Errorf("enforce L0 time retention: %w", retentionErr))
 		}
 	}
 
-	return info, nil
+	return info, err
 }
 
 // Snapshot writes a snapshot to the replica for the current database position.
 // It always writes, even when a snapshot already exists at the current
 // position, so operators can force a re-upload (replicate -force-snapshot).
 // Callers that want to skip duplicates check first, as Store.CompactDB does.
-func (db *DB) Snapshot(ctx context.Context) (*ltx.FileInfo, error) {
+func (db *DB) Snapshot(ctx context.Context) (info *ltx.FileInfo, err error) {
 	pos, r, err := db.SnapshotReader(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = r.Close() }()
+	defer func() { err = errors.Join(err, r.Close()) }()
 
-	info, err := db.Replica.Client.WriteLTXFile(ctx, SnapshotLevel, 1, pos.TXID, r)
+	info, err = db.Replica.Client.WriteLTXFile(ctx, SnapshotLevel, 1, pos.TXID, r)
 	if err != nil {
 		return info, err
 	}
 
-	db.maxLTXFileInfos.Lock()
-	db.maxLTXFileInfos.m[SnapshotLevel] = info
-	db.maxLTXFileInfos.Unlock()
+	db.recordMaxLTXFile(SnapshotLevel, info)
 
 	return info, nil
 }
@@ -3123,7 +3591,7 @@ func (db *DB) EnforceSnapshotRetention(ctx context.Context, timestamp time.Time)
 
 	// Remove files marked for deletion from remote storage (unless retention disabled).
 	if !db.RetentionEnabled {
-		db.Logger.Debug("skipping remote deletion (retention disabled)", "level", SnapshotLevel, "count", len(deleted))
+		db.Logger.Debug("skipping remote deletion (retention disabled)", "ltx_level", SnapshotLevel, "count", len(deleted))
 	} else if err := db.Replica.Client.DeleteLTXFiles(ctx, deleted); err != nil {
 		return 0, fmt.Errorf("remove ltx files: %w", err)
 	}
@@ -3131,7 +3599,7 @@ func (db *DB) EnforceSnapshotRetention(ctx context.Context, timestamp time.Time)
 	// Always clean up local files.
 	for _, info := range deleted {
 		localPath := db.LTXPath(SnapshotLevel, info.MinTXID, info.MaxTXID)
-		db.Logger.Debug("deleting local ltx file", "level", SnapshotLevel, "minTXID", info.MinTXID, "maxTXID", info.MaxTXID, "path", localPath)
+		db.Logger.Debug("deleting local ltx file", "ltx_level", SnapshotLevel, "minTXID", info.MinTXID, "maxTXID", info.MaxTXID, "path", localPath)
 
 		if err := os.Remove(localPath); err != nil && !os.IsNotExist(err) {
 			db.Logger.Error("failed to remove local ltx file", "path", localPath, "error", err)
@@ -3141,9 +3609,33 @@ func (db *DB) EnforceSnapshotRetention(ctx context.Context, timestamp time.Time)
 	return minSnapshotTXID, nil
 }
 
+const l0RetentionIdleInterval = 5 * time.Minute
+
 // EnforceL0RetentionByTime retains L0 files until they have been compacted into
 // L1 and have existed for at least L0Retention.
 func (db *DB) EnforceL0RetentionByTime(ctx context.Context) error {
+	return db.enforceL0Retention(ctx, true)
+}
+
+func (db *DB) enforceL0Retention(ctx context.Context, force bool) (err error) {
+	if err := db.l0Retention.sem.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer db.l0Retention.sem.Release(1)
+
+	now := time.Now()
+	if !force && now.Before(db.l0Retention.nextCheckAt) {
+		return nil
+	}
+
+	nextCheckAt := now.Add(l0RetentionIdleInterval)
+	defer func() {
+		if err != nil {
+			db.l0Retention.nextCheckAt = time.Time{}
+		} else {
+			db.l0Retention.nextCheckAt = nextCheckAt
+		}
+	}()
 	if db.L0Retention <= 0 {
 		return nil
 	}
@@ -3153,20 +3645,11 @@ func (db *DB) EnforceL0RetentionByTime(ctx context.Context) error {
 	dbName := filepath.Base(db.Path())
 
 	// Determine the highest TXID that has been compacted into L1.
-	itr, err := db.Replica.Client.LTXFiles(ctx, 1, 0, false)
+	info, err := db.MaxLTXFileInfo(ctx, 1)
 	if err != nil {
 		return fmt.Errorf("fetch l1 files: %w", err)
 	}
-	var maxL1TXID ltx.TXID
-	for itr.Next() {
-		info := itr.Item()
-		if info.MaxTXID > maxL1TXID {
-			maxL1TXID = info.MaxTXID
-		}
-	}
-	if err := itr.Close(); err != nil {
-		return fmt.Errorf("close l1 iterator: %w", err)
-	}
+	maxL1TXID := info.MaxTXID
 	if maxL1TXID == 0 {
 		internal.L0RetentionGaugeVec.WithLabelValues(dbName, "eligible").Set(0)
 		internal.L0RetentionGaugeVec.WithLabelValues(dbName, "not_compacted").Set(0)
@@ -3174,12 +3657,16 @@ func (db *DB) EnforceL0RetentionByTime(ctx context.Context) error {
 		return nil
 	}
 
-	threshold := time.Now().Add(-db.L0Retention)
-	itr, err = db.Replica.Client.LTXFiles(ctx, 0, 0, false)
+	threshold := now.Add(-db.L0Retention)
+	itr, err := db.Replica.Client.LTXFiles(ctx, 0, 0, false)
 	if err != nil {
 		return fmt.Errorf("fetch l0 files: %w", err)
 	}
-	defer itr.Close()
+	defer func() {
+		if itr != nil {
+			err = errors.Join(err, itr.Close())
+		}
+	}()
 
 	var (
 		deleted           []*ltx.FileInfo
@@ -3198,8 +3685,10 @@ func (db *DB) EnforceL0RetentionByTime(ctx context.Context) error {
 		if createdAt.IsZero() {
 			if fi, err := os.Stat(db.LTXPath(0, info.MinTXID, info.MaxTXID)); err == nil {
 				createdAt = fi.ModTime().UTC()
-			} else {
+			} else if os.IsNotExist(err) {
 				createdAt = threshold
+			} else {
+				return fmt.Errorf("stat local l0 file: %w", err)
 			}
 		}
 
@@ -3208,6 +3697,9 @@ func (db *DB) EnforceL0RetentionByTime(ctx context.Context) error {
 			// create gaps between retained files. VFS expects contiguous coverage.
 			processedAll = false
 			tooRecentCount++
+			if eligibleAt := createdAt.Add(db.L0Retention); eligibleAt.Before(nextCheckAt) {
+				nextCheckAt = eligibleAt
+			}
 			break
 		}
 
@@ -3223,6 +3715,12 @@ func (db *DB) EnforceL0RetentionByTime(ctx context.Context) error {
 		for itr.Next() {
 			tooRecentCount++
 		}
+	}
+
+	iterErr := errors.Join(itr.Err(), itr.Close())
+	itr = nil
+	if iterErr != nil {
+		return fmt.Errorf("iterate l0 files: %w", iterErr)
 	}
 
 	// Ensure we do not delete the newest L0 file only if we processed the entire level.
@@ -3245,21 +3743,16 @@ func (db *DB) EnforceL0RetentionByTime(ctx context.Context) error {
 		return nil
 	}
 
-	if !db.RetentionEnabled {
-		db.Logger.Debug("skipping remote deletion (retention disabled)", "level", 0, "count", len(deleted))
-	} else if err := db.Replica.Client.DeleteLTXFiles(ctx, deleted); err != nil {
-		return fmt.Errorf("remove expired l0 files: %w", err)
-	}
-
 	for _, info := range deleted {
-		localPath := db.LTXPath(0, info.MinTXID, info.MaxTXID)
-		db.Logger.Debug("deleting expired local l0 file", "minTXID", info.MinTXID, "maxTXID", info.MaxTXID, "path", localPath)
-		if err := os.Remove(localPath); err != nil && !os.IsNotExist(err) {
-			db.Logger.Error("failed to remove local l0 file", "path", localPath, "error", err)
+		if err := db.deleteLocalLTXFile(0, info.MinTXID, info.MaxTXID); err != nil {
+			return fmt.Errorf("remove expired local l0 file %s: %w", ltx.FormatFilename(info.MinTXID, info.MaxTXID), err)
 		}
 	}
-	if len(deleted) > 0 {
-		db.invalidatePosCache()
+
+	if !db.RetentionEnabled {
+		db.Logger.Debug("skipping remote deletion (retention disabled)", "ltx_level", 0, "count", len(deleted))
+	} else if err := db.Replica.Client.DeleteLTXFiles(ctx, deleted); err != nil {
+		return fmt.Errorf("remove expired l0 files: %w", err)
 	}
 
 	db.Logger.Info("l0 retention enforced", "deleted_count", len(deleted), "max_l1_txid", maxL1TXID)
@@ -3399,13 +3892,33 @@ func (db *DB) CRC64(ctx context.Context) (uint64, ltx.Pos, error) {
 	return h.Sum64(), exec.pos, nil
 }
 
+// recordMaxLTXFile is the single writer for the maxLTXFileInfos cache.
+// It enforces two invariants:
+//   - Never cache an empty snapshot level (MaxTXID == 0), which would starve
+//     leveled compaction before the base snapshot finishes uploading to L9.
+//   - Never regress MaxTXID, since db.Snapshot and uploadLTXFile write L9
+//     concurrently without mutual serialization (resets clear the map).
+//
+// The info is copied so callers may reuse their pointer.
+func (db *DB) recordMaxLTXFile(level int, info *ltx.FileInfo) {
+	if info == nil || (level == SnapshotLevel && info.MaxTXID == 0) {
+		return
+	}
+	db.maxLTXFileInfos.Lock()
+	defer db.maxLTXFileInfos.Unlock()
+	if cur, ok := db.maxLTXFileInfos.m[level]; ok && info.MaxTXID < cur.MaxTXID {
+		return
+	}
+	cp := *info
+	db.maxLTXFileInfos.m[level] = &cp
+}
+
 // MaxLTXFileInfo returns the metadata for the last LTX file in a level.
 // If cached, it will returned the local copy. Otherwise, it fetches from the replica.
 func (db *DB) MaxLTXFileInfo(ctx context.Context, level int) (ltx.FileInfo, error) {
 	db.maxLTXFileInfos.Lock()
-	defer db.maxLTXFileInfos.Unlock()
-
 	info, ok := db.maxLTXFileInfos.m[level]
+	db.maxLTXFileInfos.Unlock()
 	if ok {
 		return *info, nil
 	}
@@ -3415,7 +3928,7 @@ func (db *DB) MaxLTXFileInfo(ctx context.Context, level int) (ltx.FileInfo, erro
 		return ltx.FileInfo{}, fmt.Errorf("cannot determine L%d max ltx file for %q: %w", level, db.Path(), err)
 	}
 
-	db.maxLTXFileInfos.m[level] = &remoteInfo
+	db.recordMaxLTXFile(level, &remoteInfo)
 	return remoteInfo, nil
 }
 
@@ -3424,6 +3937,12 @@ const DefaultRestoreParallelism = 8
 
 // DefaultFollowInterval is the default polling interval for follow mode.
 const DefaultFollowInterval = 1 * time.Second
+
+// DefaultFollowLockTimeout is the default maximum duration follow mode waits
+// to acquire an exclusive SQLite lock before returning an error.
+// Five seconds lets short readers drain while bounding PENDING_BYTE
+// starvation to match typical SQLite busy_timeout values.
+const DefaultFollowLockTimeout = 5 * time.Second
 
 // IntegrityCheckMode specifies the level of integrity checking after restore.
 type IntegrityCheckMode int
@@ -3458,16 +3977,26 @@ type RestoreOptions struct {
 	// FollowInterval specifies how often to poll for new LTX files in follow mode.
 	FollowInterval time.Duration
 
+	// FollowLockTimeout specifies how long follow mode waits to acquire an
+	// exclusive SQLite lock before returning an error.
+	// If zero or negative, defaults to DefaultFollowLockTimeout.
+	FollowLockTimeout time.Duration
+
 	// IntegrityCheck specifies the level of integrity checking after restore.
 	// Zero value (IntegrityCheckNone) skips the check for backward compatibility.
 	IntegrityCheck IntegrityCheckMode
+
+	// OnRestored runs once before entering follow mode. It is called for both
+	// full restore and crash-recovery resume paths.
+	OnRestored func() error
 }
 
 // NewRestoreOptions returns a new instance of RestoreOptions with defaults.
 func NewRestoreOptions() RestoreOptions {
 	return RestoreOptions{
-		Parallelism:    DefaultRestoreParallelism,
-		FollowInterval: DefaultFollowInterval,
+		Parallelism:       DefaultRestoreParallelism,
+		FollowInterval:    DefaultFollowInterval,
+		FollowLockTimeout: DefaultFollowLockTimeout,
 	}
 }
 
@@ -3541,4 +4070,23 @@ var (
 		Name: "litestream_compaction_verify_error_count",
 		Help: "Number of post-compaction verification failures",
 	}, []string{"db"})
+	// Local LTX file metrics
+	localLTXFilesGaugeVec = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "litestream_ltx_files",
+		Help: "Total number of LTX files in local metadata directory",
+	}, []string{"db"})
+
+	localLTXBytesGaugeVec = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "litestream_ltx_bytes",
+		Help: "Total size of LTX files in local metadata directory",
+	}, []string{"db"})
 )
+
+func (db *DB) newEncoder(w io.Writer) (*ltx.Encoder, error) {
+	enc, err := ltx.NewEncoder(w)
+	if err != nil {
+		return nil, err
+	}
+	enc.SetSpillDir(db.MetaPath())
+	return enc, nil
+}

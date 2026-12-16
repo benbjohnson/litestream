@@ -8,11 +8,11 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	_ "net/http/pprof"
 	"os"
 	"os/exec"
 	"os/signal"
 	"strings"
+	"time"
 
 	"github.com/mattn/go-shellwords"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -41,7 +41,8 @@ type ReplicateCommand struct {
 	Config Config
 
 	// MCP server
-	MCP *MCPServer
+	MCP      *MCPServer
+	mcpErrCh <-chan error
 
 	// Server for IPC control commands.
 	Server *litestream.Server
@@ -95,6 +96,8 @@ func (c *ReplicateCommand) runUntilStopped(ctx context.Context, signals <-chan o
 				} else {
 					slog.Info("replication complete, litestream shutting down")
 				}
+			case result = <-c.mcpErrCh:
+				sig = os.Interrupt
 			case sig = <-signals:
 			case <-ctx.Done():
 				result, sig = ctx.Err(), os.Interrupt
@@ -202,6 +205,9 @@ func (c *ReplicateCommand) ParseFlags(_ context.Context, args []string) (err err
 		if *configPath != "" {
 			return fmt.Errorf("cannot specify a replica URL and the -config flag")
 		}
+		if fs.Arg(0) == "" {
+			return fmt.Errorf("database path cannot be empty")
+		}
 
 		// Initialize config with defaults when using command-line arguments
 		c.Config = DefaultConfig()
@@ -273,20 +279,27 @@ func (c *ReplicateCommand) ParseFlags(_ context.Context, args []string) (err err
 // Run loads all databases specified in the configuration.
 func (c *ReplicateCommand) Run(ctx context.Context) (err error) {
 	// Display version information.
-	slog.Info("litestream", "version", Version, "level", c.Config.Logging.Level)
-
-	// Start MCP server if enabled
-	if c.Config.MCPAddr != "" {
-		c.MCP, err = NewMCP(ctx, c.Config.ConfigPath)
-		if err != nil {
-			return err
-		}
-		go c.MCP.Start(c.Config.MCPAddr)
-	}
+	slog.Info("litestream", "version", Version, "log_level", c.Config.Logging.Level)
 
 	// Setup databases.
 	if len(c.Config.DBs) == 0 {
 		slog.Error("no databases specified in configuration")
+	}
+
+	// A directory can never be opened as a database, so fail before restoring
+	// or replicating rather than in the sync loop. A path that does not exist
+	// yet is still allowed.
+	for _, dbConfig := range c.Config.DBs {
+		if dbConfig.Path == "" {
+			continue
+		}
+		dbPath, err := expand(dbConfig.Path)
+		if err != nil {
+			return err
+		}
+		if fi, err := os.Stat(dbPath); err == nil && fi.IsDir() {
+			return fmt.Errorf("database path is a directory, not a SQLite database file: %s", dbPath)
+		}
 	}
 
 	// Attempt restore for databases that need it (before creating DB objects)
@@ -384,6 +397,19 @@ func (c *ReplicateCommand) Run(ctx context.Context) (err error) {
 		}
 	}
 
+	// Configure control server and wire AfterSync callbacks before opening
+	// the store so replica monitor goroutines never race callback setup.
+	if c.Config.Socket.Enabled {
+		c.Server = litestream.NewServer(c.Store)
+		c.Server.SocketPath = c.Config.Socket.Path
+		c.Server.SocketPerms = c.Config.Socket.Permissions
+		c.Server.PathExpander = expand
+		c.Server.Version = Version
+		for _, db := range c.Store.DBs() {
+			c.Server.AttachDB(db)
+		}
+	}
+
 	if err := c.Store.Open(ctx); err != nil {
 		return fmt.Errorf("cannot open store: %w", err)
 	}
@@ -393,16 +419,47 @@ func (c *ReplicateCommand) Run(ctx context.Context) (err error) {
 			"hint", "idle databases that stop receiving writes will not generate new snapshots and may lose backup coverage if cloud retention expires")
 	}
 
-	// Start control server if socket is enabled
-	if c.Config.Socket.Enabled {
-		c.Server = litestream.NewServer(c.Store)
-		c.Server.SocketPath = c.Config.Socket.Path
-		c.Server.SocketPerms = c.Config.Socket.Permissions
-		c.Server.PathExpander = expand
-		c.Server.Version = Version
+	// Start control server after store is opened.
+	if c.Server != nil {
 		if err := c.Server.Start(); err != nil {
 			slog.Warn("failed to start control server", "error", err)
 		}
+	}
+
+	// Start MCP server after c.Store is opened so managed-DB checks never race startup.
+	if c.Config.MCPAddr != "" {
+		store := c.Store
+		socketPath := ""
+		if c.Config.Socket.Enabled {
+			socketPath = c.Config.Socket.Path
+		}
+		c.MCP, err = NewMCPWithOptions(ctx, MCPOptions{
+			ConfigPath:                 c.Config.ConfigPath,
+			AuthToken:                  c.Config.MCPAuthToken,
+			AllowUnauthenticatedRemote: c.Config.MCPAllowUnauthenticatedRemote,
+			AllowedRestoreDir:          c.Config.MCPAllowedRestoreDir,
+			PinConfig:                  c.Config.MCPAuthToken != "" || c.Config.MCPAllowUnauthenticatedRemote || !isLoopbackAddr(c.Config.MCPAddr),
+			SocketPath:                 socketPath,
+			AllowDaemonMutations:       c.Config.MCPAllowDaemonMutations,
+			ManagedDBPaths: func() []string {
+				dbs := store.DBs()
+				paths := make([]string, 0, len(dbs))
+				for _, db := range dbs {
+					paths = append(paths, db.Path())
+				}
+				return paths
+			},
+			WithUnmanagedDB: func(canonicalPath string, fn func() error) error {
+				return store.RunIfUnmanaged(canonicalPath, canonicalPathOrClean, fn)
+			},
+		})
+		if err != nil {
+			return err
+		}
+		if err := c.MCP.Start(c.Config.MCPAddr); err != nil {
+			return fmt.Errorf("start MCP server: %w", err)
+		}
+		c.mcpErrCh = c.MCP.errCh
 	}
 
 	for _, entry := range watchables {
@@ -455,8 +512,8 @@ func (c *ReplicateCommand) Run(ctx context.Context) (err error) {
 
 		slog.Info("serving metrics on", "url", fmt.Sprintf("http://%s/metrics", hostport))
 		go func() {
-			http.Handle("/metrics", promhttp.Handler())
-			if err := http.ListenAndServe(c.Config.Addr, nil); err != nil {
+			srv := NewMetricsServer(c.Config.Addr)
+			if err := srv.ListenAndServe(); err != nil {
 				slog.Error("cannot start metrics server", "error", err)
 			}
 		}()
@@ -665,4 +722,16 @@ start, stop, sync, register, unregister, info, and list. Enable it in the config
 	  path: /tmp/litestream.sock
 
 `[1:], DefaultConfigPath())
+}
+
+// NewMetricsServer returns an HTTP server configured to serve only Prometheus
+// metrics with a bounded ReadHeaderTimeout.
+func NewMetricsServer(addr string) *http.Server {
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", promhttp.Handler())
+	return &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
 }

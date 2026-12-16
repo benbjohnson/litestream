@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -43,6 +44,13 @@ var (
 	// re-compaction when restarting the process.
 	ErrCompactionTooEarly = errors.New("compaction too early")
 
+	// ErrMaintenanceBusy is returned when a snapshot or compaction is refused
+	// because another maintenance operation for the same database is still in
+	// flight. Maintenance is serialized per database so that concurrent
+	// operations cannot each hold a database-sized page index in memory at the
+	// same time (issue #1477); callers retry on the next monitor interval.
+	ErrMaintenanceBusy = errors.New("maintenance busy")
+
 	// ErrTxNotAvailable is returned when a transaction does not exist.
 	ErrTxNotAvailable = errors.New("transaction not available")
 
@@ -77,8 +85,17 @@ func (e *DBNotReadyError) Is(target error) bool {
 
 // Store defaults
 const (
-	DefaultSnapshotInterval  = 24 * time.Hour
-	DefaultSnapshotRetention = 24 * time.Hour
+	DefaultSnapshotInterval = 24 * time.Hour
+
+	// DefaultMaintenanceBusyRetryInterval caps how long a level monitor waits
+	// before retrying a database whose snapshot or compaction was refused with
+	// ErrMaintenanceBusy. Retries start at maintenanceBusyRetryBase and double
+	// on each consecutive busy pass up to this cap, so a momentary collision
+	// between levels resolves within a second while a long-running snapshot
+	// is not polled more than every few seconds.
+	DefaultMaintenanceBusyRetryInterval = 10 * time.Second
+	maintenanceBusyRetryBase            = time.Second
+	DefaultSnapshotRetention            = 24 * time.Hour
 
 	DefaultRetention              = 24 * time.Hour
 	DefaultRetentionCheckInterval = 1 * time.Hour
@@ -106,6 +123,7 @@ const (
 // is not overloaded by too many concurrent tasks.
 type Store struct {
 	mu     sync.Mutex
+	regMu  sync.Mutex
 	dbs    []*DB
 	levels CompactionLevels
 
@@ -116,6 +134,10 @@ type Store struct {
 
 	// The frequency of snapshots.
 	SnapshotInterval time.Duration
+
+	// MaintenanceBusyRetryInterval bounds the delay before a level monitor
+	// retries databases that reported ErrMaintenanceBusy.
+	MaintenanceBusyRetryInterval time.Duration
 	// The duration of time that snapshots are kept before being deleted.
 	SnapshotRetention time.Duration
 
@@ -160,16 +182,17 @@ func NewStore(dbs []*DB, levels CompactionLevels) *Store {
 		dbs:    dbs,
 		levels: levels,
 
-		SnapshotInterval:         DefaultSnapshotInterval,
-		SnapshotRetention:        DefaultSnapshotRetention,
-		L0Retention:              DefaultL0Retention,
-		L0RetentionCheckInterval: DefaultL0RetentionCheckInterval,
-		CompactionMonitorEnabled: true,
-		RetentionEnabled:         true,
-		ShutdownSyncTimeout:      DefaultShutdownSyncTimeout,
-		ShutdownSyncInterval:     DefaultShutdownSyncInterval,
-		HeartbeatCheckInterval:   DefaultHeartbeatCheckInterval,
-		Logger:                   slog.Default().With(LogKeySystem, LogSystemStore),
+		SnapshotInterval:             DefaultSnapshotInterval,
+		MaintenanceBusyRetryInterval: DefaultMaintenanceBusyRetryInterval,
+		SnapshotRetention:            DefaultSnapshotRetention,
+		L0Retention:                  DefaultL0Retention,
+		L0RetentionCheckInterval:     DefaultL0RetentionCheckInterval,
+		CompactionMonitorEnabled:     true,
+		RetentionEnabled:             true,
+		ShutdownSyncTimeout:          DefaultShutdownSyncTimeout,
+		ShutdownSyncInterval:         DefaultShutdownSyncInterval,
+		HeartbeatCheckInterval:       DefaultHeartbeatCheckInterval,
+		Logger:                       slog.Default().With(LogKeySystem, LogSystemStore),
 	}
 
 	for _, db := range dbs {
@@ -192,7 +215,6 @@ func (s *Store) Open(ctx context.Context) error {
 	initGroup, initCtx := errgroup.WithContext(ctx)
 	initGroup.SetLimit(50)
 	for _, db := range s.dbs {
-		db := db
 		initGroup.Go(func() error {
 			select {
 			case <-initCtx.Done():
@@ -215,7 +237,6 @@ func (s *Store) Open(ctx context.Context) error {
 	openGroup, openCtx := errgroup.WithContext(ctx)
 	openGroup.SetLimit(50)
 	for _, db := range s.dbs {
-		db := db
 		openGroup.Go(func() error {
 			select {
 			case <-openCtx.Done():
@@ -233,32 +254,25 @@ func (s *Store) Open(ctx context.Context) error {
 	if s.CompactionMonitorEnabled {
 		// Start compaction monitors for all levels except L0.
 		for _, lvl := range s.levels {
-			lvl := lvl
 			if lvl.Level == 0 {
 				continue
 			}
 
-			s.wg.Add(1)
-			go func() {
-				defer s.wg.Done()
+			s.wg.Go(func() {
 				s.monitorCompactionLevel(s.ctx, lvl)
-			}()
+			})
 		}
 
 		// Start snapshot monitor for snapshots.
-		s.wg.Add(1)
-		go func() {
-			defer s.wg.Done()
+		s.wg.Go(func() {
 			s.monitorCompactionLevel(s.ctx, s.SnapshotLevel())
-		}()
+		})
 	}
 
 	if s.L0Retention > 0 && s.L0RetentionCheckInterval > 0 {
-		s.wg.Add(1)
-		go func() {
-			defer s.wg.Done()
+		s.wg.Go(func() {
 			s.monitorL0Retention(s.ctx)
-		}()
+		})
 	}
 
 	// Start heartbeat monitor if any database has heartbeat configured.
@@ -266,11 +280,9 @@ func (s *Store) Open(ctx context.Context) error {
 
 	// Start validation monitor if configured.
 	if s.ValidationInterval > 0 {
-		s.wg.Add(1)
-		go func() {
-			defer s.wg.Done()
+		s.wg.Go(func() {
 			s.monitorValidation(s.ctx)
-		}()
+		})
 	}
 
 	return nil
@@ -307,11 +319,33 @@ func (s *Store) DBs() []*DB {
 	return slices.Clone(s.dbs)
 }
 
+// RunIfUnmanaged executes fn while holding the registration lock if canonicalPath
+// is not currently managed by the store. This prevents concurrent RegisterDB calls
+// from taking ownership of the database while a destructive local operation runs.
+func (s *Store) RunIfUnmanaged(canonicalPath string, resolve func(string) string, fn func() error) error {
+	s.regMu.Lock()
+	defer s.regMu.Unlock()
+
+	s.mu.Lock()
+	for _, existing := range s.dbs {
+		if resolve(existing.Path()) == canonicalPath {
+			s.mu.Unlock()
+			return fmt.Errorf("refusing operation on actively managed database %q while replication is running", existing.Path())
+		}
+	}
+	s.mu.Unlock()
+
+	return fn()
+}
+
 // RegisterDB registers a new database with the store and starts monitoring it.
 func (s *Store) RegisterDB(db *DB) error {
 	if db == nil {
 		return fmt.Errorf("db required")
 	}
+
+	s.regMu.Lock()
+	defer s.regMu.Unlock()
 
 	// First check: see if database already exists
 	s.mu.Lock()
@@ -449,6 +483,8 @@ type SyncDBResult struct {
 // SyncDB forces an immediate sync for a database. If wait is true, blocks
 // until both WAL-to-LTX and LTX-to-remote sync complete. If wait is false,
 // only performs the WAL-to-LTX sync and lets the replica monitor handle upload.
+// The returned TXID is captured before uploading; later WAL captures do not
+// advance this call's target while the upload is in progress.
 // Lock waits are context-aware: the timeout is honored while waiting for
 // the database sync executor and the replica sync lock.
 func (s *Store) SyncDB(ctx context.Context, path string, wait bool) (SyncDBResult, error) {
@@ -466,19 +502,25 @@ func (s *Store) SyncDB(ctx context.Context, path string, wait bool) (SyncDBResul
 		return SyncDBResult{}, fmt.Errorf("read position before sync: %w", err)
 	}
 
-	if wait {
-		if err := db.SyncAndWait(ctx); err != nil {
-			return SyncDBResult{}, fmt.Errorf("sync database: %w", err)
-		}
-	} else {
-		if err := db.Sync(ctx); err != nil {
-			return SyncDBResult{}, fmt.Errorf("sync database: %w", err)
-		}
+	if wait && db.Replica == nil {
+		return SyncDBResult{}, fmt.Errorf("sync database: no replica configured")
+	}
+	if err := db.Sync(ctx); err != nil {
+		return SyncDBResult{}, fmt.Errorf("sync database: %w", err)
 	}
 
+	// Pin the local capture before uploading. WAL monitoring may capture newer
+	// transactions during the upload; those are not part of this sync's target.
+	// Reading MaxLTX after Replica.Sync can otherwise report an unsynced TXID
+	// even though the requested replication completed successfully.
 	_, afterTXID, err := db.MaxLTX()
 	if err != nil {
 		return SyncDBResult{}, fmt.Errorf("read position after sync: %w", err)
+	}
+	if wait {
+		if err := db.Replica.Sync(ctx); err != nil {
+			return SyncDBResult{}, fmt.Errorf("sync database: replica sync: %w", err)
+		}
 	}
 
 	var replicatedTXID uint64
@@ -581,11 +623,20 @@ func (s *Store) SnapshotLevel() *CompactionLevel {
 }
 
 func (s *Store) monitorCompactionLevel(ctx context.Context, lvl *CompactionLevel) {
-	s.Logger.Info("starting compaction monitor", "level", lvl.Level, "interval", lvl.Interval)
+	s.Logger.Info("starting compaction monitor", "ltx_level", lvl.Level, "interval", lvl.Interval)
 
 	retryDeadline := time.Time{}
 	timer := time.NewTimer(time.Nanosecond)
 	defer timer.Stop()
+
+	// Databases to revisit before the next regular pass: those refused with
+	// ErrMaintenanceBusy and those not yet ready. While any exist the monitor
+	// wakes early and only revisits them, leaving snapshot retention and the
+	// other databases to the regular schedule anchored at nextRegular.
+	var nextRegular time.Time
+	pending := make(map[*DB]struct{})
+	known := make(map[*DB]struct{}) // databases seen on the last regular pass
+	busyStreak := 0                 // consecutive passes that saw a busy database
 
 	for {
 		select {
@@ -596,31 +647,56 @@ func (s *Store) monitorCompactionLevel(ctx context.Context, lvl *CompactionLevel
 		}
 
 		now := time.Now()
-		nextDelay := time.Until(lvl.NextCompactionAt(now))
+		earlyPass := len(pending) > 0 && now.Before(nextRegular)
+		if !earlyPass {
+			nextRegular = lvl.NextCompactionAt(now)
+			known = make(map[*DB]struct{}) // rebuilt from this regular pass
+		}
 
 		var notReadyDBs []string
+		busySet := make(map[*DB]struct{})
+		notReadySet := make(map[*DB]struct{})
 
 		for _, db := range s.DBs() {
 			if !db.IsOpen() {
 				continue // skip disabled DBs
 			}
+			if earlyPass {
+				// Early pass: only revisit busy or not-ready databases, plus
+				// any registered since the last regular pass so a new database
+				// still gets its initialization retries.
+				_, revisit := pending[db]
+				_, seen := known[db]
+				if !revisit && seen {
+					continue
+				}
+			}
+			known[db] = struct{}{}
 			_, err := s.CompactDB(ctx, db, lvl)
 			switch {
 			case errors.Is(err, ErrNoCompaction), errors.Is(err, ErrCompactionTooEarly):
-				db.Logger.Debug("no compaction", "level", lvl.Level, "path", db.Path())
+				db.Logger.Debug("no compaction", "ltx_level", lvl.Level, "path", db.Path())
+			case errors.Is(err, ErrMaintenanceBusy):
+				db.Logger.Debug("maintenance busy, will retry", "ltx_level", lvl.Level, "path", db.Path(), "retry", s.MaintenanceBusyRetryInterval)
+				busySet[db] = struct{}{}
 			case errors.Is(err, ErrDBNotReady):
-				db.Logger.Debug("db not ready, skipping", "level", lvl.Level, "path", db.Path(), "error", err)
+				db.Logger.Debug("db not ready, skipping", "ltx_level", lvl.Level, "path", db.Path(), "error", err)
 				notReadyDBs = append(notReadyDBs, db.Path())
+				notReadySet[db] = struct{}{}
 			case err != nil && !isShutdownError(ctx, err):
-				db.Logger.Error("compaction failed", "level", lvl.Level, "error", err)
+				db.Logger.Error("compaction failed", "ltx_level", lvl.Level, "error", err)
 			}
 
-			if lvl.Level == SnapshotLevel {
+			if lvl.Level == SnapshotLevel && !earlyPass {
 				if err := s.EnforceSnapshotRetention(ctx, db); err != nil && !isShutdownError(ctx, err) {
 					db.Logger.Error("retention enforcement failed", "error", err)
 				}
 			}
 		}
+
+		// Computed after the work so a long pass cannot push the regular
+		// schedule out by its own runtime.
+		nextDelay := time.Until(nextRegular)
 
 		timedOut := !retryDeadline.IsZero() && now.After(retryDeadline)
 		if len(notReadyDBs) > 0 && !timedOut {
@@ -628,22 +704,40 @@ func (s *Store) monitorCompactionLevel(ctx context.Context, lvl *CompactionLevel
 				retryDeadline = now.Add(DefaultDBInitTimeout)
 			}
 			nextDelay = time.Second
-			s.Logger.Debug("scheduling retry for unready dbs", "level", lvl.Level)
+			s.Logger.Debug("scheduling retry for unready dbs", "ltx_level", lvl.Level)
 		} else {
 			if timedOut {
 				s.Logger.Warn("timeout waiting for db initialization",
-					"level", lvl.Level,
+					"ltx_level", lvl.Level,
 					"dbs", notReadyDBs,
 					"timeout", DefaultDBInitTimeout,
 					"hint", "database may have corrupted local state or blocked transactions; try removing -litestream directory and restarting")
 			}
 			retryDeadline = time.Time{}
+			notReadySet = nil // give up early retries; regular passes still cover them
 		}
 
-		if nextDelay < 0 {
-			nextDelay = 0
+		pending = make(map[*DB]struct{}, len(busySet)+len(notReadySet))
+		maps.Copy(pending, busySet)
+		maps.Copy(pending, notReadySet)
+
+		if len(busySet) > 0 {
+			busyStreak++
+		} else {
+			busyStreak = 0
 		}
-		timer.Reset(nextDelay)
+		if busyStreak > 0 && s.MaintenanceBusyRetryInterval > 0 {
+			retry := min(maintenanceBusyRetryBase, s.MaintenanceBusyRetryInterval)
+			for i := 1; i < busyStreak && retry < s.MaintenanceBusyRetryInterval; i++ {
+				if retry > s.MaintenanceBusyRetryInterval/2 {
+					retry = s.MaintenanceBusyRetryInterval
+				} else {
+					retry *= 2
+				}
+			}
+			nextDelay = min(nextDelay, retry)
+		}
+		timer.Reset(max(nextDelay, 0))
 	}
 }
 
@@ -665,7 +759,7 @@ LOOP:
 			if !db.IsOpen() {
 				continue // skip disabled DBs
 			}
-			if err := db.EnforceL0RetentionByTime(ctx); err != nil {
+			if err := db.enforceL0Retention(ctx, false); err != nil {
 				if isShutdownError(ctx, err) {
 					continue
 				}
@@ -694,11 +788,9 @@ func (s *Store) startHeartbeatMonitorIfNeeded() {
 	}
 
 	s.heartbeatMonitorRunning = true
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
+	s.wg.Go(func() {
 		s.monitorHeartbeats(s.ctx)
-	}()
+	})
 }
 
 // hasHeartbeatConfigLocked returns true if heartbeat is configured on the Store.
@@ -787,10 +879,25 @@ func (s *Store) allDatabasesHealthy(since time.Time) bool {
 // CompactDB performs a compaction or snapshot for a given database on a single destination level.
 // This function will only proceed if a compaction has not occurred before the last compaction time.
 func (s *Store) CompactDB(ctx context.Context, db *DB, lvl *CompactionLevel) (*ltx.FileInfo, error) {
+	if err := db.checkStartupReady(); err != nil {
+		return nil, err
+	}
+
 	// Skip if database is not yet initialized (page size unknown).
 	if db.PageSize() == 0 {
 		return nil, &DBNotReadyError{Reason: "page size not initialized"}
 	}
+
+	// Serialize maintenance per database: a snapshot and a compaction (or two
+	// compaction levels) each retain a database-sized page index, so letting
+	// them overlap multiplies peak memory with database size (issue #1477).
+	// Refuse instead of waiting so one database's long snapshot cannot stall
+	// the level monitor for every other database; the caller's next interval
+	// retries.
+	if !db.maintenanceMu.TryLock() {
+		return nil, ErrMaintenanceBusy
+	}
+	defer db.maintenanceMu.Unlock()
 
 	dstLevel := lvl.Level
 
@@ -808,6 +915,12 @@ func (s *Store) CompactDB(ctx context.Context, db *DB, lvl *CompactionLevel) (*l
 		pos, err := db.Pos()
 		if err != nil {
 			return nil, fmt.Errorf("fetch db position: %w", err)
+		}
+		if pos.TXID == 0 {
+			return nil, &DBNotReadyError{Reason: "no transaction synced yet"}
+		}
+		if pos.TXID == 1 {
+			return nil, ErrNoCompaction
 		}
 		if dstInfo.MaxTXID != 0 && dstInfo.MaxTXID >= pos.TXID {
 			return nil, ErrNoCompaction
@@ -839,7 +952,7 @@ func (s *Store) CompactDB(ctx context.Context, db *DB, lvl *CompactionLevel) (*l
 	}
 
 	db.Logger.InfoContext(ctx, "compaction complete",
-		"level", dstLevel,
+		"ltx_level", dstLevel,
 		slog.Group("txid",
 			"min", info.MinTXID.String(),
 			"max", info.MaxTXID.String(),
@@ -866,7 +979,27 @@ func (s *Store) EnforceSnapshotRetention(ctx context.Context, db *DB) error {
 			continue
 		}
 
-		if err := db.EnforceRetentionByTXID(ctx, lvl.Level, minSnapshotTXID); err != nil {
+		minTXID := minSnapshotTXID
+		if nextLevel := s.levels.NextLevel(lvl.Level); nextLevel != SnapshotLevel {
+			info, err := db.MaxLTXFileInfo(ctx, nextLevel)
+			if err != nil {
+				return fmt.Errorf("fetch L%d compaction progress: %w", nextLevel, err)
+			}
+			if info.MaxTXID < minTXID {
+				if clamped := info.MaxTXID + 1; clamped < minTXID {
+					minTXID = clamped
+					db.Logger.DebugContext(ctx, "intermediate retention cutoff clamped",
+						"ltx_level", lvl.Level,
+						"next_level", nextLevel,
+						"min_snapshot_txid", minSnapshotTXID,
+						"next_level_max_txid", info.MaxTXID,
+						"min_txid", minTXID,
+					)
+				}
+			}
+		}
+
+		if err := db.EnforceRetentionByTXID(ctx, lvl.Level, minTXID); err != nil {
 			return fmt.Errorf("enforce L%d retention: %w", lvl.Level, err)
 		}
 	}
@@ -948,7 +1081,7 @@ LOOP:
 		if !result.Valid {
 			for _, verr := range result.Errors {
 				s.Logger.Warn("validation error detected",
-					"level", verr.Level,
+					"ltx_level", verr.Level,
 					"type", verr.Type,
 					"message", verr.Message,
 				)

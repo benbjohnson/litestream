@@ -1,5 +1,4 @@
 //go:build vfs
-// +build vfs
 
 package main_test
 
@@ -12,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"math/rand"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -118,6 +118,7 @@ func TestVFS_Updating(t *testing.T) {
 	if err := db.Open(); err != nil {
 		t.Fatal(err)
 	}
+	defer func() { require.NoError(t, db.Close(context.Background())) }()
 	sqldb0 := testingutil.MustOpenSQLDB(t, db.Path())
 	defer testingutil.MustCloseSQLDB(t, sqldb0)
 
@@ -149,10 +150,6 @@ func TestVFS_Updating(t *testing.T) {
 	// Ensure replica has updated itself.
 	t.Log("ensuring replica has updated")
 	waitForReplicaValue(t, sqldb1, "SELECT * FROM t", 200, 10*time.Second, db.MonitorInterval)
-
-	if err := db.Replica.Stop(false); err != nil {
-		t.Fatalf("stop replica: %v", err)
-	}
 }
 
 func TestVFS_ActiveReadTransaction(t *testing.T) {
@@ -185,7 +182,7 @@ func TestVFS_ActiveReadTransaction(t *testing.T) {
 	if _, err := sqldb0.Exec("BEGIN"); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 10000; i++ {
+	for i := range 10000 {
 		data := fmt.Sprintf("initial_data_%d_padding_%s", i, string(make([]byte, 100)))
 		if _, err := sqldb0.Exec("INSERT INTO t (id, data) VALUES (?, ?)", i, data); err != nil {
 			t.Fatal(err)
@@ -232,7 +229,7 @@ func TestVFS_ActiveReadTransaction(t *testing.T) {
 	if _, err := sqldb0.Exec("BEGIN"); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 10000; i++ {
+	for i := range 10000 {
 		data := fmt.Sprintf("updated_data_%d_padding_%s", i, string(make([]byte, 100)))
 		if _, err := sqldb0.Exec("UPDATE t SET data = ? WHERE id = ?", data, i); err != nil {
 			t.Fatal(err)
@@ -329,7 +326,7 @@ func TestVFS_PollsL1Files(t *testing.T) {
 	}
 
 	// Insert multiple transactions to create several L0 files
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		if _, err := sqldb0.Exec("INSERT INTO t (data) VALUES (?)", fmt.Sprintf("value-%d", i)); err != nil {
 			t.Fatal(err)
 		}
@@ -576,7 +573,7 @@ func TestVFS_HighLoadConcurrentReads(t *testing.T) {
 	go func() {
 		defer close(writerErr)
 		rnd := rand.New(rand.NewSource(time.Now().UnixNano()))
-		for i := 0; i < writes; i++ {
+		for range writes {
 			select {
 			case <-ctx.Done():
 				writerErr <- ctx.Err()
@@ -610,7 +607,7 @@ func TestVFS_HighLoadConcurrentReads(t *testing.T) {
 
 	readerErrCh := make(chan error, readers)
 	var readerWg sync.WaitGroup
-	for i := 0; i < readers; i++ {
+	for i := range readers {
 		readerWg.Add(1)
 		go func(id int) {
 			defer readerWg.Done()
@@ -685,14 +682,7 @@ func TestVFS_OverlappingTransactionCommitStorm(t *testing.T) {
 	}
 
 	// Wait for LTX files to be created before opening VFS replica
-	require.Eventually(t, func() bool {
-		itr, err := client.LTXFiles(context.Background(), 0, 0, false)
-		if err != nil {
-			return false
-		}
-		defer itr.Close()
-		return itr.Next()
-	}, 5*time.Second, db.MonitorInterval, "LTX files should be created")
+	waitForLTXFiles(t, client, 5*time.Second, db.MonitorInterval)
 	forceReplicaSync(t, db)
 
 	vfs := newVFS(t, client)
@@ -720,6 +710,12 @@ func TestVFS_OverlappingTransactionCommitStorm(t *testing.T) {
 	var writerWG sync.WaitGroup
 	writer := func(account int) {
 		defer writerWG.Done()
+		conn, err := primary.Conn(context.Background())
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
 		rnd := rand.New(rand.NewSource(time.Now().UnixNano() + int64(account)))
 		for {
 			select {
@@ -728,15 +724,15 @@ func TestVFS_OverlappingTransactionCommitStorm(t *testing.T) {
 			default:
 			}
 			amount := rnd.Intn(200) - 100
-			if _, err := primary.Exec("BEGIN IMMEDIATE"); err != nil {
+			if _, err := conn.ExecContext(context.Background(), "BEGIN IMMEDIATE"); err != nil {
 				continue
 			}
-			if _, err := primary.Exec("INSERT INTO ledger (account, amount, created_at) VALUES (?, ?, strftime('%s','now'))", account, amount); err != nil {
-				primary.Exec("ROLLBACK")
+			if _, err := conn.ExecContext(context.Background(), "INSERT INTO ledger (account, amount, created_at) VALUES (?, ?, strftime('%s','now'))", account, amount); err != nil {
+				_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
 				continue
 			}
-			if _, err := primary.Exec("COMMIT"); err != nil {
-				primary.Exec("ROLLBACK")
+			if _, err := conn.ExecContext(context.Background(), "COMMIT"); err != nil {
+				_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
 				continue
 			}
 			// Slow down writes to allow background monitor to keep up
@@ -751,9 +747,7 @@ func TestVFS_OverlappingTransactionCommitStorm(t *testing.T) {
 	readerCtx, readerCancel := context.WithCancel(ctx)
 	readerErr := make(chan error, 1)
 	var readerWG sync.WaitGroup
-	readerWG.Add(1)
-	go func() {
-		defer readerWG.Done()
+	readerWG.Go(func() {
 		for {
 			select {
 			case <-readerCtx.Done():
@@ -771,7 +765,7 @@ func TestVFS_OverlappingTransactionCommitStorm(t *testing.T) {
 			}
 			time.Sleep(25 * time.Millisecond)
 		}
-	}()
+	})
 
 	<-ctx.Done()
 	readerCancel()
@@ -812,7 +806,7 @@ func TestVFS_CacheMissStorm(t *testing.T) {
 	if _, err := primary.Exec("CREATE TABLE stats (id INTEGER PRIMARY KEY, payload TEXT)"); err != nil {
 		t.Fatalf("create table: %v", err)
 	}
-	for i := 0; i < 1000; i++ {
+	for i := range 1000 {
 		if _, err := primary.Exec("INSERT INTO stats (payload) VALUES (?)", fmt.Sprintf("row-%d", i)); err != nil {
 			t.Fatalf("insert payload: %v", err)
 		}
@@ -833,7 +827,7 @@ func TestVFS_CacheMissStorm(t *testing.T) {
 		t.Fatalf("enable cache_spill: %v", err)
 	}
 
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		var maxID int
 		if err := replica.QueryRow("SELECT MAX(id) FROM stats").Scan(&maxID); err != nil {
 			t.Fatalf("cache-miss query: %v", err)
@@ -918,26 +912,19 @@ func TestVFS_ConcurrentConnectionScaling(t *testing.T) {
 	if _, err := primary.Exec("CREATE TABLE metrics (id INTEGER PRIMARY KEY AUTOINCREMENT, value INTEGER)"); err != nil {
 		t.Fatalf("create table: %v", err)
 	}
-	for i := 0; i < 1000; i++ {
+	for i := range 1000 {
 		if _, err := primary.Exec("INSERT INTO metrics (value) VALUES (?)", i); err != nil {
 			t.Fatalf("insert row: %v", err)
 		}
 	}
 
 	// Wait for LTX files to be created before forceReplicaSync
-	require.Eventually(t, func() bool {
-		itr, err := client.LTXFiles(context.Background(), 0, 0, false)
-		if err != nil {
-			return false
-		}
-		defer itr.Close()
-		return itr.Next()
-	}, 5*time.Second, db.MonitorInterval, "LTX files should be created")
+	waitForLTXFiles(t, client, 5*time.Second, db.MonitorInterval)
 	forceReplicaSync(t, db)
 
 	const connCount = 32
 	conns := make([]*sql.DB, connCount)
-	for i := 0; i < connCount; i++ {
+	for i := range connCount {
 		conns[i] = openVFSReplicaDB(t, vfsName)
 	}
 	defer func() {
@@ -997,14 +984,7 @@ func TestVFS_PRAGMAQueryBehavior(t *testing.T) {
 	}
 
 	// Wait for LTX files to be created before forceReplicaSync
-	require.Eventually(t, func() bool {
-		itr, err := client.LTXFiles(context.Background(), 0, 0, false)
-		if err != nil {
-			return false
-		}
-		defer itr.Close()
-		return itr.Next()
-	}, 5*time.Second, db.MonitorInterval, "LTX files should be created")
+	waitForLTXFiles(t, client, 5*time.Second, db.MonitorInterval)
 	forceReplicaSync(t, db)
 
 	replica := openVFSReplicaDB(t, vfsName)
@@ -1118,7 +1098,7 @@ func TestVFS_ConcurrentIndexAccessRaces(t *testing.T) {
 
 	readerErrCh := make(chan error, 1)
 	var readerWG sync.WaitGroup
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		readerWG.Add(1)
 		go func(id int) {
 			defer readerWG.Done()
@@ -1223,11 +1203,15 @@ func TestVFS_ConcurrentIndexAccessRaces(t *testing.T) {
 func TestVFS_MultiplePageSizes(t *testing.T) {
 	pageSizes := []int{512, 1024, 2048, 4096, 8192, 16384, 32768, 65536}
 	for _, pageSize := range pageSizes {
-		pageSize := pageSize
 		const monitorInterval = 50 * time.Millisecond
 		t.Run(fmt.Sprintf("page_%d", pageSize), func(t *testing.T) {
 			client := file.NewReplicaClient(t.TempDir())
-			_, primary := openReplicatedPrimary(t, client, monitorInterval, 50*time.Millisecond)
+			db := testingutil.NewDB(t, filepath.Join(t.TempDir(), "primary.db"))
+			db.MonitorInterval = monitorInterval
+			db.Replica = litestream.NewReplica(db)
+			db.Replica.Client = client
+			db.Replica.SyncInterval = 50 * time.Millisecond
+			primary := testingutil.MustOpenSQLDB(t, db.Path())
 			defer testingutil.MustCloseSQLDB(t, primary)
 
 			if _, err := primary.Exec("PRAGMA journal_mode=DELETE"); err != nil {
@@ -1242,6 +1226,8 @@ func TestVFS_MultiplePageSizes(t *testing.T) {
 			if _, err := primary.Exec("PRAGMA journal_mode=WAL"); err != nil {
 				t.Fatalf("enable wal: %v", err)
 			}
+			require.NoError(t, db.Open())
+			t.Cleanup(func() { require.NoError(t, db.Close(context.Background())) })
 
 			if _, err := primary.Exec("CREATE TABLE t (id INTEGER PRIMARY KEY, payload TEXT)"); err != nil {
 				t.Fatalf("create table: %v", err)
@@ -1251,7 +1237,7 @@ func TestVFS_MultiplePageSizes(t *testing.T) {
 			if _, err := primary.Exec("BEGIN"); err != nil {
 				t.Fatalf("begin tx: %v", err)
 			}
-			for i := 0; i < totalRows; i++ {
+			for i := range totalRows {
 				payload := pageSizedPayload(pageSize, i)
 				if _, err := primary.Exec("INSERT INTO t (payload) VALUES (?)", payload); err != nil {
 					primary.Exec("ROLLBACK")
@@ -1387,14 +1373,7 @@ func TestVFS_StorageFailureInjection(t *testing.T) {
 				t.Fatalf("insert row: %v", err)
 			}
 			// Wait for LTX files to be written by background monitor
-			require.Eventually(t, func() bool {
-				itr, err := client.LTXFiles(context.Background(), 0, 0, false)
-				if err != nil {
-					return false
-				}
-				defer itr.Close()
-				return itr.Next()
-			}, 5*time.Second, db.MonitorInterval, "LTX files should be created by background monitor")
+			waitForLTXFiles(t, client, 5*time.Second, db.MonitorInterval)
 			forceReplicaSync(t, db)
 			if err := db.Replica.Stop(false); err != nil {
 				t.Fatalf("stop replica: %v", err)
@@ -1463,14 +1442,7 @@ func TestVFS_PartialLTXUpload(t *testing.T) {
 	}
 
 	// Wait for LTX files to be created before forceReplicaSync
-	require.Eventually(t, func() bool {
-		itr, err := client.LTXFiles(context.Background(), 0, 0, false)
-		if err != nil {
-			return false
-		}
-		defer itr.Close()
-		return itr.Next()
-	}, 5*time.Second, db.MonitorInterval, "LTX files should be created")
+	waitForLTXFiles(t, client, 5*time.Second, db.MonitorInterval)
 	forceReplicaSync(t, db)
 
 	vfs := newVFS(t, client)
@@ -1578,7 +1550,7 @@ func TestVFS_FileDescriptorBudget(t *testing.T) {
 
 	const readers = 8
 	errs := make(chan error, readers)
-	for i := 0; i < readers; i++ {
+	for range readers {
 		go func() {
 			for {
 				select {
@@ -1601,7 +1573,7 @@ func TestVFS_FileDescriptorBudget(t *testing.T) {
 	}
 
 	<-ctx.Done()
-	for i := 0; i < readers; i++ {
+	for i := range readers {
 		if err := <-errs; err != nil {
 			t.Fatalf("reader %d error: %T %v", i, err, err)
 		}
@@ -1631,7 +1603,7 @@ func TestVFS_PageIndexOOM(t *testing.T) {
 	if _, err := primary.Exec("INSERT INTO t (value) VALUES ('ok')"); err != nil {
 		t.Fatalf("insert row: %v", err)
 	}
-	for i := 0; i < 64; i++ {
+	for range 64 {
 		payload := strings.Repeat("p", 3500)
 		if _, err := primary.Exec("INSERT INTO t (value) VALUES (?)", payload); err != nil {
 			t.Fatalf("bulk insert: %v", err)
@@ -1899,14 +1871,7 @@ func TestVFS_PooledWriteNoFalseConflict(t *testing.T) {
 		t.Fatalf("insert seed: %v", err)
 	}
 
-	require.Eventually(t, func() bool {
-		itr, err := client.LTXFiles(context.Background(), 0, 0, false)
-		if err != nil {
-			return false
-		}
-		defer itr.Close()
-		return itr.Next()
-	}, 5*time.Second, db.MonitorInterval, "LTX files should be created")
+	waitForLTXFiles(t, client, 5*time.Second, db.MonitorInterval)
 	forceReplicaSync(t, db)
 
 	vfs := newVFS(t, client)
@@ -1963,14 +1928,7 @@ func TestVFS_PooledWriteStress(t *testing.T) {
 		t.Fatalf("insert seed: %v", err)
 	}
 
-	require.Eventually(t, func() bool {
-		itr, err := client.LTXFiles(context.Background(), 0, 0, false)
-		if err != nil {
-			return false
-		}
-		defer itr.Close()
-		return itr.Next()
-	}, 5*time.Second, db.MonitorInterval, "LTX files should be created")
+	waitForLTXFiles(t, client, 5*time.Second, db.MonitorInterval)
 	forceReplicaSync(t, db)
 
 	vfs := newVFS(t, client)
@@ -1989,7 +1947,7 @@ func TestVFS_PooledWriteStress(t *testing.T) {
 	sqldb.SetMaxIdleConns(4)
 
 	const totalWrites = 50
-	for i := 0; i < totalWrites; i++ {
+	for i := range totalWrites {
 		if _, err := sqldb.Exec("INSERT INTO t (value) VALUES (?)", fmt.Sprintf("row-%d", i)); err != nil {
 			if strings.Contains(err.Error(), "conflict") || errors.Is(err, litestream.ErrConflict) {
 				t.Fatalf("false ErrConflict on write %d: %v", i, err)
@@ -2108,7 +2066,10 @@ func registerTestVFS(tb testing.TB, vfs sqlite3vfs.VFS) string {
 
 func openReplicatedPrimary(tb testing.TB, client litestream.ReplicaClient, monitorInterval, syncInterval time.Duration) (*litestream.DB, *sql.DB) {
 	tb.Helper()
-	db := testingutil.NewDB(tb, filepath.Join(tb.TempDir(), "primary.db"))
+	dir, err := os.MkdirTemp("", "litestream-vfs-primary-")
+	require.NoError(tb, err)
+	tb.Cleanup(func() { require.NoError(tb, os.RemoveAll(dir)) })
+	db := testingutil.NewDB(tb, filepath.Join(dir, "primary.db"))
 	db.MonitorInterval = monitorInterval
 	db.Replica = litestream.NewReplica(db)
 	db.Replica.Client = client
@@ -2137,7 +2098,8 @@ func forceReplicaSync(tb testing.TB, db *litestream.DB) {
 
 func openVFSReplicaDB(tb testing.TB, vfsName string) *sql.DB {
 	tb.Helper()
-	dsn := fmt.Sprintf("file:%s?vfs=%s", filepath.ToSlash(filepath.Join(tb.TempDir(), vfsName+".db")), vfsName)
+	path := url.URL{Path: filepath.ToSlash(filepath.Join(tb.TempDir(), "replica.db"))}
+	dsn := fmt.Sprintf("file:%s?vfs=%s", path.EscapedPath(), url.QueryEscape(vfsName))
 	sqldb, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		tb.Fatalf("open replica db: %v", err)
@@ -2218,7 +2180,7 @@ func seedLargeTable(tb testing.TB, db *sql.DB, n int) {
 	}
 	defer stmt.Close()
 	rnd := rand.New(rand.NewSource(42))
-	for i := 0; i < n; i++ {
+	for i := range n {
 		if _, err := stmt.Exec(fmt.Sprintf("seed-%d-%d", i, rnd.Int())); err != nil {
 			_ = trx.Rollback()
 			tb.Fatalf("seed exec: %v", err)
@@ -2242,7 +2204,7 @@ func seedSortedDataset(tb testing.TB, db *sql.DB, n int) {
 	}
 	defer stmt.Close()
 	rnd := rand.New(rand.NewSource(time.Now().UnixNano()))
-	for i := 0; i < n; i++ {
+	for i := range n {
 		if _, err := stmt.Exec(i+1, randomPayload(rnd, 256), rnd.Intn(1024)); err != nil {
 			_ = trx.Rollback()
 			tb.Fatalf("sorted seed exec: %v", err)
@@ -2264,17 +2226,8 @@ func randomPayload(r *rand.Rand, n int) string {
 
 func pageSizedPayload(pageSize int, row int) string {
 	base := fmt.Sprintf("row_%05d_", row)
-	maxPayload := pageSize / 4
-	if maxPayload < len(base)+1 {
-		maxPayload = len(base) + 1
-	}
-	if maxPayload > 4096 {
-		maxPayload = 4096
-	}
-	fillerLen := maxPayload - len(base)
-	if fillerLen < 0 {
-		fillerLen = 0
-	}
+	maxPayload := min(max(pageSize/4, len(base)+1), 4096)
+	fillerLen := max(maxPayload-len(base), 0)
 	return base + strings.Repeat("x", fillerLen)
 }
 
@@ -2470,12 +2423,20 @@ func (h *hookedReadCloser) Close() error {
 func waitForLTXFiles(t *testing.T, client litestream.ReplicaClient, timeout, tick time.Duration) {
 	t.Helper()
 	require.Eventually(t, func() bool {
-		itr, err := client.LTXFiles(context.Background(), 0, 0, false)
-		if err != nil {
-			return false
+		for _, level := range []int{0, litestream.SnapshotLevel} {
+			itr, err := client.LTXFiles(context.Background(), level, 0, false)
+			if err != nil {
+				return false
+			}
+			found := itr.Next()
+			if err := itr.Close(); err != nil {
+				return false
+			}
+			if found {
+				return true
+			}
 		}
-		defer itr.Close()
-		return itr.Next()
+		return false
 	}, timeout, tick, "LTX files should be available")
 }
 

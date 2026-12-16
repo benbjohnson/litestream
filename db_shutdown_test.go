@@ -32,13 +32,13 @@ func TestDB_Close_SyncRetry(t *testing.T) {
 		}
 
 		// Create mock client that fails first 2 times, succeeds on 3rd
-		var attempts int32
+		var attempts atomic.Int32
 		client := &mock.ReplicaClient{
 			LTXFilesFunc: func(_ context.Context, _ int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
 				return ltx.NewFileInfoSliceIterator(nil), nil
 			},
 			WriteLTXFileFunc: func(_ context.Context, _ int, _, _ ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
-				n := atomic.AddInt32(&attempts, 1)
+				n := attempts.Add(1)
 				if n < 3 {
 					return nil, errors.New("rate limited (429)")
 				}
@@ -56,7 +56,7 @@ func TestDB_Close_SyncRetry(t *testing.T) {
 		if err := db.Close(context.Background()); err != nil {
 			t.Fatalf("expected success after retries, got: %v", err)
 		}
-		if got := atomic.LoadInt32(&attempts); got < 3 {
+		if got := attempts.Load(); got < 3 {
 			t.Fatalf("expected at least 3 attempts, got %d", got)
 		}
 	})
@@ -76,13 +76,13 @@ func TestDB_Close_SyncRetry(t *testing.T) {
 		}
 
 		// Create mock client that always fails
-		var attempts int32
+		var attempts atomic.Int32
 		client := &mock.ReplicaClient{
 			LTXFilesFunc: func(_ context.Context, _ int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
 				return ltx.NewFileInfoSliceIterator(nil), nil
 			},
 			WriteLTXFileFunc: func(_ context.Context, _ int, _, _ ltx.TXID, _ io.Reader) (*ltx.FileInfo, error) {
-				atomic.AddInt32(&attempts, 1)
+				attempts.Add(1)
 				return nil, errors.New("persistent error")
 			},
 		}
@@ -100,7 +100,7 @@ func TestDB_Close_SyncRetry(t *testing.T) {
 			t.Fatalf("expected timeout error, got: %v", err)
 		}
 		// Should have made multiple attempts
-		if got := atomic.LoadInt32(&attempts); got < 2 {
+		if got := attempts.Load(); got < 2 {
 			t.Fatalf("expected multiple retry attempts, got %d", got)
 		}
 	})
@@ -162,13 +162,13 @@ func TestDB_Close_SyncRetry(t *testing.T) {
 		}
 
 		// Create mock client that always fails
-		var attempts int32
+		var attempts atomic.Int32
 		client := &mock.ReplicaClient{
 			LTXFilesFunc: func(_ context.Context, _ int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
 				return ltx.NewFileInfoSliceIterator(nil), nil
 			},
 			WriteLTXFileFunc: func(_ context.Context, _ int, _, _ ltx.TXID, _ io.Reader) (*ltx.FileInfo, error) {
-				atomic.AddInt32(&attempts, 1)
+				attempts.Add(1)
 				return nil, errors.New("error")
 			},
 		}
@@ -186,7 +186,7 @@ func TestDB_Close_SyncRetry(t *testing.T) {
 			t.Fatal("expected error")
 		}
 		// Should have only made 1 attempt
-		if got := atomic.LoadInt32(&attempts); got != 1 {
+		if got := attempts.Load(); got != 1 {
 			t.Fatalf("expected exactly 1 attempt with zero timeout, got %d", got)
 		}
 		// Should be fast (no retry delay)
@@ -210,13 +210,13 @@ func TestDB_Close_SyncRetry(t *testing.T) {
 		}
 
 		// Create mock client that succeeds immediately
-		var attempts int32
+		var attempts atomic.Int32
 		client := &mock.ReplicaClient{
 			LTXFilesFunc: func(_ context.Context, _ int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
 				return ltx.NewFileInfoSliceIterator(nil), nil
 			},
 			WriteLTXFileFunc: func(_ context.Context, _ int, _, _ ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
-				atomic.AddInt32(&attempts, 1)
+				attempts.Add(1)
 				// Drain the reader
 				_, _ = io.Copy(io.Discard, r)
 				return &ltx.FileInfo{}, nil
@@ -232,7 +232,7 @@ func TestDB_Close_SyncRetry(t *testing.T) {
 			t.Fatalf("expected success, got: %v", err)
 		}
 		// Should have made exactly 1 attempt
-		if got := atomic.LoadInt32(&attempts); got != 1 {
+		if got := attempts.Load(); got != 1 {
 			t.Fatalf("expected exactly 1 attempt, got %d", got)
 		}
 	})
@@ -252,13 +252,13 @@ func TestDB_Close_SyncRetry(t *testing.T) {
 		}
 
 		// Create mock client that always fails
-		var attempts int32
+		var attempts atomic.Int32
 		client := &mock.ReplicaClient{
 			LTXFilesFunc: func(_ context.Context, _ int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
 				return ltx.NewFileInfoSliceIterator(nil), nil
 			},
 			WriteLTXFileFunc: func(_ context.Context, _ int, _, _ ltx.TXID, _ io.Reader) (*ltx.FileInfo, error) {
-				atomic.AddInt32(&attempts, 1)
+				attempts.Add(1)
 				return nil, errors.New("persistent error")
 			},
 		}
@@ -293,7 +293,7 @@ func TestDB_Close_SyncRetry(t *testing.T) {
 		}
 
 		// Should have made at least 1 attempt before being interrupted
-		if got := atomic.LoadInt32(&attempts); got < 1 {
+		if got := attempts.Load(); got < 1 {
 			t.Fatalf("expected at least 1 attempt, got %d", got)
 		}
 	})
@@ -313,13 +313,13 @@ func TestDB_Close_SyncRetry(t *testing.T) {
 		}
 
 		// Create mock client that always fails
-		var attempts int32
+		var attempts atomic.Int32
 		client := &mock.ReplicaClient{
 			LTXFilesFunc: func(_ context.Context, _ int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
 				return ltx.NewFileInfoSliceIterator(nil), nil
 			},
 			WriteLTXFileFunc: func(_ context.Context, _ int, _, _ ltx.TXID, _ io.Reader) (*ltx.FileInfo, error) {
-				atomic.AddInt32(&attempts, 1)
+				attempts.Add(1)
 				return nil, errors.New("persistent error")
 			},
 		}
@@ -351,7 +351,7 @@ func TestDB_Close_SyncRetry(t *testing.T) {
 		}
 
 		// Should not have made any sync attempts
-		if got := atomic.LoadInt32(&attempts); got != 0 {
+		if got := attempts.Load(); got != 0 {
 			t.Fatalf("expected 0 sync attempts with pre-closed done, got %d", got)
 		}
 	})
@@ -371,13 +371,13 @@ func TestDB_Close_SyncRetry(t *testing.T) {
 		}
 
 		// Create mock client that succeeds immediately
-		var attempts int32
+		var attempts atomic.Int32
 		client := &mock.ReplicaClient{
 			LTXFilesFunc: func(_ context.Context, _ int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
 				return ltx.NewFileInfoSliceIterator(nil), nil
 			},
 			WriteLTXFileFunc: func(_ context.Context, _ int, _, _ ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
-				atomic.AddInt32(&attempts, 1)
+				attempts.Add(1)
 				_, _ = io.Copy(io.Discard, r)
 				return &ltx.FileInfo{}, nil
 			},
@@ -391,7 +391,7 @@ func TestDB_Close_SyncRetry(t *testing.T) {
 		if err := db.Close(context.Background()); err != nil {
 			t.Fatalf("expected success, got: %v", err)
 		}
-		if got := atomic.LoadInt32(&attempts); got != 1 {
+		if got := attempts.Load(); got != 1 {
 			t.Fatalf("expected exactly 1 attempt, got %d", got)
 		}
 	})

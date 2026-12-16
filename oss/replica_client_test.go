@@ -1,10 +1,22 @@
 package oss
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss"
+	"github.com/superfly/ltx"
 )
 
 func TestReplicaClient_Type(t *testing.T) {
@@ -259,30 +271,6 @@ func TestIsNotExists(t *testing.T) {
 	})
 }
 
-func TestLtxPath(t *testing.T) {
-	c := NewReplicaClient()
-	c.Path = "backups"
-
-	tests := []struct {
-		level    int
-		filename string
-		want     string
-	}{
-		{0, "00000001-00000001.ltx", "backups/0000/00000001-00000001.ltx"},
-		{1, "00000001-00000010.ltx", "backups/0001/00000001-00000010.ltx"},
-		{15, "00000001-000000ff.ltx", "backups/000f/00000001-000000ff.ltx"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.want, func(t *testing.T) {
-			got := c.ltxPath(tt.level, tt.filename)
-			if got != tt.want {
-				t.Errorf("ltxPath(%d, %q) = %q, want %q", tt.level, tt.filename, got, tt.want)
-			}
-		})
-	}
-}
-
 func TestDeleteResultError(t *testing.T) {
 	ptr := func(s string) *string { return &s }
 
@@ -369,4 +357,299 @@ func containsHelper(s, substr string) bool {
 		}
 	}
 	return false
+}
+
+func mustOSSLTX(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	enc, err := ltx.NewEncoder(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := enc.EncodeHeader(ltx.Header{
+		Version:   ltx.Version,
+		PageSize:  4096,
+		Commit:    1,
+		MinTXID:   1,
+		MaxTXID:   1,
+		Timestamp: 1700000000000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := enc.EncodePage(ltx.PageHeader{Pgno: 1}, make([]byte, 4096)); err != nil {
+		t.Fatal(err)
+	}
+	enc.SetPostApplyChecksum(ltx.ChecksumFlag | 1)
+	if err := enc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestReplicaClient_BareBucketRootPrefix(t *testing.T) {
+	ltxData := mustOSSLTX(t)
+
+	type mockStore struct {
+		srv     *httptest.Server
+		mu      sync.Mutex
+		objects map[string][]byte
+	}
+	hasObject := func(m *mockStore, key string) bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		_, ok := m.objects[key]
+		return ok
+	}
+	extractKey := func(r *http.Request) string {
+		key := strings.TrimPrefix(r.URL.EscapedPath(), "/test-bucket/")
+		if unesc, err := url.PathUnescape(key); err == nil {
+			return unesc
+		}
+		return key
+	}
+
+	newMockOSS := func(t *testing.T, initial map[string][]byte) *mockStore {
+		t.Helper()
+		m := &mockStore{objects: make(map[string][]byte, len(initial))}
+		for k, v := range initial {
+			m.objects[k] = append([]byte(nil), v...)
+		}
+
+		m.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer r.Body.Close()
+
+			switch {
+			case r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2":
+				prefix := r.URL.Query().Get("prefix")
+				maxKeys, _ := strconv.Atoi(r.URL.Query().Get("max-keys"))
+
+				m.mu.Lock()
+				var keys []string
+				for k := range m.objects {
+					if strings.HasPrefix(k, prefix) {
+						keys = append(keys, k)
+					}
+				}
+				slices.Sort(keys)
+				if maxKeys > 0 && len(keys) > maxKeys {
+					keys = keys[:maxKeys]
+				}
+				var b strings.Builder
+				b.WriteString(`<ListBucketResult><IsTruncated>false</IsTruncated>`)
+				for _, k := range keys {
+					fmt.Fprintf(&b, `<Contents><Key>%s</Key><Size>%d</Size><LastModified>2026-10-30T00:00:00Z</LastModified></Contents>`, k, len(m.objects[k]))
+				}
+				m.mu.Unlock()
+				b.WriteString(`</ListBucketResult>`)
+				w.Header().Set("Content-Type", "application/xml")
+				_, _ = io.WriteString(w, b.String())
+
+			case r.Method == http.MethodPost && r.URL.Query().Has("uploads"):
+				w.Header().Set("Content-Type", "application/xml")
+				fmt.Fprintf(w, `<InitiateMultipartUploadResult><Bucket>test-bucket</Bucket><Key>%s</Key><UploadId>mock-upload</UploadId></InitiateMultipartUploadResult>`, extractKey(r))
+
+			case r.Method == http.MethodPost && r.URL.Query().Get("uploadId") != "":
+				w.Header().Set("Content-Type", "application/xml")
+				fmt.Fprintf(w, `<CompleteMultipartUploadResult><Bucket>test-bucket</Bucket><Key>%s</Key><ETag>"mock-etag"</ETag></CompleteMultipartUploadResult>`, extractKey(r))
+
+			case r.Method == http.MethodPut:
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				m.mu.Lock()
+				m.objects[extractKey(r)] = body
+				m.mu.Unlock()
+				w.Header().Set("ETag", `"mock-etag"`)
+				w.WriteHeader(http.StatusOK)
+
+			case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+				body, _ := io.ReadAll(r.Body)
+				var b strings.Builder
+				b.WriteString(`<DeleteResult>`)
+				for s := string(body); ; {
+					_, after, ok := strings.Cut(s, "<Key>")
+					if !ok {
+						break
+					}
+					k, rest, ok := strings.Cut(after, "</Key>")
+					if !ok {
+						break
+					}
+					s = rest
+					m.mu.Lock()
+					delete(m.objects, k)
+					m.mu.Unlock()
+					fmt.Fprintf(&b, `<Deleted><Key>%s</Key></Deleted>`, k)
+				}
+				b.WriteString(`</DeleteResult>`)
+				w.Header().Set("Content-Type", "application/xml")
+				_, _ = io.WriteString(w, b.String())
+
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(m.srv.Close)
+		return m
+	}
+
+	newClient := func(endpoint, p string, logger *slog.Logger) *ReplicaClient {
+		c := NewReplicaClient()
+		c.Bucket = "test-bucket"
+		c.Path = p
+		c.Region = "cn-hangzhou"
+		c.Endpoint = endpoint
+		c.AccessKeyID = "test-key"
+		c.AccessKeySecret = "test-secret"
+		if logger != nil {
+			c.SetLogger(logger)
+		}
+		return c
+	}
+
+	for _, tt := range []struct {
+		name     string
+		path     string
+		initial  map[string][]byte
+		txid     ltx.TXID
+		wantKey  string
+		wantWarn bool
+	}{
+		{
+			name:    "FreshEmptyBucketUsesCleanRootKeys",
+			txid:    1,
+			wantKey: "0000/0000000000000001-0000000000000001.ltx",
+		},
+		{
+			name:    "ExplicitDotPathBypassesDiscovery",
+			path:    ".",
+			txid:    1,
+			wantKey: "./0000/0000000000000001-0000000000000001.ltx",
+		},
+		{
+			name:     "LegacyDotLayoutPreservedOnUpgrade",
+			initial:  map[string][]byte{"./0000/0000000000000001-0000000000000001.ltx": ltxData},
+			txid:     2,
+			wantKey:  "./0000/0000000000000002-0000000000000002.ltx",
+			wantWarn: true,
+		},
+		{
+			name:     "LegacySlashLayoutPreservedOnUpgrade",
+			initial:  map[string][]byte{"/0000/0000000000000001-0000000000000001.ltx": ltxData},
+			txid:     2,
+			wantKey:  "/0000/0000000000000002-0000000000000002.ltx",
+			wantWarn: true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			m := newMockOSS(t, tt.initial)
+			var logBuf bytes.Buffer
+			c := newClient(m.srv.URL, tt.path, slog.New(slog.NewTextHandler(&logBuf, nil)))
+
+			if _, err := c.WriteLTXFile(t.Context(), 0, tt.txid, tt.txid, bytes.NewReader(ltxData)); err != nil {
+				t.Fatalf("WriteLTXFile() error = %v", err)
+			}
+			if !hasObject(m, tt.wantKey) {
+				t.Fatalf("expected object %q", tt.wantKey)
+			}
+			hasWarn := strings.Contains(logBuf.String(), "legacy root replica prefix detected")
+			if hasWarn != tt.wantWarn {
+				t.Fatalf("warning logged = %v, want %v (log=%q)", hasWarn, tt.wantWarn, logBuf.String())
+			}
+		})
+	}
+
+	for _, tt := range []struct {
+		name           string
+		path           string
+		initial        map[string][]byte
+		wantDeleted    []string
+		wantPreserved  []string
+		wantCleanAfter bool
+	}{
+		{
+			name: "DeleteAllAtCleanRootPreservesUnrelatedObjects",
+			initial: map[string][]byte{
+				"0000/0000000000000001-0000000000000001.ltx": ltxData,
+				"README.txt": []byte("keep"),
+			},
+			wantDeleted:   []string{"0000/0000000000000001-0000000000000001.ltx"},
+			wantPreserved: []string{"README.txt"},
+		},
+		{
+			name: "DeleteAllAtExplicitDotPreservesUnrelatedObjects",
+			path: ".",
+			initial: map[string][]byte{
+				"./0000/0000000000000001-0000000000000001.ltx": ltxData,
+				"./notes.txt": []byte("keep"),
+			},
+			wantDeleted:   []string{"./0000/0000000000000001-0000000000000001.ltx"},
+			wantPreserved: []string{"./notes.txt"},
+		},
+		{
+			name: "DeleteAllAtLegacyRootPreservesUnrelatedObjectsAndResetsCache",
+			initial: map[string][]byte{
+				"/0009/0000000000000001-0000000000000001.ltx": ltxData,
+				"/notes.txt": []byte("keep"),
+				"/other-db/0000/0000000000000001-0000000000000001.ltx": ltxData,
+			},
+			wantDeleted:    []string{"/0009/0000000000000001-0000000000000001.ltx"},
+			wantPreserved:  []string{"/notes.txt", "/other-db/0000/0000000000000001-0000000000000001.ltx"},
+			wantCleanAfter: true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			m := newMockOSS(t, tt.initial)
+			c := newClient(m.srv.URL, tt.path, nil)
+
+			if err := c.DeleteAll(t.Context()); err != nil {
+				t.Fatalf("DeleteAll() error = %v", err)
+			}
+			for _, del := range tt.wantDeleted {
+				if hasObject(m, del) {
+					t.Fatalf("expected %q to be deleted", del)
+				}
+			}
+			for _, keep := range tt.wantPreserved {
+				if !hasObject(m, keep) {
+					t.Fatalf("expected unrelated object %q to be preserved", keep)
+				}
+			}
+			if tt.wantCleanAfter {
+				if _, err := c.WriteLTXFile(t.Context(), 0, 1, 1, bytes.NewReader(ltxData)); err != nil {
+					t.Fatalf("WriteLTXFile() after DeleteAll error = %v", err)
+				}
+				if !hasObject(m, "0000/0000000000000001-0000000000000001.ltx") {
+					t.Fatal("expected clean-root object after DeleteAll")
+				}
+			}
+		})
+	}
+
+	t.Run("LTXFilesIgnoresNestedSubdirectoryLTX", func(t *testing.T) {
+		m := newMockOSS(t, map[string][]byte{
+			"0000/0000000000000001-0000000000000001.ltx":              ltxData,
+			"0000/archive/0000/0000000000000002-0000000000000002.ltx": ltxData,
+		})
+		c := newClient(m.srv.URL, "", nil)
+
+		itr, err := c.LTXFiles(t.Context(), 0, 0, false)
+		if err != nil {
+			t.Fatalf("LTXFiles() error = %v", err)
+		}
+		defer itr.Close()
+
+		var got []ltx.TXID
+		for itr.Next() {
+			got = append(got, itr.Item().MinTXID)
+		}
+		if err := itr.Err(); err != nil {
+			t.Fatalf("iterator error = %v", err)
+		}
+		if !slices.Equal(got, []ltx.TXID{1}) {
+			t.Fatalf("got TXIDs %v, want [1]", got)
+		}
+	})
 }

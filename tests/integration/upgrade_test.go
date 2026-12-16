@@ -72,7 +72,7 @@ func TestUpgrade_V3ToV5(t *testing.T) {
 
 	// Insert 10 rows with phase='v3-initial'.
 	t.Log("  Inserting 10 v3-initial rows")
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		if _, err := sqlDB.Exec("INSERT INTO upgrade_test(phase, data) VALUES(?, randomblob(100))", "v3-initial"); err != nil {
 			t.Fatalf("insert v3-initial row %d: %v", i, err)
 		}
@@ -104,12 +104,12 @@ func TestUpgrade_V3ToV5(t *testing.T) {
 
 	// Insert 10 more rows with phase='v3-running' across 5 transactions (2 rows each).
 	t.Log("  Inserting 10 v3-running rows across 5 transactions")
-	for txn := 0; txn < 5; txn++ {
+	for txn := range 5 {
 		tx, err := sqlDB.Begin()
 		if err != nil {
 			t.Fatalf("begin tx %d: %v", txn, err)
 		}
-		for j := 0; j < 2; j++ {
+		for j := range 2 {
 			if _, err := tx.Exec("INSERT INTO upgrade_test(phase, data) VALUES(?, randomblob(100))", "v3-running"); err != nil {
 				tx.Rollback()
 				t.Fatalf("insert v3-running tx %d row %d: %v", txn, j, err)
@@ -128,7 +128,7 @@ func TestUpgrade_V3ToV5(t *testing.T) {
 
 	// Insert 5 more rows with phase='v3-post-checkpoint'.
 	t.Log("  Inserting 5 v3-post-checkpoint rows")
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		if _, err := sqlDB.Exec("INSERT INTO upgrade_test(phase, data) VALUES(?, randomblob(100))", "v3-post-checkpoint"); err != nil {
 			t.Fatalf("insert v3-post-checkpoint row %d: %v", i, err)
 		}
@@ -198,12 +198,12 @@ func TestUpgrade_V3ToV5(t *testing.T) {
 
 	// Insert 10 rows with phase='v5-running' across 5 transactions.
 	t.Log("  Inserting 10 v5-running rows across 5 transactions")
-	for txn := 0; txn < 5; txn++ {
+	for txn := range 5 {
 		tx, err := sqlDB.Begin()
 		if err != nil {
 			t.Fatalf("begin tx %d: %v", txn, err)
 		}
-		for j := 0; j < 2; j++ {
+		for j := range 2 {
 			if _, err := tx.Exec("INSERT INTO upgrade_test(phase, data) VALUES(?, randomblob(100))", "v5-running"); err != nil {
 				tx.Rollback()
 				t.Fatalf("insert v5-running tx %d row %d: %v", txn, j, err)
@@ -222,7 +222,7 @@ func TestUpgrade_V3ToV5(t *testing.T) {
 
 	// Insert 5 more rows with phase='v5-post-checkpoint'.
 	t.Log("  Inserting 5 v5-post-checkpoint rows")
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		if _, err := sqlDB.Exec("INSERT INTO upgrade_test(phase, data) VALUES(?, randomblob(100))", "v5-post-checkpoint"); err != nil {
 			t.Fatalf("insert v5-post-checkpoint row %d: %v", i, err)
 		}

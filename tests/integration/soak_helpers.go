@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	_ "github.com/mattn/go-sqlite3"
 )
 
 // S3Config holds S3-specific configuration
@@ -352,8 +354,8 @@ func GetS3StorageSize(t *testing.T, s3URL string) int64 {
 	}
 
 	output := combinedOutput(stdoutBuf, stderrBuf)
-	lines := strings.Split(output, "\n")
-	for _, line := range lines {
+	lines := strings.SplitSeq(output, "\n")
+	for line := range lines {
 		if strings.Contains(line, "Total Size:") {
 			var size int64
 			fmt.Sscanf(line, "Total Size: %d", &size)
@@ -365,22 +367,27 @@ func GetS3StorageSize(t *testing.T, s3URL string) int64 {
 }
 
 // CreateSoakConfig creates a litestream configuration file for soak tests
-func CreateSoakConfig(dbPath, replicaURL string, s3Config *S3Config, shortMode bool) string {
+func CreateSoakConfig(dbPath, replicaURL string, s3Config *S3Config, shortMode bool, profile *LoadProfile) string {
 	tempDir := filepath.Dir(dbPath)
 	configPath := filepath.Join(tempDir, "litestream.yml")
 
 	var config strings.Builder
 
-	snapshotInterval := "10m"
+	snapshotInterval := ProfileSnapshotInterval(shortMode, profile).String()
 	snapshotRetention := "1h"
+	truncatePageN := 5000
 	retentionCheckInterval := "5m"
 	levelIntervals := []string{"30s", "1m", "5m", "15m", "30m"}
 
 	if shortMode {
-		snapshotInterval = "30s"
 		snapshotRetention = "10m"
 		retentionCheckInterval = "2m"
 		levelIntervals = []string{"15s", "30s", "1m"}
+	} else if profile != nil && profile.SnapshotRetention > 0 {
+		snapshotRetention = profile.SnapshotRetention.String()
+	}
+	if !shortMode && profile != nil && profile.TruncatePageN > 0 {
+		truncatePageN = profile.TruncatePageN
 	}
 
 	// Add S3 credentials if provided
@@ -391,6 +398,9 @@ func CreateSoakConfig(dbPath, replicaURL string, s3Config *S3Config, shortMode b
 	}
 
 	// Aggressive snapshot settings for testing
+	if !shortMode && profile != nil && profile.L0Retention > 0 {
+		config.WriteString(fmt.Sprintf("l0-retention: %s\n\n", profile.L0Retention))
+	}
 	config.WriteString("snapshot:\n")
 	config.WriteString(fmt.Sprintf("  interval: %s\n", snapshotInterval))
 	config.WriteString(fmt.Sprintf("  retention: %s\n", snapshotRetention))
@@ -408,7 +418,7 @@ func CreateSoakConfig(dbPath, replicaURL string, s3Config *S3Config, shortMode b
 	config.WriteString(fmt.Sprintf("  - path: %s\n", filepath.ToSlash(dbPath)))
 	config.WriteString("    checkpoint-interval: 1m\n")
 	config.WriteString("    min-checkpoint-page-count: 100\n")
-	config.WriteString("    truncate-page-n: 5000\n")
+	config.WriteString(fmt.Sprintf("    truncate-page-n: %d\n", truncatePageN))
 	config.WriteString("\n")
 	config.WriteString("    replica:\n")
 	config.WriteString(fmt.Sprintf("      url: %s\n", replicaURL))
@@ -670,10 +680,7 @@ func printProgress(t *testing.T, elapsed, total time.Duration, errorStats ErrorS
 		pct = 0
 	}
 
-	remaining := total - elapsed
-	if remaining < 0 {
-		remaining = 0
-	}
+	remaining := max(total-elapsed, 0)
 
 	// Progress bar
 	barWidth := 40
@@ -818,10 +825,7 @@ func MonitorSoakTest(t *testing.T, db *TestDB, ctx context.Context, info *TestIn
 				refresh()
 			}
 
-			elapsed := time.Since(info.StartTime)
-			if elapsed < 0 {
-				elapsed = 0
-			}
+			elapsed := max(time.Since(info.StartTime), 0)
 
 			errorStats := getErrorStats(db)
 
@@ -995,15 +999,9 @@ func parseLog(logPath string, analysis *SoakTestAnalysis) {
 		if strings.Contains(line, "compaction complete") {
 			analysis.TotalCompactions++
 
-			// Extract level
-			if idx := strings.Index(line, "level="); idx != -1 {
-				levelStr := line[idx+6:]
-				if spaceIdx := strings.Index(levelStr, " "); spaceIdx != -1 {
-					levelStr = levelStr[:spaceIdx]
-				}
-				if level, err := strconv.Atoi(levelStr); err == nil {
-					analysis.CompactionsByLevel[level]++
-				}
+			// Extract compaction level from either JSON or text log lines.
+			if level, ok := extractLogLTXLevel(line); ok {
+				analysis.CompactionsByLevel[level]++
 			}
 
 			// Extract transaction IDs
@@ -1137,4 +1135,21 @@ func PrintSoakTestAnalysis(t *testing.T, analysis *SoakTestAnalysis) {
 		t.Log("  All rows present with perfect continuity")
 	}
 	t.Log("")
+}
+
+// getRowCountFromPath gets row count from a database file path.
+func getRowCountFromPath(dbPath, table string) (int, error) {
+	db, err := sql.Open("sqlite3", dbPath)
+	if err != nil {
+		return 0, err
+	}
+	defer db.Close()
+
+	var count int
+	query := fmt.Sprintf("SELECT COUNT(*) FROM %s", table)
+	if err := db.QueryRow(query).Scan(&count); err != nil {
+		return 0, err
+	}
+
+	return count, nil
 }

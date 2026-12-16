@@ -32,7 +32,7 @@ type ValidationResult struct {
 	Passed       bool
 	Duration     time.Duration
 	ErrorMessage string
-	Details      map[string]interface{}
+	Details      map[string]any
 }
 
 func (c *ValidateCommand) Run(ctx context.Context, args []string) error {
@@ -100,7 +100,7 @@ func (c *ValidateCommand) performRestore(ctx context.Context) ValidationResult {
 	startTime := time.Now()
 	result := ValidationResult{
 		CheckType: "restore",
-		Details:   make(map[string]interface{}),
+		Details:   make(map[string]any),
 	}
 
 	if err := os.Remove(c.RestoredDB); err != nil && !os.IsNotExist(err) {
@@ -155,7 +155,7 @@ func (c *ValidateCommand) performQuickCheck(ctx context.Context) ValidationResul
 	startTime := time.Now()
 	result := ValidationResult{
 		CheckType: "quick_check",
-		Details:   make(map[string]interface{}),
+		Details:   make(map[string]any),
 	}
 
 	db, err := sql.Open("sqlite3", c.RestoredDB)
@@ -195,7 +195,7 @@ func (c *ValidateCommand) performIntegrityCheck(ctx context.Context) ValidationR
 	startTime := time.Now()
 	result := ValidationResult{
 		CheckType: "integrity_check",
-		Details:   make(map[string]interface{}),
+		Details:   make(map[string]any),
 	}
 
 	db, err := sql.Open("sqlite3", c.RestoredDB)
@@ -250,7 +250,7 @@ func (c *ValidateCommand) performChecksumCheck(ctx context.Context) ValidationRe
 	startTime := time.Now()
 	result := ValidationResult{
 		CheckType: "checksum",
-		Details:   make(map[string]interface{}),
+		Details:   make(map[string]any),
 	}
 
 	sourceChecksum, err := c.calculateDBChecksum(c.SourceDB)
@@ -293,7 +293,7 @@ func (c *ValidateCommand) performDataValidation(ctx context.Context) ValidationR
 	startTime := time.Now()
 	result := ValidationResult{
 		CheckType: "data_validation",
-		Details:   make(map[string]interface{}),
+		Details:   make(map[string]any),
 	}
 
 	sourceDB, err := sql.Open("sqlite3", c.SourceDB)
@@ -366,7 +366,7 @@ func (c *ValidateCommand) validateLTXContinuity(ctx context.Context) ValidationR
 	startTime := time.Now()
 	result := ValidationResult{
 		CheckType: "ltx_continuity",
-		Details:   make(map[string]interface{}),
+		Details:   make(map[string]any),
 	}
 
 	cmd := exec.CommandContext(ctx, "litestream", "ltx", c.ReplicaURL)

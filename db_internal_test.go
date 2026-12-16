@@ -10,20 +10,23 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/superfly/ltx"
 	"golang.org/x/sync/semaphore"
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
 
 	"github.com/benbjohnson/litestream/internal"
 )
@@ -418,7 +421,7 @@ func TestReplica_SyncOnceLimitsLTXFiles(t *testing.T) {
 	if err := db.Sync(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		if _, err := sqldb.Exec(`INSERT INTO t DEFAULT VALUES;`); err != nil {
 			t.Fatal(err)
 		}
@@ -1031,7 +1034,7 @@ func TestWALReaderPageMapLimitStopsAtCommittedFrame(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pageMap, maxOffset, commit, limited, err := r.pageMap(context.Background(), 1)
+	pageMap, maxOffset, commit, limited, err := r.pageMap(context.Background(), 1, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1046,6 +1049,195 @@ func TestWALReaderPageMapLimitStopsAtCommittedFrame(t *testing.T) {
 	}
 	if got, want := len(pageMap), 2; got != want {
 		t.Fatalf("len(pageMap)=%d, want %d", got, want)
+	}
+}
+
+func TestWALReaderPageMapEndOffsetStopsBeforeStraddlingTransaction(t *testing.T) {
+	// The fixture has two transactions ending at offsets 8272 and 12392.
+	b, err := os.ReadFile("testdata/wal-reader/ok/wal")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("MidTransaction", func(t *testing.T) {
+		r, err := NewWALReader(bytes.NewReader(b), slog.Default())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		pageMap, maxOffset, commit, limited, err := r.pageMap(context.Background(), 0, 4152)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !limited {
+			t.Fatal("expected page map to stop at end offset")
+		}
+		if got, want := maxOffset, int64(0); got != want {
+			t.Fatalf("maxOffset=%d, want %d", got, want)
+		}
+		if got, want := commit, uint32(0); got != want {
+			t.Fatalf("commit=%d, want %d", got, want)
+		}
+		if got, want := len(pageMap), 0; got != want {
+			t.Fatalf("len(pageMap)=%d, want %d", got, want)
+		}
+	})
+
+	t.Run("AtCommitBoundary", func(t *testing.T) {
+		r, err := NewWALReader(bytes.NewReader(b), slog.Default())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		pageMap, maxOffset, commit, limited, err := r.pageMap(context.Background(), 0, 8272)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !limited {
+			t.Fatal("expected page map to stop at end offset")
+		}
+		if got, want := maxOffset, int64(8272); got != want {
+			t.Fatalf("maxOffset=%d, want %d", got, want)
+		}
+		if got, want := commit, uint32(2); got != want {
+			t.Fatalf("commit=%d, want %d", got, want)
+		}
+		if got, want := len(pageMap), 2; got != want {
+			t.Fatalf("len(pageMap)=%d, want %d", got, want)
+		}
+	})
+}
+
+func TestDB_SnapshotReaderStaleWALOffset(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("Restart=%t", restart), func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "db")
+			db := NewDB(dbPath)
+			db.MonitorInterval = 0
+			db.Replica = NewReplica(db)
+			db.Replica.Client = &testReplicaClient{dir: t.TempDir()}
+			db.Replica.MonitorEnabled = false
+			if err := db.Open(); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := db.Close(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+			}()
+
+			sqldb, err := sql.Open("sqlite", dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sqldb.Close()
+			for _, query := range []string{
+				"PRAGMA journal_mode = wal",
+				"CREATE TABLE t (id INTEGER PRIMARY KEY, data BLOB)",
+				"INSERT INTO t(data) VALUES (zeroblob(100))",
+			} {
+				if _, err := sqldb.Exec(query); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := db.Sync(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := sqldb.Exec("INSERT INTO t(data) VALUES (zeroblob(8000))"); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Sync(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			syncedPos, err := db.Pos()
+			if err != nil {
+				t.Fatal(err)
+			}
+			frameSize := int64(WALFrameHeaderSize) + int64(db.PageSize())
+			wantEndOffset := db.syncState.lastSyncedWALOffset
+			if restart {
+				if err := db.releaseReadLock(); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := sqldb.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.acquireReadLock(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				for _, query := range []string{
+					"UPDATE t SET data = zeroblob(200) WHERE id = 1",
+					"INSERT INTO t(data) VALUES (zeroblob(80000))",
+				} {
+					if _, err := sqldb.Exec(query); err != nil {
+						t.Fatal(err)
+					}
+				}
+				wantEndOffset = WALHeaderSize
+			} else {
+				db.syncState.lastSyncedWALOffset -= frameSize
+			}
+			wal, err := os.ReadFile(db.WALPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			staleOffset := db.syncState.lastSyncedWALOffset
+			if commit := binary.BigEndian.Uint32(wal[staleOffset-frameSize+4:]); commit != 0 {
+				t.Fatalf("precondition: stale offset %d must land inside a transaction", staleOffset)
+			}
+
+			wantCount, wantSize := 2, 8100
+			pos, r, err := db.SnapshotReader(t.Context())
+			if restart {
+				if r != nil {
+					_ = r.Close()
+				}
+				if _, ok := errors.AsType[*DBNotReadyError](err); !ok {
+					t.Fatalf("snapshot error=%v, want DBNotReadyError after unverified WAL reset", err)
+				}
+				if err := db.Sync(t.Context()); err != nil {
+					t.Fatalf("sync after unverified WAL reset: %v", err)
+				}
+				syncedPos, err = db.Pos()
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantEndOffset = db.syncState.lastSyncedWALOffset
+				wantCount, wantSize = 3, 88200
+				pos, r, err = db.SnapshotReader(t.Context())
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			var restored bytes.Buffer
+			dec := ltx.NewDecoder(r)
+			if err := dec.DecodeDatabaseTo(&restored); err != nil {
+				t.Fatal(err)
+			}
+			if pos.TXID != syncedPos.TXID || dec.Header().MaxTXID != syncedPos.TXID {
+				t.Fatalf("snapshot TXID=%s, header=%s, want %s", pos.TXID, dec.Header().MaxTXID, syncedPos.TXID)
+			}
+			if got := dec.Header().WALOffset + dec.Header().WALSize; got != wantEndOffset {
+				t.Fatalf("snapshot WAL end=%d, want %d", got, wantEndOffset)
+			}
+			restoredPath := filepath.Join(t.TempDir(), "restored.db")
+			if err := os.WriteFile(restoredPath, restored.Bytes(), 0600); err != nil {
+				t.Fatal(err)
+			}
+			restoredDB, err := sql.Open("sqlite", restoredPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer restoredDB.Close()
+			var count, size int
+			if err := restoredDB.QueryRow("SELECT COUNT(*), SUM(length(data)) FROM t").Scan(&count, &size); err != nil {
+				t.Fatal(err)
+			}
+			if count != wantCount || size != wantSize {
+				t.Fatalf("snapshot restored %d rows, %d blob bytes; want %d rows, %d bytes", count, size, wantCount, wantSize)
+			}
+		})
 	}
 }
 
@@ -1717,14 +1909,20 @@ func TestDB_MonitorRetriesAndRecoversFromLTXStagingDiskFull(t *testing.T) {
 
 	diskFull.Store(false)
 
+	// The base (TXID 1) is a snapshotting write, uploaded to the remote
+	// snapshot level (l9) rather than remote L0, so both must be counted.
 	remoteLTXCount := func() int {
-		entries, err := os.ReadDir(filepath.Join(replicaDir, "l0"))
-		if os.IsNotExist(err) {
-			return 0
-		} else if err != nil {
-			t.Fatalf("read replica ltx dir: %v", err)
+		var n int
+		for _, level := range []string{"l0", "l9"} {
+			entries, err := os.ReadDir(filepath.Join(replicaDir, level))
+			if os.IsNotExist(err) {
+				continue
+			} else if err != nil {
+				t.Fatalf("read replica ltx dir: %v", err)
+			}
+			n += len(entries)
 		}
-		return len(entries)
+		return n
 	}
 
 	waitFor("automatic recovery", func() bool {
@@ -1785,7 +1983,7 @@ func TestDB_Checkpoint_ErrorMetrics(t *testing.T) {
 
 	db.db.Close()
 
-	if _, err := db.execCheckpoint(context.Background(), "PASSIVE"); err == nil {
+	if _, _, err := db.execCheckpoint(context.Background(), "PASSIVE"); err == nil {
 		t.Fatal("expected error from checkpoint with closed db")
 	}
 
@@ -1822,6 +2020,19 @@ func TestDB_L0RetentionMetrics(t *testing.T) {
 	if _, err := sqldb.Exec(`CREATE TABLE t (id INT, data TEXT)`); err != nil {
 		t.Fatal(err)
 	}
+	if err := db.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Replica.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// The base must be captured in a snapshot before an empty L1's first
+	// compaction: Compact defers (ErrNoCompaction) until a snapshot exists,
+	// rather than pulling the DB-sized base into L1's first file.
+	if _, err := db.Snapshot(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 
 	for i := range 3 {
 		if _, err := sqldb.Exec(`INSERT INTO t VALUES (?, 'data')`, i); err != nil {
@@ -1835,8 +2046,7 @@ func TestDB_L0RetentionMetrics(t *testing.T) {
 		}
 	}
 
-	compactor := NewCompactor(client, slog.Default())
-	if _, err := compactor.Compact(context.Background(), 1); err != nil {
+	if _, err := db.compactor.Compact(context.Background(), 1); err != nil {
 		t.Fatal(err)
 	}
 
@@ -2096,8 +2306,102 @@ func TestDB_Verify_WALOffsetAtHeader_SaltMismatch(t *testing.T) {
 	if !info.snapshotting {
 		t.Errorf("expected snapshotting=true when salt mismatches, got false")
 	}
-	if info.reason != "wal header salt reset, snapshotting" {
-		t.Errorf("expected reason='wal header salt reset, snapshotting', got %q", info.reason)
+	if info.reason != "wal salt reset" {
+		t.Errorf("expected reason='wal salt reset', got %q", info.reason)
+	}
+}
+
+func TestDB_execCheckpoint_ReacquireError(t *testing.T) {
+	db := NewDB(filepath.Join(t.TempDir(), "db"))
+	var err error
+	if db.db, err = sql.Open("sqlite", db.Path()); err != nil {
+		t.Fatal(err)
+	}
+	defer db.db.Close()
+	defer func() {
+		if err := db.releaseReadLock(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if _, err := db.db.Exec(`PRAGMA journal_mode = wal; CREATE TABLE _litestream_seq (id INTEGER);`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.acquireReadLock(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.db.Exec(`DROP TABLE _litestream_seq;`); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _, err = db.execCheckpoint(ctx, "PASSIVE")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("checkpoint error=%v, want context.Canceled", err)
+	}
+	if !strings.Contains(err.Error(), "reacquire read lock") {
+		t.Fatalf("checkpoint error=%v, want reacquire read lock error", err)
+	}
+}
+
+func TestDB_execCheckpoint_CanceledContextRestoresGuard(t *testing.T) {
+	db := NewDB(filepath.Join(t.TempDir(), "db"))
+	db.MonitorInterval = 0
+	db.Replica = NewReplica(db)
+	db.Replica.Client = &testReplicaClient{dir: t.TempDir()}
+	db.Replica.MonitorEnabled = false
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+
+	sqldb, err := sql.Open("sqlite", db.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqldb.Close()
+	if _, err := sqldb.Exec(`PRAGMA journal_mode = wal; CREATE TABLE t (id INT);`); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := db.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	if _, _, err := db.execCheckpoint(ctx, "PASSIVE"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("checkpoint error=%v, want context.Canceled", err)
+	}
+
+	if db.rtx == nil {
+		t.Fatal("missing checkpoint guard")
+	}
+	if _, err := db.rtx.ExecContext(context.Background(), `SELECT COUNT(1) FROM _litestream_seq;`); err != nil {
+		t.Fatalf("checkpoint guard ended after canceled checkpoint: %v", err)
+	}
+	if _, err := sqldb.Exec(`INSERT INTO t VALUES (1);`); err != nil {
+		t.Fatal(err)
+	}
+	var busy, log, checkpointed int
+	if err := sqldb.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE);`).Scan(&busy, &log, &checkpointed); err != nil {
+		t.Fatal(err)
+	} else if busy != 1 {
+		t.Fatalf("external checkpoint busy=%d, want 1", busy)
+	}
+	if err := db.SyncAndWait(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := sqldb.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE);`).Scan(&busy, &log, &checkpointed); err != nil {
+		t.Fatal(err)
+	} else if busy != 0 {
+		t.Fatalf("external checkpoint after close busy=%d, want 0", busy)
 	}
 }
 
@@ -2214,7 +2518,7 @@ func testCheckpointSnapshot(t *testing.T, mode string) {
 		t.Fatal(err)
 	}
 	// Insert enough data to have a meaningful WAL
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		data := fmt.Sprintf("test data padding row %d with extra content", i)
 		if _, err := sqldb.Exec(`INSERT INTO t VALUES (?, ?)`, i, data); err != nil {
 			t.Fatal(err)
@@ -2280,6 +2584,149 @@ func testCheckpointSnapshot(t *testing.T, mode string) {
 	}
 }
 
+func TestDB_PersistWALOnEveryConnection(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "db")
+
+	sqldb, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqldb.Close()
+	if _, err := sqldb.Exec(`PRAGMA journal_mode = wal;`); err != nil {
+		t.Fatal(err)
+	}
+
+	db := NewDB(dbPath)
+	db.MonitorInterval = 0
+	db.Replica = NewReplicaWithClient(db, &testReplicaClient{dir: t.TempDir()})
+	db.Replica.MonitorEnabled = false
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close(ctx) }()
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	var conns []*sql.Conn
+	defer func() {
+		for _, conn := range conns {
+			_ = conn.Close()
+		}
+	}()
+	for i := range 3 {
+		conn, err := db.db.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conns = append(conns, conn)
+
+		var persist int
+		if err := conn.Raw(func(driverConn any) error {
+			fc, ok := driverConn.(sqlite.FileControl)
+			if !ok {
+				return fmt.Errorf("driver does not implement FileControl")
+			}
+			persist, err = fc.FileControlPersistWAL("main", -1)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if persist != 1 {
+			t.Errorf("connection %d: PERSIST_WAL=%d, want 1", i, persist)
+		}
+	}
+}
+
+func TestDB_CloseKeepsWALAfterMonitorCheckpoint(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "db")
+	client := &testReplicaClient{dir: t.TempDir()}
+
+	sqldb, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqldb.Close()
+	for _, q := range []string{
+		`PRAGMA journal_mode = wal;`,
+		`CREATE TABLE t (id INTEGER PRIMARY KEY, data BLOB);`,
+		`INSERT INTO t (data) VALUES (randomblob(4096));`,
+	} {
+		if _, err := sqldb.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	db := NewDB(dbPath)
+	db.MonitorInterval = 0
+	db.CheckpointInterval = 0
+	db.MinCheckpointPageN = 10
+	db.TruncatePageN = 16
+	db.ShutdownSyncTimeout = 0
+	db.Replica = NewReplicaWithClient(db, client)
+	db.Replica.MonitorEnabled = false
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := sqldb.Exec(`INSERT INTO t (data) VALUES (randomblob(4096));`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Checkpoint(db.ctx, CheckpointModePassive); err != nil {
+		t.Fatal(err)
+	}
+
+	for range 20 {
+		if _, err := sqldb.Exec(`INSERT INTO t (data) VALUES (randomblob(4096));`); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := sqldb.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(db.WALPath()); err != nil {
+		t.Fatalf("WAL removed on close: %v", err)
+	} else if fi.Size() < WALHeaderSize {
+		t.Fatalf("WAL truncated on close: %d bytes", fi.Size())
+	}
+
+	db2 := NewDB(dbPath)
+	db2.MonitorInterval = 0
+	db2.CheckpointInterval = 0
+	db2.Replica = NewReplicaWithClient(db2, client)
+	db2.Replica.MonitorEnabled = false
+	if err := db2.Open(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db2.Close(ctx) }()
+
+	sqldb2, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqldb2.Close()
+	if _, err := sqldb2.Exec(`INSERT INTO t (data) VALUES (randomblob(4096));`); err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := db2.verify(ctx, &db2.syncState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.snapshotting {
+		t.Fatalf("restart requires a full snapshot: reason=%q", info.reason)
+	}
+}
+
 // TestDB_MultipleCheckpointsWithWrites tests that multiple checkpoint cycles
 // don't trigger excessive snapshots. This simulates the scenario from issue #927
 // where users reported 5GB snapshots every 3-4 minutes.
@@ -2319,9 +2766,9 @@ func TestDB_MultipleCheckpointsWithWrites(t *testing.T) {
 	snapshotCount := 0
 
 	// Simulate multiple checkpoint cycles with writes
-	for cycle := 0; cycle < 5; cycle++ {
+	for cycle := range 5 {
 		// Insert some data
-		for i := 0; i < 10; i++ {
+		for i := range 10 {
 			if _, err := sqldb.Exec(`INSERT INTO t VALUES (?, ?)`, cycle*100+i, "data"); err != nil {
 				t.Fatal(err)
 			}
@@ -2534,7 +2981,7 @@ func TestDB_IdleCheckpointSnapshotLoop(t *testing.T) {
 
 	// Bulk inserts WITHOUT transaction (as in the bug report)
 	// This creates many WAL frames that will trigger a checkpoint
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		if _, err := sqldb.Exec(`INSERT INTO test VALUES (?, ?)`, i, "test data padding"); err != nil {
 			t.Fatal(err)
 		}
@@ -2553,7 +3000,7 @@ func TestDB_IdleCheckpointSnapshotLoop(t *testing.T) {
 
 	// Now the database is IDLE - no more application writes
 	// Simulate multiple sync cycles (as would happen with MonitorInterval)
-	for cycle := 0; cycle < 5; cycle++ {
+	for range 5 {
 		if err := db.Sync(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -2617,7 +3064,7 @@ func TestDB_Issue994_RunawayDiskUsage(t *testing.T) {
 
 	// Bulk inserts without a wrapping transaction (matches the #994 scenario).
 	// This builds up WAL frames and will trigger checkpoint thresholds.
-	for i := 0; i < 200; i++ {
+	for i := range 200 {
 		if _, err := sqldb.Exec(`INSERT INTO test VALUES (?, ?)`, i, "padding data for disk usage test"); err != nil {
 			t.Fatal(err)
 		}
@@ -2641,7 +3088,7 @@ func TestDB_Issue994_RunawayDiskUsage(t *testing.T) {
 	// Run 20 idle sync cycles (no application writes).
 	// With the #994 bug, each cycle would create a new LTX snapshot file,
 	// causing linear disk growth.
-	for cycle := 0; cycle < 20; cycle++ {
+	for range 20 {
 		if err := db.Sync(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -2728,7 +3175,7 @@ func TestDB_WALPageCoverage_AllNewPagesPresent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		blob := make([]byte, 3000)
 		if _, err := sqldb.Exec(`INSERT INTO t VALUES (?, ?)`, i, blob); err != nil {
 			t.Fatal(err)
@@ -2807,7 +3254,7 @@ func TestDB_WriteLTXFromWAL_PageGrowthCoverage(t *testing.T) {
 	if _, err := sqldb.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, data BLOB)`); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		if _, err := sqldb.Exec(`INSERT INTO t VALUES (?, ?)`, i, make([]byte, 100)); err != nil {
 			t.Fatal(err)
 		}
@@ -3080,7 +3527,7 @@ func TestDB_Sync_CompactionValidAfterGrowthAndCheckpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for i := 0; i < 50; i++ {
+	for i := range 50 {
 		blob := make([]byte, 3000)
 		if _, err := sqldb.Exec(`INSERT INTO t VALUES (?, ?)`, i, blob); err != nil {
 			t.Fatal(err)
@@ -3110,14 +3557,33 @@ func TestDB_Sync_CompactionValidAfterGrowthAndCheckpoint(t *testing.T) {
 	}
 	t.Logf("final txid=%d", pos.TXID)
 
-	var readers []io.ReadCloser
-	for txid := ltx.TXID(1); txid <= pos.TXID; txid++ {
-		path := db.LTXPath(0, txid, txid)
-		f, err := os.Open(path)
+	// Build the restore chain by walking backward from the current position,
+	// resolving each anchor the same way production code does (openLevel0Anchor),
+	// to construct the history of increments ([txid, txid]) and snapshots
+	// ([1,txid]).
+	type ltxFile struct {
+		min, max ltx.TXID
+		path     string
+	}
+	var files []ltxFile
+	for max := pos.TXID; max > 0; {
+		f, min, err := db.openLevel0Anchor(max)
 		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
+			t.Fatal(err)
+		}
+		files = append(files, ltxFile{min: min, max: max, path: f.Name()})
+		f.Close()
+		if min <= 1 {
+			break
+		}
+		max = min - 1
+	}
+
+	var readers []io.ReadCloser
+	// files were appended newest-first; reverse to oldest-first for the compactor.
+	for _, lf := range slices.Backward(files) {
+		f, err := os.Open(lf.path)
+		if err != nil {
 			t.Fatal(err)
 		}
 		readers = append(readers, f)
@@ -3335,7 +3801,7 @@ func TestDB_CheckpointPageGapWithConcurrentWrites(t *testing.T) {
 	}
 
 	// Step 2: Write data to grow the database significantly
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		blob := make([]byte, 4000)
 		if _, err := sqldb.Exec(`INSERT INTO t VALUES (?, ?)`, i, blob); err != nil {
 			t.Fatal(err)
@@ -3357,7 +3823,7 @@ func TestDB_CheckpointPageGapWithConcurrentWrites(t *testing.T) {
 	writerCtx, cancelWriter := context.WithCancel(ctx)
 	writerDone := make(chan error, 1)
 	writerStarted := make(chan struct{})
-	var writtenRows int64
+	var writtenRows atomic.Int64
 
 	go func() {
 		var i int64 = 100
@@ -3380,7 +3846,7 @@ func TestDB_CheckpointPageGapWithConcurrentWrites(t *testing.T) {
 					writerDone <- err
 					return
 				}
-				atomic.AddInt64(&writtenRows, 1)
+				writtenRows.Add(1)
 				if !started {
 					close(writerStarted)
 					started = true
@@ -3416,7 +3882,7 @@ func TestDB_CheckpointPageGapWithConcurrentWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rows := atomic.LoadInt64(&writtenRows)
+	rows := writtenRows.Load()
 	t.Logf("concurrent writer inserted %d rows during/around checkpoint", rows)
 	if rows == 0 {
 		t.Fatal("concurrent writer inserted 0 rows — race was not exercised")
@@ -3587,9 +4053,6 @@ func TestDB_Sync_InitErrorMetrics(t *testing.T) {
 
 	// Create a directory at the DB path so init() will fail when trying to
 	// open it as a SQLite database.
-	if err := os.Mkdir(dbPath, 0o755); err != nil {
-		t.Fatal(err)
-	}
 
 	db := NewDB(dbPath)
 	db.MonitorInterval = 0
@@ -3603,6 +4066,10 @@ func TestDB_Sync_InitErrorMetrics(t *testing.T) {
 	defer func() {
 		_ = db.Close(context.Background())
 	}()
+
+	if err := os.Mkdir(dbPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
 
 	baselineErrors := testutil.ToFloat64(syncErrorNCounterVec.WithLabelValues(db.Path()))
 
@@ -3745,7 +4212,9 @@ func TestApplySyncResult(t *testing.T) {
 		db.maxLTXFileInfos.Lock()
 		got := db.maxLTXFileInfos.m[0]
 		db.maxLTXFileInfos.Unlock()
-		if got != info {
+		// recordMaxLTXFile copies the info defensively, so compare by value
+		// rather than pointer identity.
+		if got == nil || *got != *info {
 			t.Fatalf("l0FileInfo=%v, want %v", got, info)
 		}
 	})
@@ -3790,7 +4259,18 @@ func TestVerifyAndSync_DelaysStateMutationUntilApply(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// The first sync above is the base (a snapshotting write): it doesn't
+	// populate maxLTXFileInfos[0], since snapshotting writes are recorded at
+	// the snapshot level, not L0. A genuine increment is needed so the L0
+	// cache this test inspects below is populated.
 	if _, err := sqldb.Exec(`INSERT INTO t VALUES (2, 'after')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := sqldb.Exec(`INSERT INTO t VALUES (3, 'after2')`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -3877,76 +4357,30 @@ func TestVerifyAndSync_DelaysStateMutationUntilApply(t *testing.T) {
 	}
 }
 
-func TestVerifyAndSync_DelaysExpectedTruncationStateMutationUntilApply(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "db")
-
-	db := NewDB(dbPath)
-	db.MonitorInterval = 0
-	db.CheckpointInterval = 0
-	db.Replica = NewReplica(db)
-	db.Replica.Client = &testReplicaClient{dir: t.TempDir()}
-	db.Replica.MonitorEnabled = false
-
-	if err := db.Open(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		_ = db.Close(context.Background())
-	}()
-
-	sqldb, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sqldb.Close()
-
-	if _, err := sqldb.Exec(`PRAGMA journal_mode = wal;`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := sqldb.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, data TEXT)`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := sqldb.Exec(`INSERT INTO t VALUES (1, 'before')`); err != nil {
-		t.Fatal(err)
-	}
-
-	ctx := context.Background()
+func TestVerifyAndSync_TruncationWithoutNewWritesTakesSnapshot(t *testing.T) {
+	db, sqldb := newWALResetTestDB(t)
+	ctx := t.Context()
+	insertWALResetRows(t, sqldb, 80)
 	if err := db.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
-
-	db.mu.Lock()
-	defer db.mu.Unlock()
-
-	if !db.syncState.syncedToWALEnd {
-		t.Fatal("syncedToWALEnd=false, want true after sync")
-	}
-	oldSyncedToWALEnd := db.syncState.syncedToWALEnd
-
-	if err := os.Truncate(db.WALPath(), WALHeaderSize); err != nil {
+	if err := db.releaseReadLock(); err != nil {
 		t.Fatal(err)
 	}
-
-	result, err := db.verifyAndSync(ctx, false, &db.syncState)
-	if err != nil {
+	if _, err := sqldb.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
 		t.Fatal(err)
 	}
-	if result.synced {
-		t.Fatal("verifyAndSync reported a sync, want no sync after truncation without new writes")
+	if err := db.acquireReadLock(ctx); err != nil {
+		t.Fatal(err)
 	}
-	if result.syncedToWALEnd {
-		t.Fatal("result.syncedToWALEnd=true, want false")
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
 	}
-	if db.syncState.syncedToWALEnd != oldSyncedToWALEnd {
-		t.Fatalf("syncedToWALEnd mutated early: got %t, want %t", db.syncState.syncedToWALEnd, oldSyncedToWALEnd)
+	pages, commit := walResetLTXPageCount(t, db)
+	if pages != int(commit) {
+		t.Fatalf("encoded pages=%d, want %d", pages, commit)
 	}
-
-	db.applySyncResult(&db.syncState, result)
-
-	if db.syncState.syncedToWALEnd {
-		t.Fatal("syncedToWALEnd=true after apply, want false")
-	}
+	assertWALResetRestore(t, db, 80)
 }
 
 func TestApplySyncExecutor_PreservesInvalidatedPosCache(t *testing.T) {
@@ -4344,7 +4778,7 @@ func TestSyncRestoreIntegrity(t *testing.T) {
 		iterations: 20,
 		insertRows: func(t *testing.T, ctx context.Context, sqldb *sql.DB, i int) {
 			t.Helper()
-			for j := 0; j < 10; j++ {
+			for j := range 10 {
 				uid := fmt.Sprintf("uid-%d-%d", i, j)
 				_, err := sqldb.ExecContext(ctx,
 					`INSERT INTO data (_uid, _resource_version, _updated_at, name, data_json, is_active)
@@ -4375,7 +4809,7 @@ func TestSyncRestoreIntegrity_WithCheckpoints(t *testing.T) {
 		iterations: 30,
 		insertRows: func(t *testing.T, ctx context.Context, sqldb *sql.DB, i int) {
 			t.Helper()
-			for j := 0; j < 20; j++ {
+			for j := range 20 {
 				_, err := sqldb.ExecContext(ctx,
 					`INSERT INTO t (val, extra) VALUES (?, ?)`,
 					fmt.Sprintf("val-%d-%d", i, j),
@@ -4518,9 +4952,7 @@ func TestDB_SnapshotReaderConsistentDuringConcurrentCheckpoints(t *testing.T) {
 	errCh := make(chan error, 2)
 	var wg sync.WaitGroup
 
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for v := int64(1); ; v++ {
 			select {
 			case <-stop:
@@ -4540,11 +4972,9 @@ func TestDB_SnapshotReaderConsistentDuringConcurrentCheckpoints(t *testing.T) {
 				return
 			}
 		}
-	}()
+	})
 
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for {
 			select {
 			case <-stop:
@@ -4562,7 +4992,7 @@ func TestDB_SnapshotReaderConsistentDuringConcurrentCheckpoints(t *testing.T) {
 				time.Sleep(time.Millisecond)
 			}
 		}
-	}()
+	})
 
 	var loMatchN, hiMatchN int
 	for i := range 15 {
@@ -4752,7 +5182,7 @@ func TestDB_ReadLockSurvivesContextCancel(t *testing.T) {
 		}
 
 		ctx, cancel := context.WithCancel(context.Background())
-		if _, err := db.execCheckpoint(ctx, CheckpointModePassive); err != nil {
+		if _, _, err := db.execCheckpoint(ctx, CheckpointModePassive); err != nil {
 			t.Fatal(err)
 		}
 		cancel()
@@ -4969,9 +5399,7 @@ func TestDB_ConcurrentMetricOwners(t *testing.T) {
 	})
 	var wg sync.WaitGroup
 	for range 20 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range 20 {
 				db := NewDB(path)
 				db.syncNCounter.Inc()
@@ -4979,7 +5407,7 @@ func TestDB_ConcurrentMetricOwners(t *testing.T) {
 					t.Error(err)
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	if got := gatherDBSeries(t, path); len(got) == 0 {
@@ -5189,5 +5617,2005 @@ func TestDB_CheckpointPassive_CachesLastLTXPage(t *testing.T) {
 			}
 			assertCached()
 		})
+	}
+}
+
+func TestDB_WALIndexMaxFrame(t *testing.T) {
+	for _, name := range []string{"committed", "canceled", "closed", "no WAL", "generation changed", "missing WAL", "busy"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			path := filepath.Join(t.TempDir(), "db")
+			sqldb, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := sqldb.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
+			db := &DB{db: sqldb, path: path}
+			if name == "no WAL" {
+				if _, err := db.walIndexMaxFrame(ctx, 0, 0); err == nil {
+					t.Fatal("expected unavailable boundary error")
+				}
+				return
+			}
+			if _, err := sqldb.ExecContext(ctx, `PRAGMA journal_mode=WAL; CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1)`); err != nil {
+				t.Fatal(err)
+			}
+			hdr, err := readWALHeader(path + "-wal")
+			if err != nil {
+				t.Fatal(err)
+			}
+			salt1, salt2 := binary.BigEndian.Uint32(hdr[16:]), binary.BigEndian.Uint32(hdr[20:])
+			switch name {
+			case "canceled":
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+			case "closed":
+				if err := sqldb.Close(); err != nil {
+					t.Fatal(err)
+				}
+			case "generation changed":
+				salt1++
+			case "missing WAL":
+				db.path = filepath.Join(t.TempDir(), "missing")
+			case "busy":
+				conn, err := sqldb.Conn(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var busy, frames, backfill int
+				queryErr := sqldb.QueryRowContext(ctx, `PRAGMA main.wal_checkpoint(NOOP)`).Scan(&busy, &frames, &backfill)
+				if err := errors.Join(queryErr, conn.Close()); err != nil {
+					t.Fatal(err)
+				}
+				tx, err := sqldb.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() {
+					if err := tx.Rollback(); err != nil {
+						t.Error(err)
+					}
+				}()
+				if _, err := tx.ExecContext(ctx, `INSERT INTO t VALUES (2)`); err != nil {
+					t.Fatal(err)
+				}
+				headerPath := filepath.Join(t.TempDir(), "header")
+				cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestDB_WriterKilledBeforeWALIndexUpdate$", "--", "save", path+"-shm", headerPath)
+				if output, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("save SHM: %v\n%s", err, output)
+				}
+				defer func() {
+					cmd := exec.CommandContext(context.Background(), os.Args[0], "-test.run=^TestDB_WriterKilledBeforeWALIndexUpdate$", "--", "restore", path+"-shm", headerPath)
+					if output, err := cmd.CombinedOutput(); err != nil {
+						t.Errorf("restore SHM: %v\n%s", err, output)
+					}
+				}()
+				invalidPath := filepath.Join(t.TempDir(), "invalid")
+				if err := os.WriteFile(invalidPath, make([]byte, 96), 0600); err != nil {
+					t.Fatal(err)
+				}
+				cmd = exec.CommandContext(ctx, os.Args[0], "-test.run=^TestDB_WriterKilledBeforeWALIndexUpdate$", "--", "restore", path+"-shm", invalidPath)
+				if output, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("invalidate SHM: %v\n%s", err, output)
+				}
+			}
+			n, err := db.walIndexMaxFrame(ctx, salt1, salt2)
+			if name == "committed" {
+				if err != nil || n != 3 {
+					t.Fatalf("frames=%d, error=%v; want 3, nil", n, err)
+				}
+			} else if err == nil {
+				t.Fatal("expected boundary error")
+			}
+			if name == "busy" && !isSQLiteBusyError(err) {
+				t.Fatalf("got %v, want recognizable SQLITE_BUSY", err)
+			}
+			if name == "canceled" && !errors.Is(err, context.Canceled) {
+				t.Fatalf("got %v, want context.Canceled", err)
+			}
+			if name == "missing WAL" && !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("got %v, want os.ErrNotExist", err)
+			}
+		})
+	}
+}
+
+type retentionTestClient struct {
+	sync.Mutex
+	*testReplicaClient
+	l1MaxTXID     ltx.TXID
+	listCounts    [2]int
+	iteratorErr   error
+	failedLevel   int
+	createdAt     time.Time
+	deleteErr     error
+	deleted       []*ltx.FileInfo
+	listStarted   chan struct{}
+	listResume    <-chan struct{}
+	useFiles      bool
+	omitCreatedAt bool
+	nextErr       error
+}
+
+func (c *retentionTestClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+	c.Lock()
+	defer c.Unlock()
+	if c.useFiles {
+		return c.testReplicaClient.LTXFiles(ctx, level, seek, useMetadata)
+	}
+	c.listCounts[level]++
+	if level == 0 && c.listStarted != nil {
+		c.listStarted <- struct{}{}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-c.listResume:
+		}
+	}
+	var files []*ltx.FileInfo
+	if level == 1 {
+		if c.l1MaxTXID != 0 {
+			files = []*ltx.FileInfo{{Level: 1, MinTXID: 1, MaxTXID: c.l1MaxTXID}}
+		}
+	} else {
+		for txid := ltx.TXID(2); txid <= 3; txid++ {
+			files = append(files, &ltx.FileInfo{
+				Level: 0, MinTXID: txid, MaxTXID: txid,
+				CreatedAt: c.createdAt,
+			})
+		}
+	}
+	for _, info := range files {
+		if info.CreatedAt.IsZero() && !c.omitCreatedAt {
+			info.CreatedAt = time.Now().Add(-2 * time.Hour)
+		}
+	}
+	itr := ltx.NewFileInfoSliceIterator(files)
+	if (c.iteratorErr != nil || c.nextErr != nil) && level == c.failedLevel {
+		return &retentionErrorIterator{FileIterator: itr, err: c.nextErr, closeErr: c.iteratorErr}, nil
+	}
+	return itr, nil
+}
+
+func (c *retentionTestClient) DeleteLTXFiles(ctx context.Context, files []*ltx.FileInfo) error {
+	c.Lock()
+	defer c.Unlock()
+	if c.deleteErr != nil {
+		return c.deleteErr
+	}
+	if c.useFiles {
+		return c.testReplicaClient.DeleteLTXFiles(ctx, files)
+	}
+	c.deleted = append(c.deleted, files...)
+	return nil
+}
+
+type retentionErrorIterator struct {
+	ltx.FileIterator
+	err      error
+	closeErr error
+}
+
+func (itr *retentionErrorIterator) Close() error {
+	return errors.Join(itr.FileIterator.Close(), itr.closeErr)
+}
+func (itr *retentionErrorIterator) Err() error { return itr.err }
+
+func TestDB_EnforceL0RetentionByTime_CachedL1(t *testing.T) {
+	for _, maxTXID := range []ltx.TXID{0, 1} {
+		t.Run(maxTXID.String(), func(t *testing.T) {
+			db := NewDB(filepath.Join(t.TempDir(), "db"))
+			db.L0Retention = time.Hour
+			client := &retentionTestClient{testReplicaClient: &testReplicaClient{}, l1MaxTXID: maxTXID}
+			db.Replica = NewReplicaWithClient(db, client)
+			for range 2 {
+				if err := db.EnforceL0RetentionByTime(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			wantL0Lists := 2
+			if maxTXID == 0 {
+				wantL0Lists = 0
+			}
+			if client.listCounts != [2]int{wantL0Lists, 1} {
+				t.Fatalf("LIST counts=%v, want [%d 1]", client.listCounts, wantL0Lists)
+			}
+			if len(client.deleted) != 0 {
+				t.Fatal("deleted L0 files before compaction")
+			}
+
+			db.compactor.CacheSetter(1, &ltx.FileInfo{Level: 1, MinTXID: 1, MaxTXID: 3})
+			if err := db.EnforceL0RetentionByTime(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if client.listCounts != [2]int{wantL0Lists + 1, 1} {
+				t.Fatalf("LIST counts after compaction=%v, want [%d 1]", client.listCounts, wantL0Lists+1)
+			}
+			if len(client.deleted) != 1 || client.deleted[0].MaxTXID != 2 {
+				t.Fatalf("deleted=%v, want only TXID 2, preserving newest L0", client.deleted)
+			}
+		})
+	}
+}
+
+func TestDB_EnforceL0RetentionByTime_IteratorError(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		level int
+		close bool
+	}{{"L0Close", 0, true}, {"L1Close", 1, true}, {"L0Next", 0, false}, {"L1Next", 1, false}} {
+		level := tt.level
+		t.Run(tt.name, func(t *testing.T) {
+			db := NewDB(filepath.Join(t.TempDir(), "db"))
+			db.L0Retention = time.Hour
+			failure := errors.New("listing failed")
+			client := &retentionTestClient{
+				testReplicaClient: &testReplicaClient{}, l1MaxTXID: 3,
+				failedLevel: level,
+			}
+			if tt.close {
+				client.iteratorErr = failure
+			} else {
+				client.nextErr = failure
+			}
+			db.Replica = NewReplicaWithClient(db, client)
+			if err := db.EnforceL0RetentionByTime(t.Context()); !errors.Is(err, failure) {
+				t.Fatalf("error=%v, want %v", err, failure)
+			}
+			if len(client.deleted) != 0 {
+				t.Fatal("deleted files after failed listing")
+			}
+			client.iteratorErr, client.nextErr = nil, nil
+			if err := db.EnforceL0RetentionByTime(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if client.listCounts[level] != 2 {
+				t.Fatalf("failed L%d listing was not retried: counts=%v", level, client.listCounts)
+			}
+			if len(client.deleted) != 1 || client.deleted[0].MaxTXID != 2 {
+				t.Fatalf("deleted=%v, want only TXID 2 after retry", client.deleted)
+			}
+			l1Lists := client.listCounts[1]
+			if err := db.EnforceL0RetentionByTime(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if client.listCounts[1] != l1Lists {
+				t.Fatal("successful L1 retry was not cached")
+			}
+		})
+	}
+}
+
+func testL0RetentionMonitor(t *testing.T, run func(*testing.T, *DB, *retentionTestClient, func(time.Duration))) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		db := NewDB(filepath.Join(t.TempDir(), "db"))
+		db.opened = true
+		client := &retentionTestClient{testReplicaClient: &testReplicaClient{}, l1MaxTXID: 1}
+		db.Replica = NewReplicaWithClient(db, client)
+		store := NewStore([]*DB{db}, nil)
+		store.L0RetentionCheckInterval = 15 * time.Second
+		db.L0Retention = time.Hour
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go store.monitorL0Retention(ctx)
+		synctest.Wait()
+		advance := func(d time.Duration) {
+			client.Lock()
+			timer := time.NewTimer(d)
+			client.Unlock()
+			<-timer.C
+			synctest.Wait()
+		}
+		run(t, db, client, advance)
+	})
+}
+
+func TestStore_L0RetentionMonitor_IdleBound(t *testing.T) {
+	for _, recent := range []bool{false, true} {
+		t.Run(fmt.Sprintf("Recent=%t", recent), func(t *testing.T) {
+			testL0RetentionMonitor(t, func(t *testing.T, db *DB, client *retentionTestClient, advance func(time.Duration)) {
+				if recent {
+					client.createdAt = time.Now()
+				}
+				advance(15 * time.Second)
+				if client.listCounts != [2]int{1, 1} {
+					t.Fatalf("initial LIST counts=%v, want [1 1]", client.listCounts)
+				}
+				advance(5*time.Minute - 15*time.Second)
+				if client.listCounts[0] != 1 {
+					t.Fatalf("idle LIST count=%d, want 1", client.listCounts[0])
+				}
+				advance(15 * time.Second)
+				if client.listCounts != [2]int{2, 1} {
+					t.Fatalf("bounded retry LIST counts=%v, want [2 1]", client.listCounts)
+				}
+			})
+		})
+	}
+}
+
+func TestStore_L0RetentionMonitor_Expiry(t *testing.T) {
+	testL0RetentionMonitor(t, func(t *testing.T, db *DB, client *retentionTestClient, advance func(time.Duration)) {
+		client.l1MaxTXID = 3
+		client.createdAt = time.Now().Add(-time.Hour + 45*time.Second)
+		advance(30 * time.Second)
+		if client.listCounts[0] != 1 || len(client.deleted) != 0 {
+			t.Fatalf("before expiry: LISTs=%v deleted=%v", client.listCounts, client.deleted)
+		}
+		advance(15 * time.Second)
+		if client.listCounts[0] != 2 || len(client.deleted) != 1 || client.deleted[0].MaxTXID != 2 {
+			t.Fatalf("at expiry: LISTs=%v deleted=%v, want second scan deleting only TXID 2", client.listCounts, client.deleted)
+		}
+		advance(15 * time.Second)
+		if client.listCounts[0] != 2 {
+			t.Fatal("monitor did not resume idle delay after cleanup")
+		}
+	})
+}
+
+func TestStore_L0RetentionMonitor_ExplicitSweep(t *testing.T) {
+	testL0RetentionMonitor(t, func(t *testing.T, db *DB, client *retentionTestClient, advance func(time.Duration)) {
+		advance(15 * time.Second)
+		db.compactor.CacheSetter(1, &ltx.FileInfo{Level: 1, MinTXID: 1, MaxTXID: 3})
+		if err := db.EnforceL0RetentionByTime(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if client.listCounts[0] != 2 || len(client.deleted) != 1 {
+			t.Fatalf("explicit sweep did not bypass delay: LISTs=%v deleted=%v", client.listCounts, client.deleted)
+		}
+		advance(15 * time.Second)
+		if client.listCounts[0] != 2 {
+			t.Fatal("monitor ignored the successful explicit sweep")
+		}
+	})
+}
+
+func TestStore_L0RetentionMonitor_RetryFailure(t *testing.T) {
+	for _, operation := range []string{"list", "delete"} {
+		t.Run(operation, func(t *testing.T) {
+			testL0RetentionMonitor(t, func(t *testing.T, db *DB, client *retentionTestClient, advance func(time.Duration)) {
+				advance(15 * time.Second)
+				db.compactor.CacheSetter(1, &ltx.FileInfo{Level: 1, MinTXID: 1, MaxTXID: 3})
+				failure := errors.New("retention failed")
+				if operation == "list" {
+					client.iteratorErr = failure
+				} else {
+					client.deleteErr = failure
+				}
+				if err := db.EnforceL0RetentionByTime(t.Context()); !errors.Is(err, failure) {
+					t.Fatalf("error=%v, want %v", err, failure)
+				}
+				client.iteratorErr, client.deleteErr = nil, nil
+				advance(15 * time.Second)
+				if client.listCounts[0] != 3 || len(client.deleted) != 1 {
+					t.Fatalf("failure not retried on next tick: LISTs=%v deleted=%v", client.listCounts, client.deleted)
+				}
+			})
+		})
+	}
+}
+
+func TestStore_L0RetentionMonitor_Reset(t *testing.T) {
+	testL0RetentionMonitor(t, func(t *testing.T, db *DB, client *retentionTestClient, advance func(time.Duration)) {
+		advance(30 * time.Second)
+		if client.listCounts != [2]int{1, 1} {
+			t.Fatalf("idle counts=%v, want [1 1]", client.listCounts)
+		}
+		if err := db.ResetLocalState(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		advance(15 * time.Second)
+		if client.listCounts != [2]int{2, 2} {
+			t.Fatalf("LIST counts after reset=%v, want [2 2]", client.listCounts)
+		}
+	})
+}
+
+func TestDB_EnforceL0RetentionByTime_Cancellation(t *testing.T) {
+	for _, operation := range []string{"sweep", "reset"} {
+		t.Run(operation, func(t *testing.T) {
+			db := NewDB(filepath.Join(t.TempDir(), "db"))
+			resume := make(chan struct{})
+			client := &retentionTestClient{testReplicaClient: &testReplicaClient{}, l1MaxTXID: 1, listStarted: make(chan struct{}, 2), listResume: resume}
+			db.Replica = NewReplicaWithClient(db, client)
+			first := make(chan error, 1)
+			go func() { first <- db.EnforceL0RetentionByTime(t.Context()) }()
+			<-client.listStarted
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			go func() {
+				if operation == "reset" {
+					done <- db.ResetLocalState(ctx)
+				} else {
+					done <- db.EnforceL0RetentionByTime(ctx)
+				}
+			}()
+			cancel()
+			returned := false
+			select {
+			case err := <-done:
+				returned = true
+				if !errors.Is(err, context.Canceled) {
+					t.Errorf("canceled %s returned %v", operation, err)
+				}
+			case <-time.After(time.Second):
+				t.Errorf("canceled %s blocked behind active retention", operation)
+			}
+			close(resume)
+			if err := <-first; err != nil {
+				t.Error(err)
+			}
+			if !returned {
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Errorf("canceled %s returned %v after releasing retention", operation, err)
+				}
+			}
+			if client.listCounts != [2]int{1, 1} {
+				t.Fatalf("canceled operation changed retention state: counts=%v", client.listCounts)
+			}
+		})
+	}
+}
+
+func TestStore_L0RetentionMonitor_LocalError(t *testing.T) {
+	for _, operation := range []string{"stat", "remove"} {
+		t.Run(operation, func(t *testing.T) {
+			testL0RetentionMonitor(t, func(t *testing.T, db *DB, client *retentionTestClient, advance func(time.Duration)) {
+				advance(15 * time.Second)
+				db.compactor.CacheSetter(1, &ltx.FileInfo{Level: 1, MinTXID: 1, MaxTXID: 3})
+				localPath := db.LTXPath(0, 2, 2)
+				metaPath := db.metaPath
+				if operation == "stat" {
+					client.omitCreatedAt = true
+					db.metaPath += "\x00"
+				} else {
+					if err := os.MkdirAll(localPath, 0700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(localPath, "blocked"), []byte("blocked"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := db.EnforceL0RetentionByTime(t.Context()); err == nil {
+					t.Fatal("local error was not returned")
+				}
+				if len(client.deleted) != 0 {
+					t.Fatal("remote files removed before local cleanup succeeded")
+				}
+				if operation == "stat" {
+					db.metaPath = metaPath
+				} else if err := os.Rename(localPath, localPath+".blocked"); err != nil {
+					t.Fatal(err)
+				}
+				advance(15 * time.Second)
+				if client.listCounts[0] != 3 || len(client.deleted) != 1 || client.deleted[0].MaxTXID != 2 {
+					t.Fatalf("local failure was not retried: counts=%v deleted=%v", client.listCounts, client.deleted)
+				}
+				advance(15 * time.Second)
+				if client.listCounts[0] != 3 {
+					t.Fatal("successful retry did not resume idle delay")
+				}
+			})
+		})
+	}
+}
+
+func TestDB_Compact_ReturnsL0RetentionError(t *testing.T) {
+	ctx := t.Context()
+	db := NewDB(filepath.Join(t.TempDir(), "db"))
+	db.MonitorInterval = 0
+	db.L0Retention = time.Nanosecond
+	failure := errors.New("remote deletion failed")
+	client := &retentionTestClient{testReplicaClient: &testReplicaClient{dir: t.TempDir()}, useFiles: true, deleteErr: failure}
+	db.Replica = NewReplicaWithClient(db, client)
+	db.Replica.MonitorEnabled = false
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	sqldb, err := sql.Open("sqlite", db.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := sqldb.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if _, err := sqldb.Exec(`CREATE TABLE t (id INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		if _, err := sqldb.Exec(`INSERT INTO t VALUES (?)`, i); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Replica.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Compact(ctx, 1); !errors.Is(err, failure) {
+		t.Fatalf("compaction error=%v, want %v", err, failure)
+	}
+}
+
+func TestDB_SyncExternalWALResetTakesBoundarySnapshot(t *testing.T) {
+	for _, mode := range []string{CheckpointModeTruncate, CheckpointModeRestart} {
+		t.Run(mode, func(t *testing.T) {
+			db, sqldb := newWALResetTestDB(t)
+			ctx := t.Context()
+			insertWALResetRows(t, sqldb, 80)
+			if err := db.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if !db.syncState.syncedToWALEnd {
+				t.Fatal("initial sync did not reach WAL end")
+			}
+			if err := db.releaseReadLock(); err != nil {
+				t.Fatal(err)
+			}
+			insertWALResetRows(t, sqldb, 121)
+			var busy, log, checkpointed int
+			if err := sqldb.QueryRow(`PRAGMA wal_checkpoint(`+mode+`)`).Scan(&busy, &log, &checkpointed); err != nil {
+				t.Fatal(err)
+			}
+			if busy != 0 || log != checkpointed {
+				t.Fatalf("checkpoint: %d,%d,%d", busy, log, checkpointed)
+			}
+			if _, err := sqldb.Exec(`INSERT INTO heartbeat VALUES (1)`); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.acquireReadLock(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			assertWALResetRestore(t, db, 201)
+			pages, commit := walResetLTXPageCount(t, db)
+			if pages != int(commit) {
+				t.Fatalf("encoded pages=%d, want full database=%d", pages, commit)
+			}
+		})
+	}
+}
+
+func newWALResetTestDB(t *testing.T) (*DB, *sql.DB) {
+	t.Helper()
+	db := NewDB(filepath.Join(t.TempDir(), "db"))
+	db.MonitorInterval = 0
+	db.CheckpointInterval = 0
+	db.MinCheckpointPageN = 100000
+	db.TruncatePageN = 1000000
+	db.Replica = NewReplica(db)
+	db.Replica.Client = &testReplicaClient{dir: t.TempDir()}
+	db.Replica.MonitorEnabled = false
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	sqldb, err := sql.Open("sqlite", db.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqldb.SetMaxOpenConns(1)
+	t.Cleanup(func() {
+		if err := sqldb.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := sqldb.Exec(`PRAGMA journal_mode=wal; PRAGMA wal_autocheckpoint=0; CREATE TABLE data (id INTEGER PRIMARY KEY, value BLOB); CREATE TABLE heartbeat (value INTEGER);`); err != nil {
+		t.Fatal(err)
+	}
+	return db, sqldb
+}
+
+func insertWALResetRows(t *testing.T, sqldb *sql.DB, n int) {
+	t.Helper()
+	for range n {
+		if _, err := sqldb.Exec(`INSERT INTO data(value) VALUES (zeroblob(3500))`); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func walResetLTXPageCount(t *testing.T, db *DB) (int, uint32) {
+	t.Helper()
+	pos, err := db.Pos()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(db.LTXPath(0, pos.TXID, pos.TXID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := f.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	dec := ltx.NewDecoder(f)
+	if err := dec.DecodeHeader(); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, dec.Header().PageSize)
+	n := 0
+	for {
+		var hdr ltx.PageHeader
+		if err := dec.DecodePage(&hdr, buf); err == io.EOF {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		n++
+	}
+	if err := dec.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return n, dec.Header().Commit
+}
+
+func assertWALResetRestore(t *testing.T, db *DB, want int) *sql.DB {
+	t.Helper()
+	ctx := t.Context()
+	if err := db.Replica.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "restored.db")
+	restored := NewDB(path)
+	restored.Replica = NewReplica(restored)
+	restored.Replica.Client = db.Replica.Client
+	if err := restored.Replica.Restore(ctx, RestoreOptions{OutputPath: path}); err != nil {
+		t.Fatal(err)
+	}
+	sqldb, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := sqldb.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	var integrity string
+	if err := sqldb.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil {
+		t.Fatal(err)
+	}
+	if integrity != "ok" {
+		t.Fatalf("integrity_check=%s", integrity)
+	}
+	var got int
+	if err := sqldb.QueryRow(`SELECT count(*) FROM data`).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("restored row count=%d, want %d", got, want)
+	}
+	var wantHeartbeat int
+	if err := db.db.QueryRow(`SELECT count(*) FROM heartbeat`).Scan(&wantHeartbeat); err != nil {
+		t.Fatal(err)
+	}
+	if err := sqldb.QueryRow(`SELECT count(*) FROM heartbeat`).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != wantHeartbeat {
+		t.Fatalf("restored heartbeat count=%d, want %d", got, wantHeartbeat)
+	}
+	return sqldb
+}
+
+func TestDB_PassiveCheckpointSealedWALStaysIncremental(t *testing.T) {
+	db, sqldb := newWALResetTestDB(t)
+	insertWALResetRows(t, sqldb, 100)
+	ctx := t.Context()
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	insertWALResetRows(t, sqldb, 1)
+	before, err := readWALHeader(db.WALPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Checkpoint(ctx, CheckpointModePassive); err != nil {
+		t.Fatal(err)
+	}
+	after, err := readWALHeader(db.WALPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(before[16:24], after[16:24]) {
+		t.Fatal("PASSIVE checkpoint did not restart WAL")
+	}
+	pages, commit := walResetLTXPageCount(t, db)
+	if pages >= int(commit) {
+		t.Fatalf("encoded pages=%d, want fewer than full database=%d", pages, commit)
+	}
+	assertWALResetRestore(t, db, 101)
+}
+
+func TestVerifyAndSync_DelaysResetSnapshotStateMutationUntilApply(t *testing.T) {
+	for _, failure := range []string{"none", "open", "write", "sync", "close", "cancel"} {
+		t.Run(failure, func(t *testing.T) {
+			db, sqldb := newWALResetTestDB(t)
+			ctx := t.Context()
+			insertWALResetRows(t, sqldb, 80)
+			if err := db.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.releaseReadLock(); err != nil {
+				t.Fatal(err)
+			}
+			insertWALResetRows(t, sqldb, 121)
+			if _, err := sqldb.Exec(`PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO heartbeat VALUES (1)`); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.acquireReadLock(ctx); err != nil {
+				t.Fatal(err)
+			}
+			db.syncState.truncatePassiveFailed = true
+			exec, err := db.newSyncExecutor(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldState, oldPos, oldL0 := exec.state, exec.pos, db.maxLTXFileInfos.m[0]
+			injected := errors.New("snapshot staging failure")
+			var wantErr error
+			switch failure {
+			case "open":
+				wantErr = injected
+				db.openLTXFile = func(string, int, os.FileMode) (ltxStagingFile, error) { return nil, injected }
+			case "write", "sync", "close":
+				wantErr = syscall.ENOSPC
+				db.openLTXFile = func(string, int, os.FileMode) (ltxStagingFile, error) {
+					return &enospcLTXStagingFile{failOp: failure}, nil
+				}
+			case "cancel":
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				defer cancel()
+				wantErr = context.Canceled
+				db.openLTXFile = func(name string, flag int, perm os.FileMode) (ltxStagingFile, error) {
+					cancel()
+					return defaultOpenLTXFile(name, flag, perm)
+				}
+			}
+			result, err := db.verifyAndSyncWithExecutor(ctx, false, exec, 0)
+			db.openLTXFile = defaultOpenLTXFile
+			if wantErr != nil {
+				if !errors.Is(err, wantErr) {
+					t.Fatalf("error=%v, want %v", err, wantErr)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if exec.state != oldState || exec.pos != oldPos || db.syncState != oldState || *db.pos.value != oldPos || db.maxLTXFileInfos.m[0] != oldL0 {
+				t.Fatal("reset snapshot mutated state before apply")
+			}
+			if wantErr != nil {
+				return
+			}
+			if result.pos == nil || result.pos.TXID != oldPos.TXID+1 {
+				t.Fatalf("result position=%v", result.pos)
+			}
+			exec.applySyncResult(result)
+			db.applySyncExecutor(exec, false)
+			if db.syncState.truncatePassiveFailed {
+				t.Fatal("reset state was not applied")
+			}
+			pages, commit := walResetLTXPageCount(t, db)
+			if pages != int(commit) {
+				t.Fatalf("encoded pages=%d, want %d", pages, commit)
+			}
+			assertWALResetRestore(t, db, 201)
+		})
+	}
+}
+
+func TestDB_VerifyWALResetProof(t *testing.T) {
+	for _, name := range []string{"sealed", "missing", "position", "offset", "salt", "later-generation", "overwritten-frame"} {
+		t.Run(name, func(t *testing.T) {
+			db, sqldb := newWALResetTestDB(t)
+			ctx := t.Context()
+			insertWALResetRows(t, sqldb, 80)
+			if err := db.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			exec, err := db.newSyncExecutor(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tx, err := db.db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := rollback(tx); err != nil {
+					t.Error(err)
+				}
+			}()
+			if _, err := tx.Exec(`INSERT INTO _litestream_lock (id) VALUES (1)`); err != nil {
+				t.Fatal(err)
+			}
+			result, err := db.verifyAndSyncWithExecutor(ctx, true, exec, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			exec.applySyncResult(result)
+			sealed, err := db.verifyWithExecutor(ctx, exec, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sealed.snapshotting {
+				t.Fatal("sealed WAL requires snapshot")
+			}
+			proof := &walResetProof{pos: exec.pos, offset: sealed.offset, salt1: sealed.salt1, salt2: sealed.salt2}
+			if _, _, err := db.execCheckpoint(ctx, CheckpointModePassive); err != nil {
+				t.Fatal(err)
+			}
+			if err := rollback(tx); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := sqldb.Exec(`INSERT INTO heartbeat VALUES (1)`); err != nil {
+				t.Fatal(err)
+			}
+			switch name {
+			case "missing":
+				proof = nil
+			case "position":
+				proof.pos.TXID++
+			case "offset":
+				proof.offset += int64(db.pageSize + WALFrameHeaderSize)
+			case "salt":
+				proof.salt2++
+			case "overwritten-frame":
+				tx, err := sqldb.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() {
+					if err := rollback(tx); err != nil {
+						t.Error(err)
+					}
+				}()
+				for n := int64(0); n < sealed.offset/int64(db.pageSize); n++ {
+					if _, err := tx.Exec(`INSERT INTO heartbeat VALUES (zeroblob(3500))`); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := tx.Commit(); err != nil {
+					t.Fatal(err)
+				}
+			case "later-generation":
+				if err := db.releaseReadLock(); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := sqldb.Exec(`PRAGMA wal_checkpoint(RESTART); INSERT INTO heartbeat VALUES (2)`); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.acquireReadLock(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			info, err := db.verifyWithExecutor(ctx, exec, proof)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !info.resetWAL {
+				t.Fatal("WAL did not reset")
+			}
+			if want := name != "sealed"; info.snapshotting != want {
+				t.Fatalf("snapshotting=%t, want %t", info.snapshotting, want)
+			}
+		})
+	}
+}
+
+func TestDB_PassiveCheckpointProofWithPinnedGeneration(t *testing.T) {
+	for _, mode := range []string{CheckpointModeTruncate, CheckpointModeRestart} {
+		t.Run(mode, func(t *testing.T) {
+			db, sqldb := newWALResetTestDB(t)
+			ctx := t.Context()
+			insertWALResetRows(t, sqldb, 80)
+			if err := db.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			reader, err := db.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := rollback(reader); err != nil {
+					t.Error(err)
+				}
+			}()
+			var count int
+			if err := reader.QueryRow(`SELECT count(*) FROM data`).Scan(&count); err != nil {
+				t.Fatal(err)
+			}
+			exec, err := db.newSyncExecutor(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			barrier, err := db.db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := rollback(barrier); err != nil {
+					t.Error(err)
+				}
+			}()
+			if _, err := barrier.Exec(`INSERT INTO _litestream_lock (id) VALUES (1)`); err != nil {
+				t.Fatal(err)
+			}
+			result, err := db.verifyAndSyncWithExecutor(ctx, true, exec, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			exec.applySyncResult(result)
+			sealed, err := db.verifyWithExecutor(ctx, exec, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			proof := &walResetProof{pos: exec.pos, offset: sealed.offset, salt1: sealed.salt1, salt2: sealed.salt2}
+			if _, _, err := db.execCheckpoint(ctx, CheckpointModePassive); err != nil {
+				t.Fatal(err)
+			}
+			if err := rollback(barrier); err != nil {
+				t.Fatal(err)
+			}
+			insertWALResetRows(t, sqldb, 121)
+			header, err := readWALHeader(db.WALPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if binary.BigEndian.Uint32(header[16:]) != sealed.salt1 {
+				t.Fatal("reader did not pin source generation")
+			}
+			if err := rollback(reader); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.releaseReadLock(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := sqldb.Exec(`PRAGMA wal_checkpoint(` + mode + `); INSERT INTO heartbeat VALUES (1)`); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.acquireReadLock(ctx); err != nil {
+				t.Fatal(err)
+			}
+			result, err = db.verifyAndSyncWithProof(ctx, true, exec, 0, proof)
+			if err != nil {
+				t.Fatal(err)
+			}
+			exec.applySyncResult(result)
+			db.applySyncExecutor(exec, false)
+			assertWALResetRestore(t, db, 201)
+		})
+	}
+}
+
+func TestDB_ReadLockSurvivesCallerCancellation(t *testing.T) {
+	db, _ := newWALResetTestDB(t)
+	if err := db.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.releaseReadLock(); err != nil {
+		t.Fatal(err)
+	}
+	db.db.SetMaxOpenConns(1)
+	defer db.db.SetMaxOpenConns(0)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := db.acquireReadLock(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancelWait()
+	conn, err := db.db.Conn(waitCtx)
+	if conn != nil {
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("read transaction released its connection after caller cancellation: %v", err)
+	}
+}
+
+func TestDB_SyncReacquiresReadLockAfterCheckpointError(t *testing.T) {
+	db, sqldb := newWALResetTestDB(t)
+	insertWALResetRows(t, sqldb, 80)
+	if err := db.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqldb.Exec(`DROP TABLE _litestream_seq`); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := db.execCheckpoint(context.Background(), CheckpointModePassive); err == nil {
+		t.Fatal("expected checkpoint reacquire error with missing _litestream_seq")
+	}
+	if db.rtx != nil {
+		t.Fatal("failed checkpoint unexpectedly reacquired read lock")
+	}
+	if _, err := sqldb.Exec(`CREATE TABLE _litestream_seq (id INTEGER PRIMARY KEY, seq INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if db.rtx == nil {
+		t.Fatal("sync proceeded without reacquiring read lock")
+	}
+}
+
+func TestDB_WALResetSnapshotConsistentWithCompetingCheckpoint(t *testing.T) {
+	for _, name := range []string{"caller-canceled", "fully-checkpointed"} {
+		t.Run(name, func(t *testing.T) {
+			db, sqldb := newWALResetTestDB(t)
+			ctx := t.Context()
+			insertWALResetRows(t, sqldb, 80)
+			if err := db.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.releaseReadLock(); err != nil {
+				t.Fatal(err)
+			}
+			insertWALResetRows(t, sqldb, 121)
+			if _, err := sqldb.Exec(`PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO heartbeat VALUES (1)`); err != nil {
+				t.Fatal(err)
+			}
+			if name == "fully-checkpointed" {
+				if _, err := sqldb.Exec(`PRAGMA wal_checkpoint(PASSIVE)`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			readCtx, cancelRead := context.WithCancel(ctx)
+			defer cancelRead()
+			if err := db.acquireReadLock(readCtx); err != nil {
+				t.Fatal(err)
+			}
+			if name == "caller-canceled" {
+				cancelRead()
+			}
+			attempted := false
+			var checkpointBusy int
+			db.openLTXFile = func(name string, flag int, perm os.FileMode) (ltxStagingFile, error) {
+				attempted = true
+				tx, err := sqldb.Begin()
+				if err != nil {
+					return nil, err
+				}
+				if _, err := tx.Exec(`UPDATE data SET value='late' WHERE id=1; UPDATE heartbeat SET value=2`); err != nil {
+					rollbackErr := rollback(tx)
+					if !isSQLiteBusyError(err) {
+						return nil, errors.Join(err, rollbackErr)
+					}
+					if rollbackErr != nil {
+						return nil, rollbackErr
+					}
+				} else if err := tx.Commit(); err != nil {
+					return nil, err
+				}
+				var busy, log, checkpointed int
+				if err := sqldb.QueryRow(`PRAGMA wal_checkpoint(RESTART)`).Scan(&busy, &log, &checkpointed); err != nil {
+					return nil, err
+				}
+				checkpointBusy = busy
+				return defaultOpenLTXFile(name, flag, perm)
+			}
+			err := db.Sync(ctx)
+			db.openLTXFile = defaultOpenLTXFile
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !attempted {
+				t.Fatal("snapshot staging was not reached")
+			}
+			restored := assertWALResetRestore(t, db, 201)
+			var size, heartbeat int
+			if err := restored.QueryRow(`SELECT length(value) FROM data WHERE id=1`).Scan(&size); err != nil {
+				t.Fatal(err)
+			}
+			if err := restored.QueryRow(`SELECT value FROM heartbeat`).Scan(&heartbeat); err != nil {
+				t.Fatal(err)
+			}
+			if size != 3500 || heartbeat != 1 {
+				t.Fatalf("mixed snapshot: data size=%d, heartbeat=%d, checkpoint busy=%d", size, heartbeat, checkpointBusy)
+			}
+			if checkpointBusy != 1 {
+				t.Fatalf("competing checkpoint busy=%d, want 1", checkpointBusy)
+			}
+		})
+	}
+}
+
+func TestDB_WALResetAfterReopen(t *testing.T) {
+	for _, mode := range []string{CheckpointModeTruncate, CheckpointModeRestart} {
+		t.Run(mode, func(t *testing.T) {
+			db, sqldb := newWALResetTestDB(t)
+			ctx := t.Context()
+			insertWALResetRows(t, sqldb, 80)
+			if err := db.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			exec, err := db.newSyncExecutor(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			barrier, err := db.db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := rollback(barrier); err != nil {
+					t.Error(err)
+				}
+			}()
+			if _, err := barrier.Exec(`INSERT INTO _litestream_lock (id) VALUES (1)`); err != nil {
+				t.Fatal(err)
+			}
+			result, err := db.verifyAndSyncWithExecutor(ctx, true, exec, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			exec.applySyncResult(result)
+			sealed, err := db.verifyWithExecutor(ctx, exec, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sealed.snapshotting {
+				t.Fatal("source generation was not sealed")
+			}
+			if err := rollback(barrier); err != nil {
+				t.Fatal(err)
+			}
+			closeCtx, cancel := context.WithCancel(ctx)
+			cancel()
+			if err := db.Close(closeCtx); !errors.Is(err, context.Canceled) {
+				t.Fatalf("close error=%v, want cancellation", err)
+			}
+			insertWALResetRows(t, sqldb, 121)
+			if _, err := sqldb.Exec(`PRAGMA wal_checkpoint(` + mode + `); INSERT INTO heartbeat VALUES (1)`); err != nil {
+				t.Fatal(err)
+			}
+			reopened := NewDB(db.Path())
+			reopened.MonitorInterval = 0
+			reopened.CheckpointInterval = 0
+			reopened.MinCheckpointPageN = db.MinCheckpointPageN
+			reopened.TruncatePageN = db.TruncatePageN
+			reopened.Replica = NewReplica(reopened)
+			reopened.Replica.Client = db.Replica.Client
+			reopened.Replica.MonitorEnabled = false
+			if err := reopened.Open(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := reopened.Close(context.Background()); err != nil {
+					t.Error(err)
+				}
+			})
+			if err := reopened.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			pages, commit := walResetLTXPageCount(t, reopened)
+			if pages != int(commit) {
+				t.Fatalf("encoded pages=%d, want %d", pages, commit)
+			}
+			assertWALResetRestore(t, reopened, 201)
+		})
+	}
+}
+
+func TestDB_SyncSnapshotsWhenWALResetsAfterVerification(t *testing.T) {
+	db, sqldb := newWALResetTestDB(t)
+	ctx := t.Context()
+	insertWALResetRows(t, sqldb, 80)
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.releaseReadLock(); err != nil {
+		t.Fatal(err)
+	}
+	insertWALResetRows(t, sqldb, 121)
+	if _, err := sqldb.Exec(`PRAGMA wal_checkpoint(PASSIVE)`); err != nil {
+		t.Fatal(err)
+	}
+	exec, err := db.newSyncExecutor(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := db.verifyWithExecutor(ctx, exec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.snapshotting {
+		t.Fatal("WAL unexpectedly reset before verification")
+	}
+	tx, err := sqldb.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := rollback(tx); err != nil {
+			t.Error(err)
+		}
+	}()
+	for n := int64(0); n < info.offset/int64(db.pageSize); n++ {
+		if _, err := tx.Exec(`INSERT INTO heartbeat VALUES (zeroblob(3500))`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	result, err := db.sync(ctx, false, exec, info, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec.applySyncResult(result)
+	db.applySyncExecutor(exec, false)
+	assertWALResetRestore(t, db, 201)
+	pages, commit := walResetLTXPageCount(t, db)
+	if pages != int(commit) {
+		t.Fatalf("encoded pages=%d, want full database=%d", pages, commit)
+	}
+}
+
+func TestDB_SyncRejectsWALResetDuringPageCopy(t *testing.T) {
+	db, sqldb := newWALResetTestDB(t)
+	ctx := t.Context()
+	insertWALResetRows(t, sqldb, 80)
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.releaseReadLock(); err != nil {
+		t.Fatal(err)
+	}
+	insertWALResetRows(t, sqldb, 121)
+	if _, err := sqldb.Exec(`PRAGMA wal_checkpoint(PASSIVE)`); err != nil {
+		t.Fatal(err)
+	}
+	before, err := db.Pos()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldState := db.syncState
+	walSize, err := db.walFileSize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempted := false
+	db.openLTXFile = func(name string, flag int, perm os.FileMode) (ltxStagingFile, error) {
+		attempted = true
+		tx, err := sqldb.Begin()
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			if err := rollback(tx); err != nil {
+				t.Error(err)
+			}
+		}()
+		for n := int64(0); n < walSize/int64(db.pageSize); n++ {
+			if _, err := tx.Exec(`INSERT INTO heartbeat VALUES (zeroblob(3500))`); err != nil {
+				return nil, err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+		return defaultOpenLTXFile(name, flag, perm)
+	}
+	err = db.Sync(ctx)
+	db.openLTXFile = defaultOpenLTXFile
+	if !attempted {
+		t.Fatal("page-copy interleaving was not reached")
+	}
+	if err == nil || !strings.Contains(err.Error(), "wal changed while copying pages") {
+		t.Fatalf("sync error=%v, want WAL change detection", err)
+	}
+	after, posErr := db.Pos()
+	if posErr != nil {
+		t.Fatal(posErr)
+	}
+	if after != before || db.syncState != oldState {
+		t.Fatal("failed page copy published sync state")
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertWALResetRestore(t, db, 201)
+}
+
+func TestDB_PassiveCheckpoint_AppWriteBeforeSeqBump(t *testing.T) {
+	for _, journalLimit := range []int64{-1, 0, 16384} {
+		t.Run(fmt.Sprintf("JournalLimit=%d", journalLimit), func(t *testing.T) {
+			for _, tt := range []struct {
+				name         string
+				walRows      int
+				hook         func(t *testing.T, db *DB, app *sql.DB)
+				wantSnapshot bool
+			}{
+				{"WriteWithinOldWAL", 20, func(t *testing.T, db *DB, app *sql.DB) {
+					mustExecApp(t, app, `INSERT INTO t (data) VALUES (x'02')`)
+				}, false},
+				{"WriteOverwritesOldWAL", 1, func(t *testing.T, db *DB, app *sql.DB) {
+					mustExecApp(t, app, `INSERT INTO t (data) SELECT randomblob(4000) FROM t LIMIT 20`)
+				}, false},
+				{"ReaderReplacedSnapshots", 20, func(t *testing.T, db *DB, app *sql.DB) {
+					mustExecApp(t, app, `INSERT INTO t (data) VALUES (x'02')`)
+					if err := db.releaseReadLock(); err != nil {
+						t.Fatal(err)
+					}
+					if err := db.acquireReadLock(context.Background()); err != nil {
+						t.Fatal(err)
+					}
+				}, true},
+				{"SecondRestartSnapshots", 1, func(t *testing.T, db *DB, app *sql.DB) {
+					mustExecApp(t, app, `INSERT INTO t (data) SELECT randomblob(4000) FROM t LIMIT 20`)
+					if err := db.releaseReadLock(); err != nil {
+						t.Fatal(err)
+					}
+					mustExecApp(t, app, `PRAGMA wal_checkpoint(PASSIVE)`)
+					mustExecApp(t, app, `INSERT INTO t (data) SELECT randomblob(4000) FROM t LIMIT 5`)
+					if err := db.acquireReadLock(context.Background()); err != nil {
+						t.Fatal(err)
+					}
+				}, true},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					ctx := t.Context()
+					dbPath := filepath.Join(t.TempDir(), "db")
+					var logs bytes.Buffer
+					db := NewDB(dbPath)
+					db.Logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+					db.MonitorInterval, db.CheckpointInterval = 0, 0
+					db.Replica = NewReplica(db)
+					db.Replica.Client = &testReplicaClient{dir: t.TempDir()}
+					db.Replica.MonitorEnabled = false
+					if err := db.Open(); err != nil {
+						t.Fatal(err)
+					}
+					defer func() { _ = db.Close(ctx) }()
+
+					app, err := sql.Open("sqlite", dbPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer app.Close()
+					app.SetMaxOpenConns(1)
+					mustExecApp(t, app, `PRAGMA wal_autocheckpoint = 0`)
+					mustExecApp(t, app, fmt.Sprintf("PRAGMA journal_size_limit=%d", journalLimit))
+					mustExecApp(t, app, `PRAGMA busy_timeout = 5000`)
+					mustExecApp(t, app, `CREATE TABLE t (id INTEGER PRIMARY KEY, data BLOB)`)
+					for range 50 {
+						mustExecApp(t, app, `INSERT INTO t (data) VALUES (randomblob(500))`)
+					}
+					if err := db.Sync(ctx); err != nil {
+						t.Fatal(err)
+					}
+					if err := db.Checkpoint(ctx, CheckpointModePassive); err != nil {
+						t.Fatal(err)
+					}
+					for range tt.walRows {
+						mustExecApp(t, app, `INSERT INTO t (data) VALUES (x'01')`)
+					}
+					if err := db.Sync(ctx); err != nil {
+						t.Fatal(err)
+					}
+
+					db.afterPassiveBarrierRelease = func() {
+						db.afterPassiveBarrierRelease = nil
+						tt.hook(t, db, app)
+					}
+					logs.Reset()
+					if err := db.Checkpoint(ctx, CheckpointModePassive); err != nil {
+						t.Fatal(err)
+					}
+					if err := db.Sync(ctx); err != nil {
+						t.Fatal(err)
+					}
+					if got := strings.Contains(logs.String(), "snap=true"); got != tt.wantSnapshot {
+						t.Fatalf("snapshot=%v, want %v\n%s", got, tt.wantSnapshot, logs.String())
+					}
+
+					if err := db.Replica.Sync(ctx); err != nil {
+						t.Fatal(err)
+					}
+					opt := NewRestoreOptions()
+					opt.OutputPath = filepath.Join(t.TempDir(), "restored.db")
+					opt.IntegrityCheck = IntegrityCheckFull
+					if err := db.Replica.Restore(ctx, opt); err != nil {
+						t.Fatal(err)
+					}
+					restored, err := sql.Open("sqlite", opt.OutputPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer restored.Close()
+					var want, got int
+					if err := app.QueryRow(`SELECT count(*) FROM t`).Scan(&want); err != nil {
+						t.Fatal(err)
+					}
+					if err := restored.QueryRow(`SELECT count(*) FROM t`).Scan(&got); err != nil {
+						t.Fatal(err)
+					}
+					if got != want {
+						t.Fatalf("restored %d rows, want %d", got, want)
+					}
+				})
+			}
+		})
+	}
+}
+
+func mustExecApp(t *testing.T, db *sql.DB, query string) {
+	t.Helper()
+	if _, err := db.Exec(query); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDB_WALResetWhileStoppedWithStaleFrame(t *testing.T) {
+	for _, limit := range []string{"-1", "0"} {
+		t.Run(limit, func(t *testing.T) {
+			ctx := t.Context()
+			db, app := newWALResetTestDB(t)
+			insertWALResetRows(t, app, 80)
+			if err := db.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(ctx); err != nil {
+				t.Fatal(err)
+			}
+			old, err := os.ReadFile(db.WALPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			pos, err := db.Pos()
+			if err != nil {
+				t.Fatal(err)
+			}
+			f, err := os.Open(db.LTXPath(0, pos.TXID, pos.TXID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			dec := ltx.NewDecoder(f)
+			err = dec.DecodeHeader()
+			if closeErr := f.Close(); err != nil || closeErr != nil {
+				t.Fatal(errors.Join(err, closeErr))
+			}
+			offset := dec.Header().WALOffset + dec.Header().WALSize
+			frameSize := int64(db.pageSize + WALFrameHeaderSize)
+			mustExecApp(t, app, "PRAGMA journal_size_limit="+limit)
+			mustExecApp(t, app, `PRAGMA wal_checkpoint(PASSIVE)`)
+			mustExecApp(t, app, `BEGIN; WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<121) INSERT INTO data(value) SELECT zeroblob(3500) FROM n; COMMIT`)
+			for i := range 5 {
+				mustExecApp(t, app, `PRAGMA wal_checkpoint(PASSIVE)`)
+				mustExecApp(t, app, fmt.Sprintf(`INSERT INTO heartbeat VALUES (zeroblob(%d))`, 600000+i*20000))
+			}
+			current, err := os.ReadFile(db.WALPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			stale := int64(len(current)) >= offset && bytes.Equal(old[offset-frameSize:offset], current[offset-frameSize:offset])
+			t.Logf("limit=%s old_size=%d new_size=%d offset=%d salt_delta=%d stale_frame=%v", limit, len(old), len(current), offset, binary.BigEndian.Uint32(current[16:20])-binary.BigEndian.Uint32(old[16:20]), stale)
+			if limit == "-1" && !stale {
+				t.Fatal("reproducer did not retain saved frame")
+			}
+			reopened := NewDB(db.Path())
+			reopened.MonitorInterval = 0
+			reopened.CheckpointInterval = 0
+			reopened.MinCheckpointPageN = 100000
+			reopened.TruncatePageN = 1000000
+			reopened.Replica = NewReplica(reopened)
+			reopened.Replica.Client = db.Replica.Client
+			reopened.Replica.MonitorEnabled = false
+			if err := reopened.Open(); err != nil {
+				t.Fatal(err)
+			}
+			defer reopened.Close(ctx)
+			if err := reopened.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			assertWALResetRestore(t, reopened, 201)
+		})
+	}
+}
+
+func TestDB_ReadMarkZeroPermitsOneWALRestart(t *testing.T) {
+	ctx := t.Context()
+	db, app := newWALResetTestDB(t)
+	insertWALResetRows(t, app, 80)
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.releaseReadLock(); err != nil {
+		t.Fatal(err)
+	}
+	mustExecApp(t, app, `PRAGMA wal_checkpoint(PASSIVE)`)
+	if err := db.acquireReadLock(ctx); err != nil {
+		t.Fatal(err)
+	}
+	before, err := readWALHeader(db.WALPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustExecApp(t, app, `INSERT INTO heartbeat VALUES (1)`)
+	after, err := readWALHeader(db.WALPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(before[16:24], after[16:24]) {
+		t.Fatal("expected restart with reader held")
+	}
+	insertWALResetRows(t, app, 5)
+	var busy, log, backfill int
+	if err := app.QueryRow(`PRAGMA wal_checkpoint(PASSIVE)`).Scan(&busy, &log, &backfill); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("reader permits first restart; subsequent checkpoint=%d,%d,%d", busy, log, backfill)
+	if backfill != 0 {
+		t.Fatal("read-mark zero did not prevent backfill")
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertWALResetRestore(t, db, 85)
+}
+
+func TestDB_PassiveCheckpointReclaimsWAL(t *testing.T) {
+	for _, pageN := range []int{16, -1} {
+		t.Run(fmt.Sprintf("TruncatePages=%d", pageN), func(t *testing.T) {
+			db, app := newWALResetTestDB(t)
+			db.TruncatePageN = pageN
+			mustExecApp(t, app, `PRAGMA journal_size_limit=16384`)
+			insertWALResetRows(t, app, 80)
+			before, err := os.Stat(db.WALPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Sync(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if pageN < 0 {
+				if err := db.Checkpoint(t.Context(), CheckpointModePassive); err != nil {
+					t.Fatal(err)
+				}
+			}
+			after, err := os.Stat(db.WALPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pageN > 0 {
+				limit := calcWALSize(uint32(db.pageSize), uint32(pageN))
+				if before.Size() <= limit || after.Size() > limit {
+					t.Fatalf("physical WAL size before=%d after=%d limit=%d", before.Size(), after.Size(), limit)
+				}
+				pages, commit := walResetLTXPageCount(t, db)
+				if pages >= int(commit) {
+					t.Fatalf("checkpoint encoded %d/%d pages", pages, commit)
+				}
+			} else if after.Size() < before.Size() {
+				t.Fatalf("disabled limit shrank WAL size: %d to %d", before.Size(), after.Size())
+			}
+			var conns []*sql.Conn
+			defer func() {
+				for _, conn := range conns {
+					if err := conn.Close(); err != nil {
+						t.Error(err)
+					}
+				}
+			}()
+			for i := range 3 {
+				conn, err := db.db.Conn(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				conns = append(conns, conn)
+				var limit int64
+				if err := conn.QueryRowContext(t.Context(), "PRAGMA journal_size_limit").Scan(&limit); err != nil {
+					t.Fatal(err)
+				}
+				if limit != -1 {
+					t.Fatalf("connection %d retained journal limit %d", i, limit)
+				}
+			}
+			pos, err := db.Pos()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 3 {
+				if err := db.Sync(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			next, err := db.Pos()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if next != pos {
+				t.Fatalf("idle sync advanced position: %s to %s", pos, next)
+			}
+			assertWALResetRestore(t, db, 80)
+		})
+	}
+}
+
+func TestDB_OpenReturnsLocalInitializationError(t *testing.T) {
+	t.Run("PathIsDirectory", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "db")
+		if err := os.Mkdir(path, 0755); err != nil {
+			t.Fatal(err)
+		}
+		db := NewDB(path)
+		db.MonitorInterval = 0
+		db.Replica = NewReplicaWithClient(db, &testReplicaClient{dir: t.TempDir()})
+		if err := db.Open(); err == nil {
+			t.Fatal("expected local initialization error")
+		}
+		if db.db != nil || db.f != nil || db.rtx != nil || db.opened || db.PageSize() != 0 {
+			t.Fatal("failed Open retained local resources")
+		}
+		if err := db.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("MetaPathBlockedResetsPageSize", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "db")
+		sqldb, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sqldb.Exec(`PRAGMA journal_mode = wal; CREATE TABLE t (id INT);`); err != nil {
+			_ = sqldb.Close()
+			t.Fatal(err)
+		}
+		if err := sqldb.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		db := NewDB(path)
+		db.MonitorInterval = 0
+		db.Replica = NewReplicaWithClient(db, &testReplicaClient{dir: t.TempDir()})
+		// Block MkdirAll(db.metaPath) with a regular file so initLocal fails after reading PRAGMA page_size.
+		if err := os.WriteFile(db.MetaPath(), []byte("not-a-dir"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Open(); err == nil {
+			t.Fatal("expected local initialization error when metaPath is blocked")
+		}
+		if db.db != nil || db.f != nil || db.rtx != nil || db.opened || db.PageSize() != 0 {
+			t.Fatalf("failed Open retained local state: db=%v f=%v rtx=%v opened=%v pageSize=%d", db.db != nil, db.f != nil, db.rtx != nil, db.opened, db.PageSize())
+		}
+		if err := db.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestDB_SequenceWriteFailureRestoresJournalLimit(t *testing.T) {
+	db, app := newWALResetTestDB(t)
+	db.BusyTimeout = time.Millisecond
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := app.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := rollback(tx); err != nil {
+			t.Error(err)
+		}
+	}()
+	if _, err := tx.ExecContext(t.Context(), "INSERT INTO heartbeat VALUES (1)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.bumpLitestreamSeq(t.Context()); !isSQLiteBusyError(err) {
+		t.Fatalf("sequence write error=%v, want SQLITE_BUSY", err)
+	}
+	conn, err := db.db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	var limit int64
+	if err := conn.QueryRowContext(t.Context(), "PRAGMA journal_size_limit").Scan(&limit); err != nil {
+		t.Fatal(err)
+	}
+	if limit != -1 {
+		t.Fatalf("failed sequence write left journal_size_limit=%d", limit)
+	}
+}
+
+func TestDB_SnapshotRejectsResetAfterFailedCheckpoint(t *testing.T) {
+	db, app := newWALResetTestDB(t)
+	insertWALResetRows(t, app, 80)
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	before, err := db.Pos()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	db.afterPassiveBarrierRelease = func() {
+		db.afterPassiveBarrierRelease = nil
+		mustExecApp(t, app, "UPDATE data SET value=x'1234' WHERE id=1")
+		cancel()
+	}
+	if err := db.Checkpoint(ctx, CheckpointModePassive); !errors.Is(err, context.Canceled) {
+		t.Fatalf("checkpoint error=%v, want cancellation", err)
+	}
+	after, err := db.Pos()
+	if err != nil || after != before {
+		t.Fatalf("checkpoint position=%s, want %s: %v", after, before, err)
+	}
+	_, r, err := db.SnapshotReader(t.Context())
+	if r != nil {
+		_ = r.Close()
+	}
+	if _, ok := errors.AsType[*DBNotReadyError](err); !ok {
+		t.Fatalf("snapshot error=%v, want unverified boundary rejection", err)
+	}
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Snapshot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	restored := assertWALResetRestore(t, db, 80)
+	var value string
+	if err := restored.QueryRow("SELECT hex(value) FROM data WHERE id=1").Scan(&value); err != nil {
+		t.Fatal(err)
+	}
+	if value != "1234" {
+		t.Fatalf("restored value=%s, want 1234", value)
+	}
+}
+
+func TestDB_SnapshotRejectsMissingReadLock(t *testing.T) {
+	db, app := newWALResetTestDB(t)
+	insertWALResetRows(t, app, 80)
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.releaseReadLock(); err != nil {
+		t.Fatal(err)
+	}
+	_, r, err := db.SnapshotReader(t.Context())
+	if r != nil {
+		_ = r.Close()
+	}
+	if _, ok := errors.AsType[*DBNotReadyError](err); !ok {
+		t.Fatalf("snapshot error=%v, want missing reader rejection", err)
+	}
+}
+
+func TestDB_SnapshotRejectsWALGenerationChange(t *testing.T) {
+	for _, phase := range []string{"before-copy", "during-copy"} {
+		t.Run(phase, func(t *testing.T) {
+			db, app := newWALResetTestDB(t)
+			insertWALResetRows(t, app, 80)
+			mustExecApp(t, app, "UPDATE data SET value=randomblob(3500)")
+			if err := db.Sync(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.releaseReadLock(); err != nil {
+				t.Fatal(err)
+			}
+			mustExecApp(t, app, "PRAGMA wal_checkpoint(PASSIVE)")
+			if err := db.acquireReadLock(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			pos, err := db.snapshotPosition(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pos.close()
+			if phase == "before-copy" {
+				mustExecApp(t, app, "UPDATE data SET value=randomblob(3500)")
+			}
+			r, err := db.snapshotReader(t.Context(), pos)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			if phase == "during-copy" {
+				hdr := make([]byte, ltx.HeaderSize)
+				if _, err := io.ReadFull(r, hdr); err != nil {
+					t.Fatal(err)
+				}
+				mustExecApp(t, app, "UPDATE data SET value=randomblob(3500)")
+			}
+			if _, err := io.Copy(io.Discard, r); err == nil || !strings.Contains(err.Error(), "wal changed") {
+				t.Fatalf("snapshot copy error=%v, want generation change rejection", err)
+			}
+		})
+	}
+}
+
+func TestDB_PassiveCheckpointFullBackfillProofUsesSealedOffset(t *testing.T) {
+	db, app := newWALResetTestDB(t)
+	ctx := t.Context()
+	insertWALResetRows(t, app, 40)
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate post-restart state where the latest LTX matches the WAL end
+	// (no new WAL pages to sync) and in-memory lastSyncedWALOffset is 0.
+	db.syncState.lastSyncedWALOffset = 0
+	db.afterPassiveBarrierRelease = func() {
+		// Overwrite more frames than the old WAL so only the full-backfill
+		// proof can keep the post-checkpoint sync incremental.
+		insertWALResetRows(t, app, 60)
+	}
+	defer func() { db.afterPassiveBarrierRelease = nil }()
+
+	if err := db.Checkpoint(ctx, CheckpointModePassive); err != nil {
+		t.Fatal(err)
+	}
+	pages, commit := walResetLTXPageCount(t, db)
+	if pages >= int(commit) {
+		t.Fatalf("encoded pages=%d, commit=%d; expected incremental LTX, not full snapshot", pages, commit)
+	}
+	assertWALResetRestore(t, db, 100)
+}
+
+func TestDB_NewEncoderSpills(t *testing.T) {
+	db := NewDB(filepath.Join(t.TempDir(), "db"))
+	if err := os.MkdirAll(db.MetaPath(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	db.MonitorInterval = 0
+	db.Replica = NewReplica(db)
+	db.Replica.Client = &testReplicaClient{dir: t.TempDir()}
+	db.Replica.MonitorEnabled = false
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	if db.compactor.SpillDir != db.MetaPath() {
+		t.Fatal("compaction spill directory must be configured before the first sync")
+	}
+	enc, err := db.newEncoder(io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := enc.Cleanup(); err != nil {
+			t.Error(err)
+		}
+	})
+	enc.SetSpillThreshold(1)
+	if err := enc.EncodeHeader(ltx.Header{Version: ltx.Version, Flags: ltx.HeaderFlagNoChecksum, PageSize: 512, Commit: 3, MinTXID: 1, MaxTXID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	for pgno := uint32(1); pgno <= 3; pgno++ {
+		if err := enc.EncodePage(ltx.PageHeader{Pgno: pgno}, make([]byte, 512)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries, err := os.ReadDir(db.MetaPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) == 0 {
+		t.Fatal("encoder did not spill into database metadata directory")
+	}
+	if err := enc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	entries, err = os.ReadDir(db.MetaPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("encoder left %d spill files after close", len(entries))
+	}
+}
+
+func TestDB_SnapshotReaderSpillCleanupError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fault injection renames an open spill file")
+	}
+	db := NewDB(filepath.Join(t.TempDir(), "db"))
+	db.pageSize = 512
+	if err := os.MkdirAll(db.MetaPath(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(db.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := f.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	db.f = f
+	if err := f.Truncate(int64(ltx.DefaultSpillThreshold+64) * 512); err != nil {
+		t.Fatal(err)
+	}
+	hdr := make([]byte, WALHeaderSize)
+	binary.BigEndian.PutUint32(hdr, 0x377f0682)
+	binary.BigEndian.PutUint32(hdr[4:], 3007000)
+	binary.BigEndian.PutUint32(hdr[8:], 512)
+	c1, c2 := WALChecksum(binary.LittleEndian, 0, 0, hdr[:24])
+	binary.BigEndian.PutUint32(hdr[24:], c1)
+	binary.BigEndian.PutUint32(hdr[28:], c2)
+	if err := os.WriteFile(db.WALPath(), hdr, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	db.chkMu.RLock()
+	r, err := db.snapshotReader(ctx, &snapshotReadPosition{db: db, pageSize: 512, walEndOffset: WALHeaderSize, pos: ltx.Pos{TXID: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := r.Close(); err != nil && !strings.Contains(err.Error(), "cleanup snapshot encoder") {
+			t.Error(err)
+		}
+	}()
+	dec := ltx.NewDecoder(r)
+	if err := dec.DecodeHeader(); err != nil {
+		t.Fatal(err)
+	}
+	data := make([]byte, 512)
+	for range ltx.DefaultSpillThreshold + 1 {
+		var ph ltx.PageHeader
+		if err := dec.DecodePage(&ph, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries, err := filepath.Glob(filepath.Join(db.MetaPath(), ".ltx-page-index-*.tmp"))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected spill file: %v %v", entries, err)
+	}
+	if err := os.Rename(entries[0], entries[0]+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(entries[0], 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(entries[0], "block-removal"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	_, err = io.Copy(io.Discard, r)
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "cleanup") {
+		t.Fatalf("expected cancellation and spill cleanup error, got %v", err)
+	}
+	if err := r.Close(); err == nil || !strings.Contains(err.Error(), "cleanup snapshot encoder") {
+		t.Fatalf("reader close hid spill cleanup error: %v", err)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"time"
 
@@ -113,8 +114,7 @@ func (l *Leaser) AcquireLease(ctx context.Context) (*litestream.Lease, error) {
 
 	newETag, err := l.writeLease(ctx, newLease, etag)
 	if err != nil {
-		var leaseErr *litestream.LeaseExistsError
-		if errors.As(err, &leaseErr) {
+		if _, ok := errors.AsType[*litestream.LeaseExistsError](err); ok {
 			if current, _, readErr := l.readLease(ctx); readErr == nil && current != nil {
 				return nil, &litestream.LeaseExistsError{
 					Owner:     current.Owner,
@@ -151,8 +151,7 @@ func (l *Leaser) RenewLease(ctx context.Context, lease *litestream.Lease) (*lite
 
 	newETag, err := l.writeLease(ctx, newLease, lease.ETag)
 	if err != nil {
-		var leaseErr *litestream.LeaseExistsError
-		if errors.As(err, &leaseErr) {
+		if _, ok := errors.AsType[*litestream.LeaseExistsError](err); ok {
 			return nil, litestream.ErrLeaseNotHeld
 		}
 		return nil, err
@@ -168,6 +167,12 @@ func (l *Leaser) RenewLease(ctx context.Context, lease *litestream.Lease) (*lite
 	return newLease, nil
 }
 
+// ReleaseLease releases the held lease by conditionally overwriting the lock
+// object with an immediately-expired lease record (If-Match: lease.ETag).
+//
+// Conditional PutObject is used instead of conditional DeleteObject because
+// several S3-compatible stores (including MinIO) silently ignore If-Match on
+// DeleteObject while enforcing it on PutObject.
 func (l *Leaser) ReleaseLease(ctx context.Context, lease *litestream.Lease) error {
 	if lease == nil {
 		return ErrLeaseRequired
@@ -176,20 +181,20 @@ func (l *Leaser) ReleaseLease(ctx context.Context, lease *litestream.Lease) erro
 		return ErrLeaseETagRequired
 	}
 
-	key := l.lockKey()
-	_, err := l.s3.DeleteObject(ctx, &s3.DeleteObjectInput{
-		Bucket:  aws.String(l.Bucket),
-		Key:     aws.String(key),
-		IfMatch: aws.String(lease.ETag),
-	})
-	if err != nil {
+	released := &litestream.Lease{
+		Generation: lease.Generation,
+		ExpiresAt:  time.Unix(0, 0).UTC(),
+		Owner:      lease.Owner,
+	}
+
+	if _, err := l.writeLease(ctx, released, lease.ETag); err != nil {
 		if isNotExists(err) || isNotFoundError(err) {
 			return ErrLeaseAlreadyReleased
 		}
-		if isPreconditionFailed(err) {
+		if _, ok := errors.AsType[*litestream.LeaseExistsError](err); ok {
 			return litestream.ErrLeaseNotHeld
 		}
-		return fmt.Errorf("delete lease: %w", err)
+		return fmt.Errorf("release lease: %w", err)
 	}
 
 	l.logger.Debug("lease released",
@@ -266,16 +271,19 @@ func (l *Leaser) writeLease(ctx context.Context, lease *litestream.Lease, etag s
 }
 
 func isPreconditionFailed(err error) bool {
-	var apiErr smithy.APIError
-	if errors.As(err, &apiErr) {
+	if apiErr, ok := errors.AsType[smithy.APIError](err); ok {
 		code := apiErr.ErrorCode()
-		return code == "PreconditionFailed" || code == "412"
+		return code == "PreconditionFailed" ||
+			code == "ConditionalRequestConflict" ||
+			code == "Conflict" ||
+			code == "412" ||
+			code == "409"
 	}
 
-	var respErr *smithy.OperationError
-	if errors.As(err, &respErr) {
+	if respErr, ok := errors.AsType[*smithy.OperationError](err); ok {
 		if httpErr, ok := respErr.Err.(interface{ HTTPStatusCode() int }); ok {
-			return httpErr.HTTPStatusCode() == 412
+			status := httpErr.HTTPStatusCode()
+			return status == http.StatusPreconditionFailed || status == http.StatusConflict
 		}
 	}
 
@@ -283,19 +291,16 @@ func isPreconditionFailed(err error) bool {
 }
 
 func isNotFoundError(err error) bool {
-	var apiErr smithy.APIError
-	if errors.As(err, &apiErr) {
+	if apiErr, ok := errors.AsType[smithy.APIError](err); ok {
 		code := apiErr.ErrorCode()
 		return code == "NoSuchKey" || code == "NotFound" || code == "404"
 	}
 
-	var noSuchKey *types.NoSuchKey
-	if errors.As(err, &noSuchKey) {
+	if _, ok := errors.AsType[*types.NoSuchKey](err); ok {
 		return true
 	}
 
-	var respErr *smithy.OperationError
-	if errors.As(err, &respErr) {
+	if respErr, ok := errors.AsType[*smithy.OperationError](err); ok {
 		if httpErr, ok := respErr.Err.(interface{ HTTPStatusCode() int }); ok {
 			return httpErr.HTTPStatusCode() == 404
 		}

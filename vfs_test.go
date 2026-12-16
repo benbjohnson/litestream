@@ -13,10 +13,12 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/superfly/ltx"
@@ -116,6 +118,69 @@ func TestVFSFile_PendingIndexIsolation(t *testing.T) {
 	}
 }
 
+func TestVFSFile_Hydration_PendingIndexIsolation(t *testing.T) {
+	client := newMockReplicaClient()
+	client.addFixture(t, buildLTXFixtureWithPages(t, 1, 4096, []uint32{1, 2}, 'a'))
+
+	f := NewVFSFile(client, "test.db", slog.Default())
+	f.hydrationPath = filepath.Join(t.TempDir(), "hydration.db")
+	f.PollInterval = time.Hour
+	if err := f.Open(); err != nil {
+		t.Fatalf("open vfs file: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := f.Close(); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	})
+
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for !f.hydrator.Complete() {
+		select {
+		case <-deadline.C:
+			t.Fatal("hydration did not complete")
+		case <-ticker.C:
+		}
+	}
+
+	if err := f.Lock(sqlite3vfs.LockShared); err != nil {
+		t.Fatalf("lock shared: %v", err)
+	}
+
+	buf := make([]byte, 4096)
+	if _, err := f.ReadAt(buf, 0); err != nil {
+		t.Fatalf("read before poll: %v", err)
+	}
+	if buf[0] != 'a' {
+		t.Fatalf("read before poll=%q, want %q", buf[0], 'a')
+	}
+
+	client.addFixture(t, buildLTXFixtureWithPages(t, 2, 4096, []uint32{1, 2}, 'b'))
+	if err := f.pollReplicaClient(t.Context()); err != nil {
+		t.Fatalf("poll replica: %v", err)
+	}
+
+	if _, err := f.ReadAt(buf, 4096); err != nil {
+		t.Fatalf("read during shared lock: %v", err)
+	}
+	if buf[0] != 'a' {
+		t.Fatalf("read during shared lock=%q, want %q", buf[0], 'a')
+	}
+
+	if err := f.Unlock(sqlite3vfs.LockNone); err != nil {
+		t.Fatalf("unlock: %v", err)
+	}
+	if _, err := f.ReadAt(buf, 4096); err != nil {
+		t.Fatalf("read after unlock: %v", err)
+	}
+	if buf[0] != 'b' {
+		t.Fatalf("read after unlock=%q, want %q", buf[0], 'b')
+	}
+}
+
 func TestVFSFile_PendingIndexRace(t *testing.T) {
 	client := newMockReplicaClient()
 	client.addFixture(t, buildLTXFixture(t, 1, 'a'))
@@ -152,7 +217,7 @@ func TestVFSFile_PendingIndexRace(t *testing.T) {
 	}()
 
 	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
+	for i := range 8 {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
@@ -181,8 +246,7 @@ func TestVFSFileMonitorStopsOnCancel(t *testing.T) {
 	f := &VFSFile{client: client, logger: slog.Default(), PollInterval: 5 * time.Millisecond}
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() { defer wg.Done(); f.monitorReplicaClient(ctx) }()
+	wg.Go(func() { f.monitorReplicaClient(ctx) })
 
 	deadline := time.Now().Add(200 * time.Millisecond)
 	for time.Now().Before(deadline) {
@@ -237,7 +301,7 @@ func TestVFSFile_IndexMemoryDoesNotGrowUnbounded(t *testing.T) {
 		t.Fatalf("open vfs file: %v", err)
 	}
 
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		pgno := uint32(i%pageLimit) + 2
 		client.addFixture(t, buildLTXFixtureWithPages(t, ltx.TXID(i+2), 4096, []uint32{pgno}, byte('b'+byte(i%26))))
 		if err := f.pollReplicaClient(context.Background()); err != nil {
@@ -303,8 +367,11 @@ func TestVFSFile_PendingIndexReplacementRemovesStalePages(t *testing.T) {
 	if _, ok := f.index[4]; !ok {
 		t.Fatalf("expected stale page to remain in main index while lock is held")
 	}
-	if !f.pendingReplace {
-		t.Fatalf("expected pending replacement flag set")
+	if f.pendingShrinkCommit != 2 {
+		t.Fatalf("expected pending shrink commit=2, got %d", f.pendingShrinkCommit)
+	}
+	if f.pendingReplace {
+		t.Fatalf("expected incremental shrink not to set full pending replacement flag")
 	}
 	f.mu.Unlock()
 
@@ -324,6 +391,165 @@ func TestVFSFile_PendingIndexReplacementRemovesStalePages(t *testing.T) {
 	lockOffset := int64(3-1) * 4096
 	if _, err := f.ReadAt(buf, lockOffset); err == nil || !strings.Contains(err.Error(), "page not found") {
 		t.Fatalf("expected missing page after pending replacement applied, got %v", err)
+	}
+}
+
+func TestVFSFile_MixedLevelShrinkExcludesStaleL1TailPages(t *testing.T) {
+	cases := []struct {
+		name     string
+		pending  bool
+		hydrate  bool
+		regrowth bool
+	}{
+		{name: "immediate_remote", pending: false, hydrate: false, regrowth: false},
+		{name: "pending_remote", pending: true, hydrate: false, regrowth: false},
+		{name: "immediate_hydrated", pending: false, hydrate: true, regrowth: false},
+		{name: "pending_hydrated", pending: true, hydrate: true, regrowth: false},
+		{name: "immediate_remote_regrowth", pending: false, hydrate: false, regrowth: true},
+		{name: "pending_remote_regrowth", pending: true, hydrate: false, regrowth: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newMockReplicaClient()
+			client.addFixture(t, buildLTXFixtureWithPages(t, 1, 4096, []uint32{1, 2, 3, 4}, 'a'))
+
+			f := NewVFSFile(client, "mixed-level-shrink.db", slog.Default())
+			f.PollInterval = time.Hour
+			if tc.hydrate {
+				f.hydrationPath = filepath.Join(t.TempDir(), "hydrated.db")
+			}
+			if err := f.Open(); err != nil {
+				t.Fatalf("open vfs file: %v", err)
+			}
+			t.Cleanup(func() {
+				if err := f.Close(); err != nil {
+					t.Errorf("close: %v", err)
+				}
+			})
+			if tc.hydrate {
+				waitForHydration(t, f)
+			}
+
+			if tc.pending {
+				if err := f.Lock(sqlite3vfs.LockShared); err != nil {
+					t.Fatalf("lock shared: %v", err)
+				}
+			}
+
+			// L0 TXID 2 writes 4 pages, L0 TXID 3 shrinks to 2 pages (leaving page 2 unchanged from TXID 2),
+			// and an older L1 covers TXIDs 1-2 with all 4 pages.
+			client.addFixture(t, buildLTXFixtureWithPages(t, 2, 4096, []uint32{1, 2, 3, 4}, 'b'))
+			fx3 := buildLTXFixtureWithPages(t, 3, 4096, []uint32{1, 2}, 'c')
+			// Overwrite fx3 with only page 1 modified while Commit=2 so page 2 is an unchanged survivor.
+			{
+				var buf bytes.Buffer
+				enc, err := ltx.NewEncoder(&buf)
+				if err != nil {
+					t.Fatalf("new encoder: %v", err)
+				}
+				hdr := ltx.Header{
+					Version:   ltx.Version,
+					PageSize:  4096,
+					Commit:    2,
+					MinTXID:   3,
+					MaxTXID:   3,
+					Timestamp: time.Now().UnixMilli(),
+					Flags:     ltx.HeaderFlagNoChecksum,
+				}
+				if err := enc.EncodeHeader(hdr); err != nil {
+					t.Fatalf("encode header: %v", err)
+				}
+				if err := enc.EncodePage(ltx.PageHeader{Pgno: 1}, bytes.Repeat([]byte{'c'}, 4096)); err != nil {
+					t.Fatalf("encode page 1: %v", err)
+				}
+				if err := enc.Close(); err != nil {
+					t.Fatalf("close encoder: %v", err)
+				}
+				fx3 = &ltxFixture{
+					info: &ltx.FileInfo{
+						Level:     0,
+						MinTXID:   3,
+						MaxTXID:   3,
+						Size:      int64(buf.Len()),
+						CreatedAt: time.Now().UTC(),
+					},
+					data: buf.Bytes(),
+				}
+			}
+			client.addFixture(t, fx3)
+			if tc.regrowth {
+				client.addFixture(t, buildLTXFixtureWithPages(t, 4, 4096, []uint32{3}, 'd'))
+			}
+			l1 := buildLTXFixtureRangeWithPages(t, 1, 2, 4096, []uint32{1, 2, 3, 4}, 'b')
+			l1.info.Level = 1
+			client.addFixture(t, l1)
+
+			if err := f.pollReplicaClient(t.Context()); err != nil {
+				t.Fatalf("poll replica: %v", err)
+			}
+
+			if tc.pending {
+				if err := f.Unlock(sqlite3vfs.LockNone); err != nil {
+					t.Fatalf("unlock: %v", err)
+				}
+			}
+
+			wantPages := int64(2)
+			if tc.regrowth {
+				wantPages = 3
+			}
+			wantSize := wantPages * 4096
+			size, err := f.FileSize()
+			if err != nil {
+				t.Fatalf("file size: %v", err)
+			}
+			if size != wantSize {
+				t.Fatalf("file size=%d, want %d", size, wantSize)
+			}
+
+			buf := make([]byte, 4096)
+			if _, err := f.ReadAt(buf, 0); err != nil {
+				t.Fatalf("read page 1: %v", err)
+			}
+			if buf[0] != 'c' {
+				t.Fatalf("page 1=%q, want 'c'", buf[0])
+			}
+			if _, err := f.ReadAt(buf, 4096); err != nil {
+				t.Fatalf("read surviving page 2: %v", err)
+			}
+			if buf[0] != 'b' {
+				t.Fatalf("page 2=%q, want 'b'", buf[0])
+			}
+			if tc.regrowth {
+				if _, err := f.ReadAt(buf, 2*4096); err != nil {
+					t.Fatalf("read regrown page 3: %v", err)
+				}
+				if buf[0] != 'd' {
+					t.Fatalf("page 3=%q, want 'd'", buf[0])
+				}
+			}
+
+			if tc.hydrate {
+				fi, err := os.Stat(f.hydrationPath)
+				if err != nil {
+					t.Fatalf("stat hydrated file: %v", err)
+				}
+				if fi.Size() != wantSize {
+					t.Fatalf("hydrated file size=%d, want %d", fi.Size(), wantSize)
+				}
+				// Verify the remote index also dropped page 4 (not just the local file).
+				f.hydrator.Disable()
+			}
+			if _, err := f.ReadAt(buf, 3*4096); err == nil || !strings.Contains(err.Error(), "page not found") {
+				t.Fatalf("expected page 4 beyond final commit to return page not found, got %v", err)
+			}
+			if !tc.regrowth {
+				if _, err := f.ReadAt(buf, 2*4096); err == nil || !strings.Contains(err.Error(), "page not found") {
+					t.Fatalf("expected page 3 beyond final commit to return page not found, got %v", err)
+				}
+			}
+		})
 	}
 }
 
@@ -409,7 +635,6 @@ func TestVFSFile_HeaderForcesDeleteJournal(t *testing.T) {
 func TestVFSFile_ReadAtLockPageBoundary(t *testing.T) {
 	pageSizes := []uint32{512, 1024, 2048, 4096, 8192, 16384, 32768, 65536}
 	for _, pageSize := range pageSizes {
-		pageSize := pageSize
 		t.Run(fmt.Sprintf("page_%d", pageSize), func(t *testing.T) {
 			client := newMockReplicaClient()
 			lockPgno := ltx.LockPgno(pageSize)
@@ -462,12 +687,9 @@ func TestVFS_TempFileLifecycleStress(t *testing.T) {
 
 	var wg sync.WaitGroup
 	errCh := make(chan error, workers)
-	for w := 0; w < workers; w++ {
-		w := w
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := 0; i < iterations; i++ {
+	for w := range workers {
+		wg.Go(func() {
+			for i := range iterations {
 				name := fmt.Sprintf("temp-%02d-%02d.db", w, i)
 				flags := sqlite3vfs.OpenTempDB | sqlite3vfs.OpenReadWrite | sqlite3vfs.OpenCreate
 				deleteOnClose := (w+i)%2 == 0
@@ -519,7 +741,7 @@ func TestVFS_TempFileLifecycleStress(t *testing.T) {
 					}
 				}
 			}
-		}()
+		})
 	}
 
 	wg.Wait()
@@ -836,10 +1058,20 @@ func (vfsTestLogger) SetLogger(*slog.Logger) {}
 // mockReplicaClient implements ReplicaClient for deterministic LTX fixtures.
 type mockReplicaClient struct {
 	vfsTestLogger
-	mu    sync.Mutex
-	files []*ltx.FileInfo
-	data  map[string][]byte
+	mu             sync.Mutex
+	files          []*ltx.FileInfo
+	data           map[string][]byte
+	closeErr       error
+	openCount      atomic.Uint64
+	wholeOpenCount atomic.Uint64
 }
+
+type hydrationTestReader struct {
+	io.Reader
+	err error
+}
+
+func (r *hydrationTestReader) Close() error { return r.err }
 
 type blockingReplicaClient struct {
 	*mockReplicaClient
@@ -849,9 +1081,35 @@ type blockingReplicaClient struct {
 	once      sync.Once
 }
 
+type blockingOpenReplicaClient struct {
+	*mockReplicaClient
+	block   atomic.Bool
+	started chan struct{}
+	release chan struct{}
+}
+
+type failingWholeOpenReplicaClient struct {
+	*mockReplicaClient
+	fail atomic.Bool
+	err  error
+}
+
+type boundedWholeReadReplicaClient struct {
+	*mockReplicaClient
+	maxReadSize int
+	largestRead atomic.Int64
+}
+
+type boundedReadCloser struct {
+	io.ReadCloser
+	maxReadSize int
+	largestRead *atomic.Int64
+}
+
 type countingReplicaClient struct {
 	vfsTestLogger
-	calls atomic.Uint64
+	calls         atomic.Uint64
+	snapshotCalls atomic.Uint64
 }
 
 type failingPageReplicaClient struct {
@@ -872,6 +1130,9 @@ func (c *countingReplicaClient) Init(context.Context) error { return nil }
 
 func (c *countingReplicaClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
 	c.calls.Add(1)
+	if level == SnapshotLevel {
+		c.snapshotCalls.Add(1)
+	}
 	return ltx.NewFileInfoSliceIterator(nil), nil
 }
 
@@ -925,6 +1186,10 @@ func (c *mockReplicaClient) LTXFiles(ctx context.Context, level int, seek ltx.TX
 }
 
 func (c *mockReplicaClient) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+	c.openCount.Add(1)
+	if offset == 0 && size == 0 {
+		c.wholeOpenCount.Add(1)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	key := c.makeKey(level, minTXID, maxTXID)
@@ -938,6 +1203,9 @@ func (c *mockReplicaClient) OpenLTXFile(ctx context.Context, level int, minTXID,
 	slice := data[offset:]
 	if size > 0 && size < int64(len(slice)) {
 		slice = slice[:size]
+	}
+	if c.closeErr != nil {
+		return &hydrationTestReader{Reader: bytes.NewReader(slice), err: c.closeErr}, nil
 	}
 	return io.NopCloser(bytes.NewReader(slice)), nil
 }
@@ -980,6 +1248,49 @@ func (c *blockingReplicaClient) LTXFiles(ctx context.Context, level int, seek lt
 
 func (c *blockingReplicaClient) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
 	return c.mockReplicaClient.OpenLTXFile(ctx, level, minTXID, maxTXID, offset, size)
+}
+
+func (c *blockingOpenReplicaClient) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+	if offset == 0 && size == 0 && c.block.CompareAndSwap(true, false) {
+		close(c.started)
+		select {
+		case <-c.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return c.mockReplicaClient.OpenLTXFile(ctx, level, minTXID, maxTXID, offset, size)
+}
+
+func (c *failingWholeOpenReplicaClient) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+	if offset == 0 && size == 0 && c.fail.Load() {
+		return nil, c.err
+	}
+	return c.mockReplicaClient.OpenLTXFile(ctx, level, minTXID, maxTXID, offset, size)
+}
+
+func (c *boundedWholeReadReplicaClient) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+	rc, err := c.mockReplicaClient.OpenLTXFile(ctx, level, minTXID, maxTXID, offset, size)
+	if err != nil {
+		return nil, err
+	}
+	if offset != 0 || size != 0 {
+		return rc, nil
+	}
+	return &boundedReadCloser{ReadCloser: rc, maxReadSize: c.maxReadSize, largestRead: &c.largestRead}, nil
+}
+
+func (r *boundedReadCloser) Read(p []byte) (int, error) {
+	n := int64(len(p))
+	for current := r.largestRead.Load(); n > current; current = r.largestRead.Load() {
+		if r.largestRead.CompareAndSwap(current, n) {
+			break
+		}
+	}
+	if len(p) > r.maxReadSize {
+		return 0, fmt.Errorf("read buffer size %d exceeds limit %d", len(p), r.maxReadSize)
+	}
+	return r.ReadCloser.Read(p)
 }
 
 func (c *blockingReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
@@ -1389,6 +1700,715 @@ func TestVFSFile_Hydration_IncrementalUpdates(t *testing.T) {
 	}
 }
 
+func TestHydrator_ApplyUpdates_WholeFile(t *testing.T) {
+	client := newMockReplicaClient()
+	fixture := buildLTXFixtureWithPages(t, 2, 4096, []uint32{1, 2, 3, 4, 5, 6, 7, 8}, 'g')
+	client.addFixture(t, fixture)
+
+	index, err := FetchPageIndex(t.Context(), client, fixture.info)
+	if err != nil {
+		t.Fatalf("fetch page index: %v", err)
+	}
+	updates := make(map[uint32]ltx.PageIndexElem)
+	for pgno := uint32(1); pgno <= 7; pgno++ {
+		updates[pgno] = index[pgno]
+	}
+	client.openCount.Store(0)
+	client.wholeOpenCount.Store(0)
+
+	h := NewHydrator(filepath.Join(t.TempDir(), "hydration.db"), false, 4096, client, slog.Default())
+	if err := h.Init(); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := h.Close(); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	})
+
+	for pgno := uint32(1); pgno <= 8; pgno++ {
+		if err := h.WritePage(pgno, bytes.Repeat([]byte{'x'}, 4096)); err != nil {
+			t.Fatalf("write page %d: %v", pgno, err)
+		}
+	}
+
+	if err := h.applyUpdateSet(t.Context(), updates, []*ltx.FileInfo{fixture.info}); err != nil {
+		t.Fatalf("apply updates: %v", err)
+	}
+	if got, want := client.openCount.Load(), uint64(1); got != want {
+		t.Fatalf("open count=%d, want %d", got, want)
+	}
+	if got, want := client.wholeOpenCount.Load(), uint64(1); got != want {
+		t.Fatalf("whole open count=%d, want %d", got, want)
+	}
+
+	buf := make([]byte, 4096)
+	if _, err := h.ReadAt(buf, 6*4096); err != nil {
+		t.Fatalf("read updated page: %v", err)
+	}
+	if !bytes.Equal(buf, bytes.Repeat([]byte{'g'}, 4096)) {
+		t.Fatalf("updated page data mismatch")
+	}
+	if _, err := h.ReadAt(buf, 7*4096); err != nil {
+		t.Fatalf("read excluded page: %v", err)
+	}
+	if !bytes.Equal(buf, bytes.Repeat([]byte{'x'}, 4096)) {
+		t.Fatalf("excluded page was overwritten")
+	}
+}
+
+func TestHydrator_ApplyUpdates_WholeFileTXIDMismatch(t *testing.T) {
+	object := buildLTXFixtureWithPages(t, 3, 4096, []uint32{1, 2, 3, 4, 5, 6, 7, 8}, 'x')
+	for _, tt := range []struct {
+		name    string
+		minTXID ltx.TXID
+		maxTXID ltx.TXID
+	}{
+		{name: "min", minTXID: 2, maxTXID: 3},
+		{name: "max", minTXID: 3, maxTXID: 4},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			client := newMockReplicaClient()
+			info := *object.info
+			info.MinTXID = tt.minTXID
+			info.MaxTXID = tt.maxTXID
+			client.data[client.key(&info)] = object.data
+
+			index, err := FetchPageIndex(t.Context(), client, &info)
+			if err != nil {
+				t.Fatalf("fetch page index: %v", err)
+			}
+
+			h := NewHydrator(filepath.Join(t.TempDir(), "hydration.db"), false, 4096, client, slog.Default())
+			if err := h.Init(); err != nil {
+				t.Fatalf("init: %v", err)
+			}
+			t.Cleanup(func() {
+				if err := h.Close(); err != nil {
+					t.Errorf("close: %v", err)
+				}
+			})
+
+			err = h.applyUpdateSet(t.Context(), index, []*ltx.FileInfo{&info})
+			want := fmt.Sprintf("ltx transaction range %s-%s does not match requested %s-%s",
+				object.info.MinTXID, object.info.MaxTXID, info.MinTXID, info.MaxTXID)
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("apply error=%v", err)
+			}
+		})
+	}
+}
+
+func TestHydrator_ApplyUpdates_WholeFileTruncatedTail(t *testing.T) {
+	fixture := buildLTXFixtureWithPages(t, 2, 4096, []uint32{1, 2, 3, 4, 5, 6, 7, 8}, 'g')
+	baseClient := newMockReplicaClient()
+	baseClient.addFixture(t, fixture)
+	index, err := FetchPageIndex(t.Context(), baseClient, fixture.info)
+	if err != nil {
+		t.Fatalf("fetch page index: %v", err)
+	}
+
+	var pageBlockEnd int64
+	for _, elem := range index {
+		if end := elem.Offset + elem.Size; end > pageBlockEnd {
+			pageBlockEnd = end
+		}
+	}
+	truncatedSize := pageBlockEnd + ltx.PageHeaderSize + 4
+	if truncatedSize >= int64(len(fixture.data)) {
+		t.Fatalf("truncated size=%d, fixture size=%d", truncatedSize, len(fixture.data))
+	}
+
+	client := newMockReplicaClient()
+	client.addFixture(t, &ltxFixture{
+		info: fixture.info,
+		data: append([]byte(nil), fixture.data[:truncatedSize]...),
+	})
+	h := NewHydrator(filepath.Join(t.TempDir(), "hydration.db"), false, 4096, client, slog.Default())
+	if err := h.Init(); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := h.Close(); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	})
+
+	if err := h.applyUpdateSet(t.Context(), index, []*ltx.FileInfo{fixture.info}); err == nil {
+		t.Fatal("expected truncated tail error")
+	}
+}
+
+func TestHydrator_ApplyUpdates_WholeFileBoundedTailRead(t *testing.T) {
+	const maxReadSize = 16 * 1024
+
+	pgnos := make([]uint32, 16384)
+	for i := range pgnos {
+		pgnos[i] = uint32(i + 1)
+	}
+	fixture := buildLTXFixtureWithPages(t, 2, 512, pgnos, 'g')
+	baseClient := newMockReplicaClient()
+	baseClient.addFixture(t, fixture)
+	index, err := FetchPageIndex(t.Context(), baseClient, fixture.info)
+	if err != nil {
+		t.Fatalf("fetch page index: %v", err)
+	}
+
+	var pageBlockEnd int64
+	for _, elem := range index {
+		if end := elem.Offset + elem.Size; end > pageBlockEnd {
+			pageBlockEnd = end
+		}
+	}
+	tailSize := fixture.info.Size - pageBlockEnd - ltx.PageHeaderSize
+	if tailSize <= maxReadSize {
+		t.Fatalf("tail size=%d, want greater than %d", tailSize, maxReadSize)
+	}
+
+	client := &boundedWholeReadReplicaClient{
+		mockReplicaClient: baseClient,
+		maxReadSize:       maxReadSize,
+	}
+	h := NewHydrator(filepath.Join(t.TempDir(), "hydration.db"), false, 512, client, slog.Default())
+	if err := h.Init(); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := h.Close(); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	})
+
+	if err := h.applyUpdateSet(t.Context(), index, []*ltx.FileInfo{fixture.info}); err != nil {
+		t.Fatalf("apply updates: %v", err)
+	}
+	if got := client.largestRead.Load(); got > maxReadSize {
+		t.Fatalf("largest read=%d, want at most %d", got, maxReadSize)
+	}
+}
+
+func TestHydrator_ApplyUpdates_WholeFileBeyondLockPage(t *testing.T) {
+	client := newMockReplicaClient()
+	pgno := ltx.LockPgno(4096) + 1
+	fixture := buildLTXFixtureWithPages(t, 2, 4096, []uint32{1, 2, 3, 4, 5, 6, 7, pgno}, 'n')
+	client.addFixture(t, fixture)
+
+	index, err := FetchPageIndex(t.Context(), client, fixture.info)
+	if err != nil {
+		t.Fatalf("fetch page index: %v", err)
+	}
+	client.openCount.Store(0)
+	client.wholeOpenCount.Store(0)
+
+	h := NewHydrator(filepath.Join(t.TempDir(), "hydration.db"), false, 4096, client, slog.Default())
+	if err := h.Init(); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := h.Close(); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	})
+
+	if err := h.applyUpdateSet(t.Context(), index, []*ltx.FileInfo{fixture.info}); err != nil {
+		t.Fatalf("apply updates: %v", err)
+	}
+	if got, want := client.openCount.Load(), uint64(1); got != want {
+		t.Fatalf("open count=%d, want %d", got, want)
+	}
+	if got, want := client.wholeOpenCount.Load(), uint64(1); got != want {
+		t.Fatalf("whole open count=%d, want %d", got, want)
+	}
+
+	buf := make([]byte, 4096)
+	off := int64(pgno-1) * 4096
+	if _, err := h.ReadAt(buf, off); err != nil {
+		t.Fatalf("read page beyond lock page: %v", err)
+	}
+	if !bytes.Equal(buf, bytes.Repeat([]byte{'n'}, 4096)) {
+		t.Fatal("page beyond lock page data mismatch")
+	}
+}
+
+func TestHydrator_ApplyUpdates_SparseFile(t *testing.T) {
+	client := newMockReplicaClient()
+	fixture := buildLTXFixtureWithPages(t, 2, 4096, []uint32{1, 2, 3, 4, 5, 6, 7, 8}, 'h')
+	client.addFixture(t, fixture)
+
+	index, err := FetchPageIndex(t.Context(), client, fixture.info)
+	if err != nil {
+		t.Fatalf("fetch page index: %v", err)
+	}
+	updates := map[uint32]ltx.PageIndexElem{2: index[2]}
+	client.openCount.Store(0)
+	client.wholeOpenCount.Store(0)
+
+	h := NewHydrator(filepath.Join(t.TempDir(), "hydration.db"), false, 4096, client, slog.Default())
+	if err := h.Init(); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := h.Close(); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	})
+
+	if err := h.applyUpdateSet(t.Context(), updates, []*ltx.FileInfo{fixture.info}); err != nil {
+		t.Fatalf("apply updates: %v", err)
+	}
+	if got, want := client.openCount.Load(), uint64(1); got != want {
+		t.Fatalf("open count=%d, want %d", got, want)
+	}
+	if got := client.wholeOpenCount.Load(); got != 0 {
+		t.Fatalf("whole open count=%d, want 0", got)
+	}
+}
+
+func TestHydrator_ApplyUpdates_ReadDuringFetch(t *testing.T) {
+	baseClient := newMockReplicaClient()
+	fixture := buildLTXFixtureWithPages(t, 2, 4096, []uint32{1, 2, 3, 4, 5, 6, 7, 8}, 'i')
+	baseClient.addFixture(t, fixture)
+
+	index, err := FetchPageIndex(t.Context(), baseClient, fixture.info)
+	if err != nil {
+		t.Fatalf("fetch page index: %v", err)
+	}
+
+	client := &blockingOpenReplicaClient{
+		mockReplicaClient: baseClient,
+		started:           make(chan struct{}),
+		release:           make(chan struct{}),
+	}
+	h := NewHydrator(filepath.Join(t.TempDir(), "hydration.db"), false, 4096, client, slog.Default())
+	if err := h.Init(); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := h.Close(); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	})
+	if err := h.WritePage(1, bytes.Repeat([]byte{'x'}, 4096)); err != nil {
+		t.Fatalf("write page: %v", err)
+	}
+
+	client.block.Store(true)
+	applyErr := make(chan error, 1)
+	go func() {
+		applyErr <- h.applyUpdateSet(t.Context(), index, []*ltx.FileInfo{fixture.info})
+	}()
+
+	select {
+	case <-client.started:
+	case <-time.After(time.Second):
+		t.Fatal("apply did not start remote fetch")
+	}
+
+	readErr := make(chan error, 1)
+	go func() {
+		_, err := h.ReadAt(make([]byte, 4096), 0)
+		readErr <- err
+	}()
+
+	select {
+	case err := <-readErr:
+		if err != nil {
+			t.Fatalf("read during fetch: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("read blocked during remote fetch")
+	}
+
+	close(client.release)
+	if err := <-applyErr; err != nil {
+		t.Fatalf("apply updates: %v", err)
+	}
+}
+
+func TestVFSFile_Hydration_ReadDuringIncrementalFetch(t *testing.T) {
+	baseClient := newMockReplicaClient()
+	pgnos := make([]uint32, 2048)
+	for i := range pgnos {
+		pgnos[i] = uint32(i + 1)
+	}
+	initial := buildLTXFixtureWithPages(t, 1, 4096, pgnos, 'j')
+	if initial.info.Size <= DefaultEstimatedPageIndexSize {
+		t.Fatalf("fixture size=%d, want greater than %d", initial.info.Size, DefaultEstimatedPageIndexSize)
+	}
+	baseClient.addFixture(t, initial)
+	client := &blockingOpenReplicaClient{
+		mockReplicaClient: baseClient,
+		started:           make(chan struct{}),
+		release:           make(chan struct{}),
+	}
+
+	f := NewVFSFile(client, "test.db", slog.Default())
+	f.hydrationPath = filepath.Join(t.TempDir(), "hydration.db")
+	f.PollInterval = time.Hour
+	if err := f.Open(); err != nil {
+		t.Fatalf("open vfs file: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := f.Close(); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	})
+
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for !f.hydrator.Complete() {
+		select {
+		case <-deadline.C:
+			t.Fatal("hydration did not complete")
+		case <-ticker.C:
+		}
+	}
+
+	client.wholeOpenCount.Store(0)
+	baseClient.addFixture(t, buildLTXFixtureWithPages(t, 2, 4096, pgnos, 'k'))
+	client.block.Store(true)
+	pollErr := make(chan error, 1)
+	go func() {
+		pollErr <- f.pollReplicaClient(f.ctx)
+	}()
+
+	select {
+	case <-client.started:
+	case <-time.After(time.Second):
+		t.Fatal("poll did not start hydration fetch")
+	}
+
+	readData := make([]byte, 4096)
+	readErr := make(chan error, 1)
+	off := int64(pgnos[len(pgnos)-1]-1) * 4096
+	go func() {
+		_, err := f.ReadAt(readData, off)
+		readErr <- err
+	}()
+
+	select {
+	case err := <-readErr:
+		if err != nil {
+			t.Fatalf("read during fetch: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("read blocked during hydration fetch")
+	}
+	if !bytes.Equal(readData, bytes.Repeat([]byte{'k'}, 4096)) {
+		t.Fatal("read during hydration fetch returned stale data")
+	}
+
+	close(client.release)
+	if err := <-pollErr; err != nil {
+		t.Fatalf("poll replica client: %v", err)
+	}
+
+	buf := make([]byte, 4096)
+	if _, err := f.ReadAt(buf, off); err != nil {
+		t.Fatalf("read updated page: %v", err)
+	}
+	if !bytes.Equal(buf, bytes.Repeat([]byte{'k'}, 4096)) {
+		t.Fatal("updated page data mismatch")
+	}
+	if got, want := client.wholeOpenCount.Load(), uint64(1); got != want {
+		t.Fatalf("whole open count=%d, want %d", got, want)
+	}
+}
+
+func TestVFSFile_Hydration_ApplyFailureFallsBackToRemote(t *testing.T) {
+	baseClient := newMockReplicaClient()
+	pgnos := make([]uint32, 2048)
+	for i := range pgnos {
+		pgnos[i] = uint32(i + 1)
+	}
+	baseClient.addFixture(t, buildLTXFixtureWithPages(t, 1, 4096, pgnos, 'l'))
+	openErr := errors.New("whole file unavailable")
+	client := &failingWholeOpenReplicaClient{
+		mockReplicaClient: baseClient,
+		err:               openErr,
+	}
+
+	f := NewVFSFile(client, "test.db", slog.Default())
+	f.hydrationPath = filepath.Join(t.TempDir(), "hydration.db")
+	f.PollInterval = time.Hour
+	if err := f.Open(); err != nil {
+		t.Fatalf("open vfs file: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := f.Close(); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	})
+
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for !f.hydrator.Complete() {
+		select {
+		case <-deadline.C:
+			t.Fatal("hydration did not complete")
+		case <-ticker.C:
+		}
+	}
+
+	baseClient.addFixture(t, buildLTXFixtureWithPages(t, 2, 4096, pgnos, 'm'))
+	client.fail.Store(true)
+	if err := f.pollReplicaClient(f.ctx); !errors.Is(err, openErr) {
+		t.Fatalf("poll error=%v, want %v", err, openErr)
+	}
+	if f.hydrator.Complete() {
+		t.Fatal("hydrated reads remained enabled after apply failure")
+	}
+	if err := f.hydrator.Err(); !errors.Is(err, openErr) {
+		t.Fatalf("hydration error=%v, want %v", err, openErr)
+	}
+
+	buf := make([]byte, 4096)
+	off := int64(pgnos[len(pgnos)-1]-1) * 4096
+	if _, err := f.ReadAt(buf, off); err != nil {
+		t.Fatalf("read remote fallback: %v", err)
+	}
+	if !bytes.Equal(buf, bytes.Repeat([]byte{'m'}, 4096)) {
+		t.Fatal("remote fallback data mismatch")
+	}
+}
+
+func TestVFSFile_Hydration_FailedApplyDoesNotReenableOnUnlock(t *testing.T) {
+	openErr := errors.New("injected whole-file failure")
+	baseClient := newMockReplicaClient()
+	pgnos := make([]uint32, 2048)
+	for i := range pgnos {
+		pgnos[i] = uint32(i + 1)
+	}
+	baseClient.addFixture(t, buildLTXFixtureWithPages(t, 1, 4096, pgnos, 'a'))
+	client := &failingWholeOpenReplicaClient{
+		mockReplicaClient: baseClient,
+		err:               openErr,
+	}
+
+	f := NewVFSFile(client, "test.db", slog.Default())
+	f.hydrationPath = filepath.Join(t.TempDir(), "hydration.db")
+	f.PollInterval = time.Hour
+	if err := f.Open(); err != nil {
+		t.Fatalf("open vfs file: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := f.Close(); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	})
+	waitForHydration(t, f)
+
+	// Simulate deferred-ready state (hydration finished while LockShared was held).
+	if err := f.Lock(sqlite3vfs.LockShared); err != nil {
+		t.Fatalf("lock shared: %v", err)
+	}
+	f.mu.Lock()
+	f.hydrator.Disable()
+	f.hydrationReady = true
+	f.mu.Unlock()
+
+	baseClient.addFixture(t, buildLTXFixtureWithPages(t, 2, 4096, pgnos, 'b'))
+	client.fail.Store(true)
+	if err := f.pollReplicaClient(t.Context()); !errors.Is(err, openErr) {
+		t.Fatalf("poll error=%v, want %v", err, openErr)
+	}
+
+	// Unlock must not re-enable a failed hydrator, even if SetComplete is called directly.
+	if err := f.Unlock(sqlite3vfs.LockNone); err != nil {
+		t.Fatalf("unlock: %v", err)
+	}
+	f.hydrator.SetComplete()
+	if f.hydrator.Complete() {
+		t.Fatal("hydrated reads were re-enabled after fatal apply failure")
+	}
+	if err := f.hydrator.Err(); !errors.Is(err, openErr) {
+		t.Fatalf("hydration error=%v, want %v", err, openErr)
+	}
+
+	buf := make([]byte, 4096)
+	if _, err := f.ReadAt(buf, 4096); err != nil {
+		t.Fatalf("read remote fallback: %v", err)
+	}
+	if !bytes.Equal(buf, bytes.Repeat([]byte{'b'}, 4096)) {
+		t.Fatalf("remote fallback page 2=%q, want 'b'", buf[0])
+	}
+}
+
+func TestVFSFile_Hydration_ShrinkMidFetchPreservesUnchangedPages(t *testing.T) {
+	baseClient := newMockReplicaClient()
+	pgnos1 := make([]uint32, 2049)
+	for i := range pgnos1 {
+		pgnos1[i] = uint32(i + 1)
+	}
+	baseClient.addFixture(t, buildLTXFixtureWithPages(t, 1, 4096, pgnos1, 'a'))
+	client := &blockingOpenReplicaClient{
+		mockReplicaClient: baseClient,
+		started:           make(chan struct{}),
+		release:           make(chan struct{}),
+	}
+
+	f := NewVFSFile(client, "test.db", slog.Default())
+	f.hydrationPath = filepath.Join(t.TempDir(), "hydration.db")
+	f.PollInterval = time.Hour
+	if err := f.Open(); err != nil {
+		t.Fatalf("open vfs file: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := f.Close(); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	})
+	waitForHydration(t, f)
+
+	// Incremental shrink from 2049 pages to 2048 pages, leaving page 2 unchanged.
+	pgnos2 := make([]uint32, 0, 2047)
+	pgnos2 = append(pgnos2, 1)
+	for pg := uint32(3); pg <= 2048; pg++ {
+		pgnos2 = append(pgnos2, pg)
+	}
+	baseClient.addFixture(t, buildLTXFixtureWithPages(t, 2, 4096, pgnos2, 'b'))
+	client.block.Store(true)
+
+	pollDone := make(chan error, 1)
+	go func() {
+		pollDone <- f.pollReplicaClient(f.ctx)
+	}()
+
+	select {
+	case <-client.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for whole-file hydration fetch")
+	}
+
+	// Acquire LockShared mid-fetch so snapshot creation is skipped on applyMu contention.
+	if err := f.Lock(sqlite3vfs.LockShared); err != nil {
+		t.Fatalf("lock shared: %v", err)
+	}
+	close(client.release)
+	if err := <-pollDone; err != nil {
+		t.Fatalf("poll shrink: %v", err)
+	}
+
+	buf := make([]byte, 4096)
+	if _, err := f.ReadAt(buf, 4096); err != nil {
+		t.Fatalf("read unchanged page 2 after shrink: %v", err)
+	}
+	if !bytes.Equal(buf, bytes.Repeat([]byte{'a'}, 4096)) {
+		t.Fatalf("page 2=%q, want 'a'", buf[0])
+	}
+	if _, err := f.ReadAt(buf, 8192); err != nil {
+		t.Fatalf("read updated page 3 after shrink: %v", err)
+	}
+	if !bytes.Equal(buf, bytes.Repeat([]byte{'b'}, 4096)) {
+		t.Fatalf("page 3=%q, want 'b'", buf[0])
+	}
+	if _, err := f.ReadAt(buf, 2048*4096); err == nil {
+		t.Fatal("expected pruned page 2049 to return page not found")
+	}
+
+	// Hold LockShared through the next poll (which modifies page 2 and grows back to 2049 pages).
+	baseClient.addFixture(t, buildLTXFixtureWithPages(t, 3, 4096, []uint32{2, 2049}, 'c'))
+	if err := f.pollReplicaClient(t.Context()); err != nil {
+		t.Fatalf("poll growth while locked: %v", err)
+	}
+	if _, err := f.ReadAt(buf, 4096); err != nil {
+		t.Fatalf("repeatable read page 2 during next poll: %v", err)
+	}
+	if !bytes.Equal(buf, bytes.Repeat([]byte{'a'}, 4096)) {
+		t.Fatalf("page 2 during shared lock=%q, want 'a'", buf[0])
+	}
+
+	if err := f.Unlock(sqlite3vfs.LockNone); err != nil {
+		t.Fatalf("unlock: %v", err)
+	}
+	if _, err := f.ReadAt(buf, 4096); err != nil {
+		t.Fatalf("read page 2 after unlock: %v", err)
+	}
+	if !bytes.Equal(buf, bytes.Repeat([]byte{'c'}, 4096)) {
+		t.Fatalf("page 2 after unlock=%q, want 'c'", buf[0])
+	}
+}
+
+func TestHydrator_ApplyUpdates_PersistentFailureInvalidatesMetaAndTaints(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "hydration.db")
+
+	baseClient := newMockReplicaClient()
+	fx1 := buildLTXFixtureWithPages(t, 1, 4096, []uint32{1, 2, 3, 4}, 'a')
+	baseClient.addFixture(t, fx1)
+
+	h1 := NewHydrator(path, true, 4096, baseClient, slog.Default())
+	if err := h1.Init(); err != nil {
+		t.Fatalf("init h1: %v", err)
+	}
+	if err := h1.Restore(t.Context(), []*ltx.FileInfo{fx1.info}); err != nil {
+		t.Fatalf("restore h1: %v", err)
+	}
+	if err := h1.Close(); err != nil {
+		t.Fatalf("close h1: %v", err)
+	}
+
+	// Reopen persistent hydrator; .meta exists at TXID 1.
+	h2 := NewHydrator(path, true, 4096, baseClient, slog.Default())
+	if err := h2.Init(); err != nil {
+		t.Fatalf("init h2: %v", err)
+	}
+	if got := h2.TXID(); got != 1 {
+		t.Fatalf("resumed txid=%d, want 1", got)
+	}
+
+	// Dense fx2 (16 pages) runs in the whole-file loop first (mutating the file), then sparse fx3
+	// fails in the per-page loop because it is absent from baseClient.
+	pgnos2 := make([]uint32, 16)
+	for i := range pgnos2 {
+		pgnos2[i] = uint32(i + 1)
+	}
+	fx2 := buildLTXFixtureWithPages(t, 2, 4096, pgnos2, 'b')
+	fx3 := buildLTXFixtureWithPages(t, 3, 4096, []uint32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17}, 'c')
+	baseClient.addFixture(t, fx2)
+	idx2, err := FetchPageIndex(t.Context(), baseClient, fx2.info)
+	if err != nil {
+		t.Fatalf("fetch idx2: %v", err)
+	}
+	tmpClient := newMockReplicaClient()
+	tmpClient.addFixture(t, fx3)
+	idx3, err := FetchPageIndex(t.Context(), tmpClient, fx3.info)
+	if err != nil {
+		t.Fatalf("fetch idx3: %v", err)
+	}
+
+	updates := make(map[uint32]ltx.PageIndexElem, len(idx2)+1)
+	for k, v := range idx2 {
+		updates[k] = v
+	}
+	updates[17] = idx3[17]
+	baseClient.wholeOpenCount.Store(0)
+	if err := h2.applyUpdateSet(t.Context(), updates, []*ltx.FileInfo{fx2.info, fx3.info}); err == nil {
+		t.Fatal("expected error from missing sparse page")
+	}
+	if got := baseClient.wholeOpenCount.Load(); got != 1 {
+		t.Fatalf("whole open count=%d, want 1", got)
+	}
+
+	// Even before Close(), .meta must already be removed so a crash cannot resume TXID 1 with mixed pages.
+	if _, err := os.Stat(h2.metaPath()); !os.IsNotExist(err) {
+		t.Fatalf("meta file still exists after mutation: err=%v", err)
+	}
+	if !h2.tainted.Load() {
+		t.Fatal("expected hydrator to be tainted after partial failure")
+	}
+	if err := h2.Close(); err != nil {
+		t.Fatalf("close h2: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("tainted persistent hydration file was not removed on close: err=%v", err)
+	}
+}
+
 func TestHydrator_Close_Persistent(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "hydration.db")
@@ -1416,6 +2436,40 @@ func TestHydrator_Close_Persistent(t *testing.T) {
 	}
 	if got := strings.TrimSpace(string(data)); got != "5" {
 		t.Fatalf("expected meta TXID=5, got %q", got)
+	}
+}
+
+func TestHydrator_Restore_WriteFailure(t *testing.T) {
+	stack := make([]byte, 1<<20)
+	before := strings.Count(string(stack[:runtime.Stack(stack, true)]), "(*Hydrator).Restore.func")
+	client := newMockReplicaClient()
+	client.closeErr = errors.New("injected hydration input close failure")
+	pgnos := make([]uint32, 100)
+	for i := range pgnos {
+		pgnos[i] = uint32(i + 1)
+	}
+	fixture := buildLTXFixtureWithPages(t, 1, 4096, pgnos, 'a')
+	client.addFixture(t, fixture)
+
+	h := NewHydrator(filepath.Join(t.TempDir(), "hydration.db"), true, 4096, client, slog.Default())
+	if err := h.Init(); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Restore(t.Context(), []*ltx.FileInfo{fixture.info}); !errors.Is(err, client.closeErr) || !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("expected hydration closed-file and input-close errors, got %v", err)
+	}
+	for deadline := time.Now().Add(time.Second); ; {
+		after := strings.Count(string(stack[:runtime.Stack(stack, true)]), "(*Hydrator).Restore.func")
+		if after <= before {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("hydration compactor outlived failed restore")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 
@@ -1731,6 +2785,368 @@ func TestVFSFile_PollLevel1RepointsPageBelowWatermark(t *testing.T) {
 	}
 	if buf[0] != 'b' {
 		t.Fatalf("retained L1 page = %q, want 'b'", buf[0])
+	}
+}
+
+func TestVFSFile_PollIdleSnapshotListRate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := newCountingReplicaClient()
+		f := NewVFSFile(client, "test.db", slog.Default())
+		for range 180 {
+			if err := f.pollReplicaClient(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(time.Second)
+		}
+		if got := client.snapshotCalls.Load(); got != 3 {
+			t.Fatalf("snapshot LIST calls=%d, want 3 across 180 idle polls", got)
+		}
+		if got := client.calls.Load() - client.snapshotCalls.Load(); got != 360 {
+			t.Fatalf("L0/L1 LIST calls=%d, want 360", got)
+		}
+	})
+}
+
+func TestVFSFile_PollIdleSnapshotEventually(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := newMockReplicaClient()
+		snapshot := buildLTXFixtureRange(t, 1, 2, 'a')
+		snapshot.info.Level = SnapshotLevel
+		client.addFixture(t, snapshot)
+		f := NewVFSFile(client, "test.db", slog.Default())
+		f.PollInterval = time.Hour
+		if err := f.Open(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = f.Close() })
+		if err := f.pollReplicaClient(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		snapshot = buildLTXFixtureRange(t, 1, 6, 'b')
+		snapshot.info.Level = SnapshotLevel
+		client.addFixture(t, snapshot)
+		for range 59 {
+			time.Sleep(time.Second)
+			if err := f.pollReplicaClient(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if f.Pos().TXID != 2 {
+				t.Fatalf("snapshot adopted before cadence elapsed: %s", f.Pos().TXID)
+			}
+		}
+		time.Sleep(time.Second)
+		if err := f.pollReplicaClient(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if f.Pos().TXID != 6 {
+			t.Fatalf("snapshot not adopted after one minute: %s", f.Pos().TXID)
+		}
+		snapshot = buildLTXFixtureRange(t, 1, 8, 'c')
+		snapshot.info.Level = SnapshotLevel
+		client.addFixture(t, snapshot)
+		if err := f.pollReplicaClient(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if f.Pos().TXID != 8 {
+			t.Fatalf("progress did not reset reconciliation: %s", f.Pos().TXID)
+		}
+	})
+}
+
+func TestVFSFile_PollSnapshotGapBypassesIdleCadence(t *testing.T) {
+	f, client := openVFSFileAtSnapshot(t, 2, 'a')
+	if err := f.pollReplicaClient(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := buildLTXFixtureRange(t, 1, 6, 'b')
+	snapshot.info.Level = SnapshotLevel
+	client.addFixture(t, snapshot)
+	tail := buildLTXFixtureRange(t, 7, 8, 'c')
+	tail.info.Level = 1
+	client.addFixture(t, tail)
+	if err := f.pollReplicaClient(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if f.Pos().TXID != 8 {
+		t.Fatalf("gap recovery delayed: %s", f.Pos().TXID)
+	}
+}
+
+func TestVFSFile_PollIdleSnapshot(t *testing.T) {
+	f, client := openVFSFileAtSnapshot(t, 2, 'a')
+	snapshot := buildLTXFixtureRange(t, 1, 6, 'b')
+	snapshot.info.Level = SnapshotLevel
+	snapshot.info.CreatedAt = f.LatestLTXTime().Add(time.Hour)
+	client.addFixture(t, snapshot)
+	if err := f.pollReplicaClient(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if f.Pos().TXID != 6 {
+		t.Fatalf("idle reader at %s", f.Pos().TXID)
+	}
+	if got := f.LatestLTXTime(); !got.Equal(snapshot.info.CreatedAt) {
+		t.Fatalf("latest LTX time=%v, want snapshot time %v", got, snapshot.info.CreatedAt)
+	}
+	buf := make([]byte, 4096)
+	if _, err := f.ReadAt(buf, 0); err != nil {
+		t.Fatal(err)
+	}
+	if buf[0] != 'b' {
+		t.Fatalf("snapshot page=%q", buf[0])
+	}
+}
+
+func TestVFSFile_PollSnapshotBehindGlobalPosition(t *testing.T) {
+	f, client := openVFSFileAtSnapshot(t, 2, 'a')
+	for txid := ltx.TXID(3); txid <= 8; txid++ {
+		client.addFixture(t, buildLTXFixture(t, txid, 'c'))
+	}
+	if err := f.pollReplicaClient(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if f.Pos().TXID != 8 {
+		t.Fatal(f.Pos())
+	}
+	snapshot := buildLTXFixtureRange(t, 1, 6, 'b')
+	snapshot.info.Level = SnapshotLevel
+	client.addFixture(t, snapshot)
+	oldL1 := buildLTXFixtureRange(t, 5, 6, 'b')
+	oldL1.info.Level = 1
+	client.addFixture(t, oldL1)
+	client.mu.Lock()
+	delete(client.data, client.key(snapshot.info))
+	client.mu.Unlock()
+	if err := f.pollReplicaClient(t.Context()); err != nil {
+		t.Fatalf("read snapshot behind global position: %v", err)
+	}
+	if f.Pos().TXID != 8 {
+		t.Fatalf("position regressed: %s", f.Pos().TXID)
+	}
+}
+
+func TestVFSFile_PollPrefersStraddlerToSnapshot(t *testing.T) {
+	f, client := openVFSFileAtSnapshot(t, 2, 'a')
+	straddler := buildLTXFixtureRange(t, 1, 8, 'c')
+	straddler.info.Level = 1
+	client.addFixture(t, straddler)
+	client.addFixture(t, buildLTXFixture(t, 5, 'b'))
+	snapshot := buildLTXFixtureRange(t, 1, 6, 'b')
+	snapshot.info.Level = SnapshotLevel
+	client.addFixture(t, snapshot)
+	client.mu.Lock()
+	delete(client.data, client.key(snapshot.info))
+	client.mu.Unlock()
+	if err := f.pollReplicaClient(t.Context()); err != nil {
+		t.Fatalf("read unnecessary snapshot: %v", err)
+	}
+	if f.Pos().TXID != 8 {
+		t.Fatalf("reader at %s", f.Pos().TXID)
+	}
+}
+
+func TestVFSFile_PollSnapshotGapReplacesIndex(t *testing.T) {
+	for _, locked := range []bool{false, true} {
+		t.Run(fmt.Sprint(locked), func(t *testing.T) {
+			client := newMockReplicaClient()
+			prefix := buildLTXFixtureRangeWithPages(t, 1, 2, 4096, []uint32{1, 2, 3}, 'a')
+			prefix.info.Level = SnapshotLevel
+			client.addFixture(t, prefix)
+			f := NewVFSFile(client, "snapshot-gap.db", slog.Default())
+			if err := f.Open(); err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			oldL1 := buildLTXFixtureRangeWithPages(t, 1, 2, 4096, []uint32{1, 2, 3}, 'a')
+			oldL1.info.Level = 1
+			client.addFixture(t, oldL1)
+			buf := make([]byte, 4096)
+			if _, err := f.ReadAt(buf, 0); err != nil {
+				t.Fatal(err)
+			}
+			// Warm page 3 in the LRU cache before the shrink so we verify cache purge.
+			if _, err := f.ReadAt(buf, 8192); err != nil {
+				t.Fatal(err)
+			}
+			if buf[0] != 'a' {
+				t.Fatalf("initial page 3=%q, want a", buf[0])
+			}
+			if locked {
+				if err := f.Lock(sqlite3vfs.LockShared); err != nil {
+					t.Fatal(err)
+				}
+			}
+			snapshot := buildLTXFixtureRangeWithPages(t, 1, 6, 4096, []uint32{1, 2}, 'b')
+			snapshot.info.Level = SnapshotLevel
+			client.addFixture(t, snapshot)
+			client.addFixture(t, buildLTXFixtureWithPage(t, 7, 4096, 2, 'c'))
+			if err := f.pollReplicaClient(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if locked {
+				if _, err := f.ReadAt(buf, 0); err != nil {
+					t.Fatal(err)
+				}
+				if buf[0] != 'a' {
+					t.Fatalf("active reader changed: %q", buf[0])
+				}
+				if err := f.Unlock(sqlite3vfs.LockNone); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := f.ReadAt(buf, 0); err != nil {
+				t.Fatal(err)
+			}
+			if buf[0] != 'b' {
+				t.Fatalf("snapshot page=%q", buf[0])
+			}
+			if _, err := f.ReadAt(buf, 4096); err != nil {
+				t.Fatal(err)
+			}
+			if buf[0] != 'c' {
+				t.Fatalf("tail page=%q", buf[0])
+			}
+			if _, err := f.ReadAt(buf, 8192); err == nil {
+				t.Fatal("retired page remains readable")
+			}
+		})
+	}
+}
+
+func TestVFSFile_PollMixedSnapshotL0AndL1Gap(t *testing.T) {
+	f, client := openVFSFileAtSnapshot(t, 2, 'a')
+
+	snapshot := buildLTXFixtureRangeWithPages(t, 1, 6, 4096, []uint32{1, 2, 3}, 's')
+	snapshot.info.Level = SnapshotLevel
+	client.addFixture(t, snapshot)
+
+	for txid := ltx.TXID(7); txid <= 9; txid++ {
+		client.addFixture(t, buildLTXFixtureRangeWithPages(t, txid, txid, 4096, []uint32{2, 3}, 'l'))
+	}
+	l1 := buildLTXFixtureRangeWithPages(t, 10, 12, 4096, []uint32{3}, 'c')
+	l1.info.Level = 1
+	client.addFixture(t, l1)
+
+	if err := f.pollReplicaClient(t.Context()); err != nil {
+		t.Fatalf("poll mixed snapshot+L0+L1: %v", err)
+	}
+	if f.Pos().TXID != 12 {
+		t.Fatalf("pos=%s, want 12", f.Pos().TXID)
+	}
+
+	buf := make([]byte, 4096)
+	for pgno, want := range map[uint32]byte{1: 's', 2: 'l', 3: 'c'} {
+		if _, err := f.ReadAt(buf, int64(pgno-1)*4096); err != nil {
+			t.Fatalf("read page %d: %v", pgno, err)
+		}
+		if buf[0] != want {
+			t.Fatalf("page %d=%q, want %q", pgno, buf[0], want)
+		}
+	}
+}
+
+func TestVFSFile_PollHydratedSnapshotShrinkTruncates(t *testing.T) {
+	client := newMockReplicaClient()
+	prefix := buildLTXFixtureRangeWithPages(t, 1, 2, 4096, []uint32{1, 2, 3}, 'a')
+	prefix.info.Level = SnapshotLevel
+	client.addFixture(t, prefix)
+
+	f := NewVFSFile(client, "hydrated-shrink.db", slog.Default())
+	f.hydrationPath = filepath.Join(t.TempDir(), "hydrated-shrink.db")
+	if err := f.Open(); err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	waitForHydration(t, f)
+
+	snapshot := buildLTXFixtureRangeWithPages(t, 1, 6, 4096, []uint32{1, 2}, 'b')
+	snapshot.info.Level = SnapshotLevel
+	client.addFixture(t, snapshot)
+
+	if err := f.pollReplicaClient(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if f.Pos().TXID != 6 {
+		t.Fatalf("pos=%s, want 6", f.Pos().TXID)
+	}
+
+	buf := make([]byte, 4096)
+	if _, err := f.ReadAt(buf, 0); err != nil {
+		t.Fatal(err)
+	}
+	if buf[0] != 'b' {
+		t.Fatalf("page 1=%q, want b", buf[0])
+	}
+	if n, err := f.ReadAt(buf, 8192); err == nil && n != 0 {
+		t.Fatalf("retired page 3 still readable from truncated hydrated file: n=%d", n)
+	}
+	fi, err := os.Stat(f.hydrationPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Size() != 8192 {
+		t.Fatalf("hydrated file size=%d, want 8192", fi.Size())
+	}
+}
+
+func TestVFSFile_HydrationCatchUpAcrossSnapshotAdoption(t *testing.T) {
+	client := newMockReplicaClient()
+	prefix := buildLTXFixtureRangeWithPages(t, 1, 2, 4096, []uint32{1, 2}, 'a')
+	prefix.info.Level = SnapshotLevel
+	client.addFixture(t, prefix)
+
+	h := NewHydrator(filepath.Join(t.TempDir(), "catchup.db"), false, 4096, client, slog.Default())
+	if err := h.Init(); err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	if err := h.Restore(t.Context(), []*ltx.FileInfo{prefix.info}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an unhealable L0 gap covered by snapshot 1-6 (no L0 3..6).
+	snapshot := buildLTXFixtureRangeWithPages(t, 1, 6, 4096, []uint32{1, 2}, 'b')
+	snapshot.info.Level = SnapshotLevel
+	client.addFixture(t, snapshot)
+
+	if err := h.CatchUp(t.Context(), 2, 6); err != nil {
+		t.Fatalf("CatchUp across snapshot adoption: %v", err)
+	}
+	if h.TXID() != 6 {
+		t.Fatalf("hydrator txid=%s, want 6", h.TXID())
+	}
+	buf := make([]byte, 4096)
+	if _, err := h.ReadAt(buf, 0); err != nil {
+		t.Fatal(err)
+	}
+	if buf[0] != 'b' {
+		t.Fatalf("hydrated page 1=%q, want b", buf[0])
+	}
+}
+
+func TestVFSFile_PollSnapshotCoveredGap(t *testing.T) {
+	for _, level := range []int{0, 1} {
+		t.Run(fmt.Sprint(level), func(t *testing.T) {
+			f, client := openVFSFileAtSnapshot(t, 2, 'a')
+			snapshot := buildLTXFixtureRange(t, 1, 6, 'b')
+			snapshot.info.Level = SnapshotLevel
+			client.addFixture(t, snapshot)
+			tail := buildLTXFixtureRange(t, 7, 8, 'c')
+			tail.info.Level = level
+			client.addFixture(t, tail)
+			if err := f.pollReplicaClient(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if f.Pos().TXID != 8 {
+				t.Fatalf("reader stalled at %s", f.Pos().TXID)
+			}
+			buf := make([]byte, 4096)
+			if _, err := f.ReadAt(buf, 0); err != nil {
+				t.Fatal(err)
+			}
+			if buf[0] != 'c' {
+				t.Fatalf("page=%q, want c", buf[0])
+			}
+		})
 	}
 }
 
@@ -2539,6 +3955,12 @@ func TestVFSFile_Hydration_CompletionPreservesActiveRead(t *testing.T) {
 }
 
 func TestHydrator_Restore_CancelsSourceOnWriteError(t *testing.T) {
+	t.Run("ContextUnblocksRead", func(t *testing.T) { testHydratorRestoreWriteError(t, false) })
+	t.Run("CloseUnblocksRead", func(t *testing.T) { testHydratorRestoreWriteError(t, true) })
+}
+
+func testHydratorRestoreWriteError(t *testing.T, closeUnblocksRead bool) {
+	t.Helper()
 	var buf bytes.Buffer
 	enc, err := ltx.NewEncoder(&buf)
 	if err != nil {
@@ -2553,6 +3975,11 @@ func TestHydrator_Restore_CancelsSourceOnWriteError(t *testing.T) {
 	}
 	closeErr := errors.New("close hydration source")
 	client := &cancelledHydrationClient{ReplicaClient: newMockReplicaClient(), data: buf.Bytes(), closeErr: closeErr}
+	var sourceWriter *io.PipeWriter
+	if closeUnblocksRead {
+		client.pipe, sourceWriter = io.Pipe()
+		defer sourceWriter.Close()
+	}
 	h := NewHydrator(filepath.Join(t.TempDir(), "hydration.db"), false, 512, client, slog.Default())
 	if err := h.Init(); err != nil {
 		t.Fatal(err)
@@ -2569,10 +3996,16 @@ func TestHydrator_Restore_CancelsSourceOnWriteError(t *testing.T) {
 		if !errors.Is(err, os.ErrClosed) || !errors.Is(err, closeErr) {
 			t.Fatalf("want destination and source close errors, got %v", err)
 		}
+		if got := client.closeN.Load(); got != 1 {
+			t.Fatalf("source closed %d times, want 1", got)
+		}
 	case <-time.After(time.Second):
 		cancel()
+		if sourceWriter != nil {
+			_ = sourceWriter.Close()
+		}
 		<-done
-		t.Fatal("hydration did not cancel its source after destination failure")
+		t.Fatal("hydration did not stop its source after destination failure")
 	}
 }
 
@@ -2580,26 +4013,39 @@ type cancelledHydrationClient struct {
 	ReplicaClient
 	data     []byte
 	closeErr error
+	pipe     *io.PipeReader
+	closeN   atomic.Int32
 }
 
 func (c *cancelledHydrationClient) OpenLTXFile(ctx context.Context, _ int, _, _ ltx.TXID, _, _ int64) (io.ReadCloser, error) {
-	return &cancelledHydrationReader{Reader: bytes.NewReader(c.data), ctx: ctx, closeErr: c.closeErr}, nil
+	return &cancelledHydrationReader{Reader: bytes.NewReader(c.data), ctx: ctx, client: c}, nil
 }
 
 type cancelledHydrationReader struct {
 	*bytes.Reader
-	ctx      context.Context
-	closeErr error
+	ctx    context.Context
+	client *cancelledHydrationClient
 }
 
 func (r *cancelledHydrationReader) Read(p []byte) (int, error) {
 	if r.Len() == 0 {
+		if r.client.pipe != nil {
+			return r.client.pipe.Read(p)
+		}
 		<-r.ctx.Done()
 		return 0, r.ctx.Err()
 	}
 	return r.Reader.Read(p)
 }
-func (r *cancelledHydrationReader) Close() error { <-r.ctx.Done(); return r.closeErr }
+
+func (r *cancelledHydrationReader) Close() error {
+	<-r.ctx.Done()
+	r.client.closeN.Add(1)
+	if r.client.pipe != nil {
+		_ = r.client.pipe.Close()
+	}
+	return r.client.closeErr
+}
 
 func TestHydrator_ApplyLTX_VerifiesFile(t *testing.T) {
 	newHydrator := func(t *testing.T, client ReplicaClient) *Hydrator {
@@ -2839,5 +4285,89 @@ func TestHydrator_ApplyLTX_CrashBeforeClose(t *testing.T) {
 	}
 	if fi.Size() != 0 {
 		t.Fatal("restart retained unverified pages")
+	}
+}
+
+func TestVFSFile_SnapshotCompactionCatchUp(t *testing.T) {
+	client := newWriteTestReplicaClient()
+	write := func(level int, min, max ltx.TXID) {
+		var buf bytes.Buffer
+		enc, err := ltx.NewEncoder(&buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := enc.EncodeHeader(ltx.Header{Version: ltx.Version, Flags: ltx.HeaderFlagNoChecksum, PageSize: 4096, Commit: 1, MinTXID: min, MaxTXID: max, Timestamp: time.Now().UnixMilli()}); err != nil {
+			t.Fatal(err)
+		}
+		if err := enc.EncodePage(ltx.PageHeader{Pgno: 1}, bytes.Repeat([]byte{byte(max)}, 4096)); err != nil {
+			t.Fatal(err)
+		}
+		if err := enc.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.WriteLTXFile(t.Context(), level, min, max, &buf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := NewCompactor(client, slog.Default())
+	compact := func() {
+		if _, err := c.Compact(t.Context(), 1); err != nil && !errors.Is(err, ErrNoCompaction) {
+			t.Fatal(err)
+		}
+	}
+	write(SnapshotLevel, 1, 1)
+	write(0, 2, 2)
+	write(0, 3, 3)
+	compact()
+	f := NewVFSFile(client, "replica.db", slog.Default())
+	f.PollInterval = time.Hour
+	if err := f.Open(); err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if got := f.Pos().TXID; got != 3 {
+		t.Fatalf("initial pos=%d", got)
+	}
+	if err := f.Lock(sqlite3vfs.LockShared); err != nil {
+		t.Fatal(err)
+	}
+	write(0, 4, 4)
+	write(SnapshotLevel, 1, 5)
+	compact()
+	write(0, 6, 6)
+	compact()
+	client.mu.Lock()
+	client.ltxFiles[0] = client.ltxFiles[0][len(client.ltxFiles[0])-1:]
+	client.mu.Unlock()
+	if err := f.pollReplicaClient(t.Context()); err != nil {
+		t.Errorf("poll after L0 retention: %v", err)
+	}
+	if got := f.Pos().TXID; got != 6 {
+		t.Errorf("live pos=%d, want 6", got)
+	}
+	buf := make([]byte, 4096)
+	if _, err := f.ReadAt(buf, 0); err != nil {
+		t.Fatal(err)
+	}
+	if buf[0] != 3 {
+		t.Fatalf("active reader changed to %d, want 3", buf[0])
+	}
+	if err := f.Unlock(sqlite3vfs.LockNone); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.ReadAt(buf, 0); err != nil {
+		t.Fatal(err)
+	}
+	if buf[0] != 6 {
+		t.Fatalf("page after catch-up = %d, want 6", buf[0])
+	}
+	fresh := NewVFSFile(client, "fresh.db", slog.Default())
+	fresh.PollInterval = time.Hour
+	if err := fresh.Open(); err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Close()
+	if got := fresh.Pos().TXID; got != 6 {
+		t.Errorf("fresh pos=%d, want 6", got)
 	}
 }

@@ -98,6 +98,10 @@ func NewLTXError(op, path string, level int, minTXID, maxTXID uint64, err error)
 // being done. Context errors that occur while ctx is still live, such as a
 // replica client whose credentials are bound to a cancelled context, are real
 // failures and must not be silently ignored.
+//
+// Because this uses errors.Is, it matches if any leaf in an errors.Join tree
+// is a context error. Callers that join cleanup errors and must surface them
+// during shutdown should use onlyContextError instead.
 func isShutdownError(ctx context.Context, err error) bool {
 	return ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
 }

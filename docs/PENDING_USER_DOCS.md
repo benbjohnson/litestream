@@ -10,6 +10,7 @@ Add a row when a new Litestream feature lands that still needs user-facing docs 
 
 | Issue | Title | Related Litestream PR | Category |
 |-------|-------|-----------------------|----------|
+| TBD | MCP HTTP authentication (`mcp-auth-token`), non-loopback bind guard (`mcp-allow-unauthenticated-remote`), and `litestream_restore` `output` parameter | MCP v2 PR 1 | MCP / Configuration |
 
 ## AI Documentation Status
 

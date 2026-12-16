@@ -240,11 +240,11 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 	// Azure metadata keys cannot contain hyphens, so use litestreamtimestamp
 	_, err = c.client.UploadStream(ctx, c.Bucket, key, rc, &azblob.UploadStreamOptions{
 		HTTPHeaders: &blob.HTTPHeaders{
-			BlobContentType: to.Ptr("application/octet-stream"),
+			BlobContentType: new("application/octet-stream"),
 		},
 		AccessTier: to.Ptr(blob.AccessTierHot), // Use Hot tier as default
 		Metadata: map[string]*string{
-			MetadataKeyTimestamp: to.Ptr(timestamp.Format(time.RFC3339Nano)),
+			MetadataKeyTimestamp: new(timestamp.Format(time.RFC3339Nano)),
 		},
 	})
 	if err != nil {
@@ -491,8 +491,7 @@ func (itr *ltxFileIterator) Item() *ltx.FileInfo {
 }
 
 func isNotExists(err error) bool {
-	var respErr *azcore.ResponseError
-	if errors.As(err, &respErr) {
+	if respErr, ok := errors.AsType[*azcore.ResponseError](err); ok {
 		return respErr.ErrorCode == string(bloberror.BlobNotFound) || respErr.ErrorCode == string(bloberror.ContainerNotFound)
 	}
 	return false

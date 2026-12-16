@@ -54,9 +54,7 @@ func FuzzRestoreWithMissingCompactedFile(f *testing.F) {
 
 		done := make(chan struct{})
 		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			ticker := time.NewTicker(5 * time.Millisecond)
 			defer ticker.Stop()
 
@@ -72,7 +70,7 @@ func FuzzRestoreWithMissingCompactedFile(f *testing.F) {
 					}
 				}
 			}
-		}()
+		})
 
 		runDuration := 800*time.Millisecond + time.Duration(rng.Intn(400))*time.Millisecond
 		time.Sleep(runDuration)

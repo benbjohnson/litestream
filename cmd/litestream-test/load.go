@@ -31,9 +31,9 @@ type LoadCommand struct {
 }
 
 type LoadStats struct {
-	writes     int64
-	reads      int64
-	errors     int64
+	writes     atomic.Int64
+	reads      atomic.Int64
+	errors     atomic.Int64
 	startTime  time.Time
 	lastReport time.Time
 	mu         sync.Mutex
@@ -145,17 +145,17 @@ func (c *LoadCommand) worker(ctx context.Context, db *sql.DB, workerID int, stat
 
 			if rand.Float64() < c.ReadRatio {
 				if err := c.performRead(db); err != nil {
-					atomic.AddInt64(&stats.errors, 1)
+					stats.errors.Add(1)
 					slog.Error("Read failed", "error", err)
 				} else {
-					atomic.AddInt64(&stats.reads, 1)
+					stats.reads.Add(1)
 				}
 			} else {
 				if err := c.performWrite(db, data); err != nil {
-					atomic.AddInt64(&stats.errors, 1)
+					stats.errors.Add(1)
 					slog.Error("Write failed", "error", err)
 				} else {
-					atomic.AddInt64(&stats.writes, 1)
+					stats.writes.Add(1)
 				}
 			}
 		}
@@ -242,9 +242,9 @@ func (c *LoadCommand) reportStats(ctx context.Context, stats *LoadStats) {
 		case <-ticker.C:
 			stats.mu.Lock()
 			elapsed := time.Since(stats.lastReport).Seconds()
-			writes := atomic.LoadInt64(&stats.writes)
-			reads := atomic.LoadInt64(&stats.reads)
-			errors := atomic.LoadInt64(&stats.errors)
+			writes := stats.writes.Load()
+			reads := stats.reads.Load()
+			errors := stats.errors.Load()
 
 			writeRate := float64(writes) / elapsed
 			readRate := float64(reads) / elapsed
@@ -258,8 +258,8 @@ func (c *LoadCommand) reportStats(ctx context.Context, stats *LoadStats) {
 				"elapsed", time.Since(stats.startTime).Round(time.Second),
 			)
 
-			atomic.StoreInt64(&stats.writes, 0)
-			atomic.StoreInt64(&stats.reads, 0)
+			stats.writes.Store(0)
+			stats.reads.Store(0)
 			stats.lastReport = time.Now()
 			stats.mu.Unlock()
 		}
@@ -268,9 +268,9 @@ func (c *LoadCommand) reportStats(ctx context.Context, stats *LoadStats) {
 
 func (c *LoadCommand) finalReport(stats *LoadStats) {
 	totalTime := time.Since(stats.startTime)
-	writes := atomic.LoadInt64(&stats.writes)
-	reads := atomic.LoadInt64(&stats.reads)
-	errors := atomic.LoadInt64(&stats.errors)
+	writes := stats.writes.Load()
+	reads := stats.reads.Load()
+	errors := stats.errors.Load()
 
 	slog.Info("Load generation complete",
 		"duration", totalTime.Round(time.Second),

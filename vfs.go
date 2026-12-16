@@ -1,5 +1,4 @@
 //go:build vfs
-// +build vfs
 
 package litestream
 
@@ -11,6 +10,7 @@ import (
 	"hash/fnv"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -33,8 +33,12 @@ const (
 	DefaultCacheSize    = 10 * 1024 * 1024 // 10MB
 	DefaultPageSize     = 4096             // SQLite default page size
 
+	idleSnapshotInterval = time.Minute
+
 	pageFetchRetryAttempts = 6
 	pageFetchRetryDelay    = 15 * time.Millisecond
+
+	hydrationWriteBatchSize = 4 * 1024 * 1024
 )
 
 // ErrConflict is returned when the remote replica has newer transactions than expected.
@@ -242,7 +246,7 @@ func (vfs *VFS) openMainDB(name string, uriParameters map[string]string, flags s
 
 		// Initialize compaction if enabled
 		if vfs.CompactionEnabled {
-			f.compactor = NewCompactor(client, f.logger)
+			f.compactor = NewCompactor(client, f.logger.With(LogKeyDB, f.name))
 		}
 	}
 
@@ -601,20 +605,24 @@ type VFSFile struct {
 	name       string
 	replicaURL string
 
-	pos              ltx.Pos  // Last TXID read from level 0 or 1
-	maxTXID1         ltx.TXID // Last TXID read from level 1
-	maxTXID1Anchored bool
-	maxTXID1Covered  ltx.TXID
-	index            map[uint32]ltx.PageIndexElem
-	pending          map[uint32]ltx.PageIndexElem
-	pendingReplace   bool
-	cache            *lru.Cache[uint32, []byte] // LRU cache for page data
-	targetTime       *time.Time                 // Target view time; nil means latest
-	latestLTXTime    time.Time                  // Timestamp of most recent LTX file
-	lastPollSuccess  time.Time                  // Time of last successful poll
-	lockType         sqlite3vfs.LockType        // Current lock state
-	pageSize         uint32
-	commit           uint32
+	pos                 ltx.Pos  // Last TXID read from level 0 or 1
+	maxTXID1            ltx.TXID // Last TXID read from level 1
+	maxTXID1Anchored    bool
+	maxTXID1Covered     ltx.TXID
+	index               map[uint32]ltx.PageIndexElem
+	pending             map[uint32]ltx.PageIndexElem
+	pendingReplace      bool
+	pendingShrinkCommit uint32
+	cache               *lru.Cache[uint32, []byte] // LRU cache for page data
+	targetTime          *time.Time                 // Target view time; nil means latest
+	latestLTXTime       time.Time                  // Timestamp of most recent LTX file
+	lastPollSuccess     time.Time                  // Time of last successful poll
+	lockType            sqlite3vfs.LockType        // Current lock state
+	pageSize            uint32
+	commit              uint32
+	remoteCommit        uint32 // Commit of the last LTX file read or written; excludes dirty pages
+
+	nextIdleSnapshotCheck time.Time
 
 	// Write support fields (only used when writeEnabled is true)
 	writeEnabled  bool             // Whether write support is enabled
@@ -657,22 +665,56 @@ type VFSFile struct {
 
 // Hydrator handles background hydration of the database to a local file.
 type Hydrator struct {
-	path       string         // Full path to hydration file
-	persistent bool           // True when file should survive across restarts
-	file       *os.File       // Local database file
-	complete   atomic.Bool    // True when restore completes
-	tainted    atomic.Bool    // True once an applied LTX file failed verification; never persisted
-	txid       ltx.TXID       // TXID the hydrated file is at
-	mu         sync.Mutex     // Protects hydration file writes
-	err        error          // Stores fatal hydration error
-	compactor  *ltx.Compactor // Tracks compaction progress during restore
-	pageSize   uint32         // Page size of the database
-	client     ReplicaClient
-	logger     *slog.Logger
+	path            string      // Full path to hydration file
+	persistent      bool        // True when file should survive across restarts
+	file            *os.File    // Local database file
+	complete        atomic.Bool // True when restore completes
+	tainted         atomic.Bool // True once an applied LTX file failed verification; never persisted
+	txid            ltx.TXID    // TXID the hydrated file is at
+	applyMu         sync.RWMutex
+	mu              sync.Mutex     // Protects hydration file writes
+	metaInvalidated bool           // True once persisted .meta has been unlinked and dir-synced before mutation
+	err             error          // Stores fatal hydration error
+	compactor       *ltx.Compactor // Tracks compaction progress during restore
+	pageSize        uint32         // Page size of the database
+	client          ReplicaClient
+	logger          *slog.Logger
 
 	snapshot      *os.File
 	snapshotPages map[uint32]struct{}
 	snapshotPageN uint32
+}
+
+type hydrationLTXKey struct {
+	level   int
+	minTXID ltx.TXID
+	maxTXID ltx.TXID
+}
+
+type hydrationUpdateGroup struct {
+	info          *ltx.FileInfo
+	pageN         int
+	requestedSize int64
+}
+
+func (g *hydrationUpdateGroup) shouldFetchWholeFile() bool {
+	return g.info != nil && g.info.Size > 0 && g.requestedSize >= (g.info.Size+1)/2
+}
+
+type hydrationPage struct {
+	pgno uint32
+	data []byte
+}
+
+type hydrationCountingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (r *hydrationCountingReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	r.n += int64(n)
+	return n, err
 }
 
 // NewHydrator creates a new Hydrator instance.
@@ -722,14 +764,46 @@ func (h *Hydrator) Complete() bool {
 	return h.complete.Load()
 }
 
-// SetComplete marks hydration as complete.
+// SetComplete marks hydration as complete unless a fatal error has been recorded.
 func (h *Hydrator) SetComplete() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.err != nil {
+		return
+	}
 	h.complete.Store(true)
 }
 
-// Disable temporarily disables hydrated reads (used during time travel).
+// Disable disables hydrated reads during time travel or permanently after an apply failure.
 func (h *Hydrator) Disable() {
 	h.complete.Store(false)
+}
+
+// fail records a fatal hydration error, marks the file tainted so Close will
+// not persist partial state, and disables hydrated reads atomically under h.mu.
+func (h *Hydrator) fail(err error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.err = err
+	h.tainted.Store(true)
+	h.complete.Store(false)
+}
+
+// invalidateMeta removes any persisted hydration metadata and syncs the
+// containing directory so a crash mid-mutation cannot resume a partially
+// overwritten file under a stale TXID. Caller must hold h.mu.
+func (h *Hydrator) invalidateMeta() error {
+	if !h.persistent || h.metaInvalidated {
+		return nil
+	}
+	if err := os.Remove(h.metaPath()); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove hydration meta before mutating file: %w", err)
+	}
+	if err := syncDir(filepath.Dir(h.metaPath())); err != nil {
+		return fmt.Errorf("sync hydration meta directory: %w", err)
+	}
+	h.metaInvalidated = true
+	return nil
 }
 
 // TXID returns the current hydration TXID.
@@ -773,19 +847,26 @@ func (h *Hydrator) Restore(ctx context.Context, infos []*ltx.FileInfo) (retErr e
 	ctx, cancel := context.WithCancel(ctx)
 	// Open all LTX files as readers
 	rdrs := make([]io.Reader, 0, len(infos))
-	defer func() {
+	closeInputs := func() (err error) {
 		cancel()
 		for _, rd := range rdrs {
 			if closer, ok := rd.(io.Closer); ok {
-				if err := closer.Close(); err != nil {
-					retErr = errors.Join(retErr, fmt.Errorf("close hydration input: %w", err))
+				if closeErr := closer.Close(); closeErr != nil {
+					err = errors.Join(err, fmt.Errorf("close hydration input: %w", closeErr))
 				}
 			}
+		}
+		rdrs = nil
+		return err
+	}
+	defer func() {
+		if err := closeInputs(); err != nil {
+			retErr = errors.Join(retErr, err)
 		}
 	}()
 
 	for _, info := range infos {
-		h.logger.Debug("opening ltx file for hydration", "level", info.Level, "min", info.MinTXID, "max", info.MaxTXID)
+		h.logger.Debug("opening ltx file for hydration", "ltx_level", info.Level, "min", info.MinTXID, "max", info.MaxTXID)
 		rc, err := h.client.OpenLTXFile(ctx, info.Level, info.MinTXID, info.MaxTXID, 0, 0)
 		if err != nil {
 			return fmt.Errorf("open ltx file: %w", err)
@@ -818,16 +899,22 @@ func (h *Hydrator) Restore(ctx context.Context, infos []*ltx.FileInfo) (retErr e
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
+	if _, err := h.file.Seek(0, io.SeekStart); err != nil {
+		_ = pr.CloseWithError(err)
+		closeErr := closeInputs()
+		compactErr := <-compactionDone
+		return fmt.Errorf("seek hydration file: %w", errors.Join(err, compactErr, closeErr))
+	}
+
 	dec := newRestoreDecoder(pr)
 	decodeErr := dec.DecodeDatabaseTo(h.file)
 	_ = pr.CloseWithError(decodeErr)
 	if decodeErr != nil {
-		cancel()
+		closeErr := closeInputs()
+		compactErr := <-compactionDone
+		return fmt.Errorf("decode database: %w", errors.Join(decodeErr, compactErr, closeErr))
 	}
-	compactErr := <-compactionDone
-	if decodeErr != nil {
-		return fmt.Errorf("decode database: %w", errors.Join(decodeErr, compactErr))
-	} else if compactErr != nil {
+	if compactErr := <-compactionDone; compactErr != nil {
 		return fmt.Errorf("compact hydration: %w", compactErr)
 	}
 
@@ -836,6 +923,9 @@ func (h *Hydrator) Restore(ctx context.Context, infos []*ltx.FileInfo) (retErr e
 }
 
 // CatchUp applies updates from LTX files between fromTXID and toTXID.
+// If contiguous L0 files cannot reach toTXID (e.g., due to compaction or a
+// snapshot-healed gap), it rebuilds the hydration file from a fresh restore
+// plan through toTXID.
 func (h *Hydrator) CatchUp(ctx context.Context, fromTXID, toTXID ltx.TXID) error {
 	h.logger.Debug("catching up hydration", "from", fromTXID, "to", toTXID)
 
@@ -846,9 +936,13 @@ func (h *Hydrator) CatchUp(ctx context.Context, fromTXID, toTXID ltx.TXID) error
 	}
 	defer itr.Close()
 
+	current := fromTXID
 	for itr.Next() {
 		info := itr.Item()
-		if info.MaxTXID > toTXID {
+		if info.MaxTXID <= current {
+			continue
+		}
+		if info.MinTXID > current+1 || info.MaxTXID > toTXID {
 			break
 		}
 
@@ -856,9 +950,32 @@ func (h *Hydrator) CatchUp(ctx context.Context, fromTXID, toTXID ltx.TXID) error
 			return fmt.Errorf("apply ltx to hydrated file: %w", err)
 		}
 
+		current = info.MaxTXID
 		h.mu.Lock()
-		h.txid = info.MaxTXID
+		h.txid = current
 		h.mu.Unlock()
+	}
+	if err := itr.Err(); err != nil {
+		return fmt.Errorf("iterate ltx files for catch-up: %w", err)
+	}
+	if err := itr.Close(); err != nil {
+		return fmt.Errorf("close ltx iterator for catch-up: %w", err)
+	}
+
+	if current < toTXID {
+		infos, err := CalcRestorePlan(ctx, h.client, toTXID, time.Time{}, h.logger)
+		if err != nil {
+			return fmt.Errorf("calc restore plan for catch-up: %w", err)
+		}
+		if err := h.Truncate(0); err != nil {
+			return fmt.Errorf("truncate hydration file for catch-up: %w", err)
+		}
+		if err := h.Restore(ctx, infos); err != nil {
+			return fmt.Errorf("restore hydration file for catch-up: %w", err)
+		}
+		if h.TXID() < toTXID {
+			return fmt.Errorf("hydration catch-up incomplete: reached txid %s, want %s", h.TXID(), toTXID)
+		}
 	}
 
 	return nil
@@ -866,7 +983,7 @@ func (h *Hydrator) CatchUp(ctx context.Context, fromTXID, toTXID ltx.TXID) error
 
 // ApplyLTX fetches an entire LTX file and applies its pages to the hydration file.
 func (h *Hydrator) ApplyLTX(ctx context.Context, info *ltx.FileInfo) (err error) {
-	h.logger.Debug("applying ltx to hydration file", "level", info.Level, "min", info.MinTXID, "max", info.MaxTXID)
+	h.logger.Debug("applying ltx to hydration file", "ltx_level", info.Level, "min", info.MinTXID, "max", info.MaxTXID)
 
 	// Fetch entire LTX file
 	rc, err := h.client.OpenLTXFile(ctx, info.Level, info.MinTXID, info.MaxTXID, 0, 0)
@@ -967,6 +1084,12 @@ func (h *Hydrator) readSnapshotAt(p []byte, off int64) (int, error) {
 	return n, nil
 }
 
+func (h *Hydrator) hasSnapshot() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.snapshotPages != nil
+}
+
 func (h *Hydrator) beginSnapshot(pageN uint32) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -1018,29 +1141,182 @@ func (h *Hydrator) preserveSnapshotPage(pgno uint32) error {
 
 // ApplyUpdates fetches updated pages and writes them to the hydration file.
 func (h *Hydrator) ApplyUpdates(ctx context.Context, updates map[uint32]ltx.PageIndexElem) error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+	return h.applyUpdateSet(ctx, updates, nil)
+}
+
+func (h *Hydrator) applyUpdateSet(ctx context.Context, updates map[uint32]ltx.PageIndexElem, infos []*ltx.FileInfo) error {
+	h.applyMu.Lock()
+	defer h.applyMu.Unlock()
+	return h.applyUpdates(ctx, updates, infos)
+}
+
+func (h *Hydrator) applyUpdates(ctx context.Context, updates map[uint32]ltx.PageIndexElem, infos []*ltx.FileInfo) (err error) {
+	var mutated bool
+	defer func() {
+		if err != nil && mutated {
+			h.tainted.Store(true)
+		}
+	}()
+
+	infoByKey := make(map[hydrationLTXKey]*ltx.FileInfo, len(infos))
+	for _, info := range infos {
+		infoByKey[hydrationLTXKey{level: info.Level, minTXID: info.MinTXID, maxTXID: info.MaxTXID}] = info
+	}
+
+	groups := make(map[hydrationLTXKey]*hydrationUpdateGroup)
+	for _, elem := range updates {
+		key := hydrationLTXKey{level: elem.Level, minTXID: elem.MinTXID, maxTXID: elem.MaxTXID}
+		group := groups[key]
+		if group == nil {
+			group = &hydrationUpdateGroup{
+				info: infoByKey[key],
+			}
+			groups[key] = group
+		}
+		group.pageN++
+		group.requestedSize += elem.Size
+	}
+
+	for key, group := range groups {
+		if group.shouldFetchWholeFile() {
+			if err := h.applyWholeLTX(ctx, key, group, updates, &mutated); err != nil {
+				return err
+			}
+		}
+	}
 
 	for pgno, elem := range updates {
+		key := hydrationLTXKey{level: elem.Level, minTXID: elem.MinTXID, maxTXID: elem.MaxTXID}
+		if groups[key].shouldFetchWholeFile() {
+			continue
+		}
 		_, data, err := FetchPage(ctx, h.client, elem.Level, elem.MinTXID, elem.MaxTXID, elem.Offset, elem.Size)
 		if err != nil {
 			return fmt.Errorf("fetch updated page %d: %w", pgno, err)
 		}
-
-		if err := h.preserveSnapshotPage(pgno); err != nil {
+		if err := h.writePages([]hydrationPage{{pgno: pgno, data: data}}, &mutated); err != nil {
 			return err
-		}
-		off := int64(pgno-1) * int64(h.pageSize)
-		if _, err := h.file.WriteAt(data, off); err != nil {
-			return fmt.Errorf("write updated page %d: %w", pgno, err)
 		}
 	}
 
 	return nil
 }
 
+func (h *Hydrator) applyWholeLTX(ctx context.Context, key hydrationLTXKey, group *hydrationUpdateGroup, updates map[uint32]ltx.PageIndexElem, mutated *bool) (err error) {
+	info := group.info
+	rc, err := h.client.OpenLTXFile(ctx, info.Level, info.MinTXID, info.MaxTXID, 0, 0)
+	if err != nil {
+		return fmt.Errorf("open ltx file: %w", err)
+	}
+	defer func() { err = errors.Join(err, rc.Close()) }()
+
+	r := &hydrationCountingReader{r: rc}
+	dec := ltx.NewDecoder(r)
+	dec.SetRetainPageIndex(false) // pages are streamed; the index is validated, not kept
+	if err := dec.DecodeHeader(); err != nil {
+		return fmt.Errorf("decode header: %w", err)
+	}
+	hdr := dec.Header()
+	if hdr.MinTXID != info.MinTXID || hdr.MaxTXID != info.MaxTXID {
+		return fmt.Errorf("ltx transaction range %s-%s does not match requested %s-%s", hdr.MinTXID, hdr.MaxTXID, info.MinTXID, info.MaxTXID)
+	}
+	if hdr.PageSize != h.pageSize {
+		return fmt.Errorf("ltx page size %d does not match hydration page size %d", hdr.PageSize, h.pageSize)
+	}
+
+	batchPageN := hydrationWriteBatchSize / int(h.pageSize)
+	if batchPageN == 0 {
+		batchPageN = 1
+	}
+	batch := make([]hydrationPage, 0, batchPageN)
+	data := make([]byte, h.pageSize)
+	matchedPageN := 0
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var pageHdr ltx.PageHeader
+		if err := dec.DecodePage(&pageHdr, data); err == io.EOF {
+			break
+		} else if err != nil {
+			return fmt.Errorf("decode page: %w", err)
+		}
+
+		elem, ok := updates[pageHdr.Pgno]
+		if !ok || (hydrationLTXKey{level: elem.Level, minTXID: elem.MinTXID, maxTXID: elem.MaxTXID}) != key {
+			continue
+		}
+
+		batch = append(batch, hydrationPage{pgno: pageHdr.Pgno, data: data})
+		matchedPageN++
+		data = make([]byte, h.pageSize)
+
+		if len(batch) == cap(batch) {
+			if err := h.writePages(batch, mutated); err != nil {
+				return err
+			}
+			clear(batch)
+			batch = batch[:0]
+		}
+	}
+
+	// Read the page index and trailer so Decoder.Close verifies the file checksum,
+	// trailing EOF, and (for checksum-enabled snapshots) the post-apply checksum.
+	if err := dec.Close(); err != nil {
+		return fmt.Errorf("verify ltx file: %w", err)
+	}
+	var extra [1]byte
+	if _, err := io.ReadFull(r, extra[:]); err == nil {
+		return fmt.Errorf("unexpected data after ltx trailer")
+	} else if err != io.EOF {
+		return fmt.Errorf("read after ltx trailer: %w", err)
+	}
+	if r.n != info.Size {
+		return fmt.Errorf("ltx stream size=%d, want %d", r.n, info.Size)
+	}
+	if matchedPageN != group.pageN {
+		return fmt.Errorf("ltx file missing %d hydration pages", group.pageN-matchedPageN)
+	}
+	if len(batch) > 0 {
+		if err := h.writePages(batch, mutated); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (h *Hydrator) writePages(pages []hydrationPage, mutated *bool) error {
+	if len(pages) == 0 {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if err := h.invalidateMeta(); err != nil {
+		return err
+	}
+	for _, page := range pages {
+		if err := h.preserveSnapshotPage(page.pgno); err != nil {
+			return err
+		}
+		if mutated != nil {
+			*mutated = true
+		}
+		off := int64(page.pgno-1) * int64(h.pageSize)
+		if _, err := h.file.WriteAt(page.data, off); err != nil {
+			return fmt.Errorf("write updated page %d: %w", page.pgno, err)
+		}
+	}
+	return nil
+}
+
 // WritePage writes a single page to the hydration file.
 func (h *Hydrator) WritePage(pgno uint32, data []byte) error {
+	h.applyMu.Lock()
+	defer h.applyMu.Unlock()
+
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -1054,8 +1330,18 @@ func (h *Hydrator) WritePage(pgno uint32, data []byte) error {
 
 // Truncate truncates the hydration file to the specified size.
 func (h *Hydrator) Truncate(size int64) error {
+	h.applyMu.Lock()
+	defer h.applyMu.Unlock()
+
+	return h.truncate(size)
+}
+
+func (h *Hydrator) truncate(size int64) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if err := h.invalidateMeta(); err != nil {
+		return err
+	}
 	return h.file.Truncate(size)
 }
 
@@ -1253,10 +1539,7 @@ func (f *VFSFile) Open() error {
 	f.pageSize = pageSize
 
 	// Initialize page cache. Convert byte size to number of pages.
-	cacheEntries := f.CacheSize / int(pageSize)
-	if cacheEntries < 1 {
-		cacheEntries = 1
-	}
+	cacheEntries := max(f.CacheSize/int(pageSize), 1)
 	cache, err := lru.New[uint32, []byte](cacheEntries)
 	if err != nil {
 		return fmt.Errorf("create page cache: %w", err)
@@ -1297,8 +1580,7 @@ func (f *VFSFile) Open() error {
 	}
 
 	// Continuously monitor the replica client for new LTX files.
-	f.wg.Add(1)
-	go func() { defer f.wg.Done(); f.monitorReplicaClient(f.ctx) }()
+	f.wg.Go(func() { f.monitorReplicaClient(f.ctx) })
 
 	// Start periodic sync goroutine if write support is enabled
 	if f.writeEnabled && f.syncInterval > 0 {
@@ -1306,8 +1588,7 @@ func (f *VFSFile) Open() error {
 		f.syncStop = make(chan struct{})
 		stopCh := f.syncStop
 		tickerCh := f.syncTicker.C
-		f.wg.Add(1)
-		go func() { defer f.wg.Done(); f.syncLoop(stopCh, tickerCh) }()
+		f.wg.Go(func() { f.syncLoop(stopCh, tickerCh) })
 	}
 
 	// Start compaction monitors if enabled
@@ -1327,10 +1608,7 @@ func (f *VFSFile) openNewDatabase() error {
 	f.pageSize = DefaultPageSize
 
 	// Initialize page cache
-	cacheEntries := f.CacheSize / int(f.pageSize)
-	if cacheEntries < 1 {
-		cacheEntries = 1
-	}
+	cacheEntries := max(f.CacheSize/int(f.pageSize), 1)
 	cache, err := lru.New[uint32, []byte](cacheEntries)
 	if err != nil {
 		return fmt.Errorf("create page cache: %w", err)
@@ -1342,6 +1620,7 @@ func (f *VFSFile) openNewDatabase() error {
 	f.pending = make(map[uint32]ltx.PageIndexElem)
 	f.pos = ltx.Pos{TXID: 0}
 	f.commit = 0
+	f.remoteCommit = 0
 
 	// Initialize write support for new database
 	f.expectedTXID = 0
@@ -1354,8 +1633,7 @@ func (f *VFSFile) openNewDatabase() error {
 	}
 
 	// Start monitoring for new LTX files (in case another writer creates the database)
-	f.wg.Add(1)
-	go func() { defer f.wg.Done(); f.monitorReplicaClient(f.ctx) }()
+	f.wg.Go(func() { f.monitorReplicaClient(f.ctx) })
 
 	// Start periodic sync goroutine
 	if f.syncInterval > 0 {
@@ -1363,8 +1641,7 @@ func (f *VFSFile) openNewDatabase() error {
 		f.syncStop = make(chan struct{})
 		stopCh := f.syncStop
 		tickerCh := f.syncTicker.C
-		f.wg.Add(1)
-		go func() { defer f.wg.Done(); f.syncLoop(stopCh, tickerCh) }()
+		f.wg.Go(func() { f.syncLoop(stopCh, tickerCh) })
 	}
 
 	// Start compaction monitors if enabled
@@ -1434,6 +1711,7 @@ func (f *VFSFile) rebuildIndex(ctx context.Context, infos []*ltx.FileInfo, targe
 	f.index = index
 	f.pending = make(map[uint32]ltx.PageIndexElem)
 	f.pendingReplace = false
+	f.pendingShrinkCommit = 0
 	f.pos = pos
 	f.maxTXID1 = maxTXID1
 	f.maxTXID1Anchored = maxTXID1Anchored
@@ -1489,7 +1767,7 @@ func (f *VFSFile) buildIndexMap(ctx context.Context, infos []*ltx.FileInfo) (map
 	index := make(map[uint32]ltx.PageIndexElem)
 	var commit uint32
 	for _, info := range infos {
-		f.logger.Debug("opening page index", "level", info.Level, "min", info.MinTXID, "max", info.MaxTXID)
+		f.logger.Debug("opening page index", "ltx_level", info.Level, "min", info.MinTXID, "max", info.MaxTXID)
 
 		// Read page index.
 		idx, err := FetchPageIndex(ctx, f.client, info)
@@ -1511,6 +1789,7 @@ func (f *VFSFile) buildIndexMap(ctx context.Context, infos []*ltx.FileInfo) (map
 
 	f.mu.Lock()
 	f.commit = commit
+	f.remoteCommit = commit
 	f.mu.Unlock()
 
 	return index, nil
@@ -1582,7 +1861,7 @@ func (f *VFSFile) runHydration(infos []*ltx.FileInfo) {
 			f.logger.Error("hydration catch-up failed", "error", err)
 			return
 		}
-		hydrationTXID = currentTXID
+		hydrationTXID = f.hydrator.TXID()
 	}
 	defer f.mu.Unlock()
 
@@ -1710,11 +1989,27 @@ func (f *VFSFile) ReadAt(p []byte, off int64) (n int, err error) {
 			return n, nil
 		}
 	}
+	hydrator := f.hydrator
+	var useHydrator, releaseApplyRLock bool
+	if hydrator != nil && hydrator.Complete() {
+		if f.lockType >= sqlite3vfs.LockShared {
+			useHydrator = hydrator.hasSnapshot()
+		} else if len(f.pending) == 0 && !f.pendingReplace && f.pendingShrinkCommit == 0 && hydrator.applyMu.TryRLock() {
+			if hydrator.Complete() {
+				useHydrator = true
+				releaseApplyRLock = true
+			} else {
+				hydrator.applyMu.RUnlock()
+			}
+		}
+	}
 	f.mu.Unlock()
 
-	// If hydration complete, read from local file
-	if f.hydrator != nil && f.hydrator.Complete() {
-		return f.hydrator.ReadAt(p, off)
+	if useHydrator {
+		if releaseApplyRLock {
+			defer hydrator.applyMu.RUnlock()
+		}
+		return hydrator.ReadAt(p, off)
 	}
 
 	// Check cache (cache is thread-safe)
@@ -1754,7 +2049,7 @@ func (f *VFSFile) ReadAt(p []byte, off int64) (n int, err error) {
 	var data []byte
 	var lastErr error
 	ctx := f.ctx
-	for attempt := 0; attempt < pageFetchRetryAttempts; attempt++ {
+	for attempt := range pageFetchRetryAttempts {
 		_, data, lastErr = FetchPage(ctx, f.client, elem.Level, elem.MinTXID, elem.MaxTXID, elem.Offset, elem.Size)
 		if lastErr == nil {
 			break
@@ -2113,8 +2408,7 @@ func (f *VFSFile) SetWriteEnabledWithTimeout(enabled bool, timeout time.Duration
 		f.syncStop = make(chan struct{})
 		stopCh := f.syncStop
 		tickerCh := f.syncTicker.C
-		f.wg.Add(1)
-		go func() { defer f.wg.Done(); f.syncLoop(stopCh, tickerCh) }()
+		f.wg.Go(func() { f.syncLoop(stopCh, tickerCh) })
 	}
 
 	f.writeEnabled = true
@@ -2143,14 +2437,6 @@ func (f *VFSFile) syncLoop(stopCh <-chan struct{}, tickerCh <-chan time.Time) {
 			}
 		}
 	}
-}
-
-// syncToRemote syncs dirty pages to the remote replica.
-// This function acquires f.mu internally.
-func (f *VFSFile) syncToRemote() error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.syncToRemoteWithLock()
 }
 
 // syncToRemoteWithLock syncs dirty pages to the remote replica.
@@ -2190,6 +2476,7 @@ func (f *VFSFile) syncToRemoteWithLock() error {
 	f.expectedTXID = f.pendingTXID
 	f.pendingTXID++
 	f.pos = ltx.Pos{TXID: f.expectedTXID}
+	f.remoteCommit = f.commit
 
 	if f.vfs != nil {
 		f.vfs.writeMu.Lock()
@@ -2286,9 +2573,7 @@ func (f *VFSFile) createLTXFromDirty() (*io.PipeReader, <-chan encodedLTXResult)
 
 	// Copy dirty map offsets for goroutine access
 	dirtyOffsets := make(map[uint32]int64, len(f.dirty))
-	for pgno, off := range f.dirty {
-		dirtyOffsets[pgno] = off
-	}
+	maps.Copy(dirtyOffsets, f.dirty)
 
 	// Capture values for goroutine
 	pageSize := f.pageSize
@@ -2507,7 +2792,12 @@ func (f *VFSFile) Lock(elock sqlite3vfs.LockType) error {
 	}
 
 	if f.lockType == sqlite3vfs.LockNone && elock >= sqlite3vfs.LockShared && f.hydrator != nil && f.hydrator.Complete() {
-		f.hydrator.beginSnapshot(f.commit)
+		if f.hydrator.applyMu.TryRLock() {
+			if f.hydrator.Complete() {
+				f.hydrator.beginSnapshot(f.commit)
+			}
+			f.hydrator.applyMu.RUnlock()
+		}
 	}
 	f.lockType = elock
 	return nil
@@ -2554,7 +2844,17 @@ func (f *VFSFile) Unlock(elock sqlite3vfs.LockType) error {
 		f.logger.Debug("cache invalidated all pages", "count", count)
 		// Invalidate entire cache since we replaced the index
 		f.cache.Purge()
-	} else if len(f.pending) > 0 {
+		if f.hydrator != nil && (f.hydrator.Complete() || f.hydrationReady) && f.commit > 0 {
+			if err := f.hydrator.Truncate(int64(f.commit) * int64(f.pageSize)); err != nil {
+				f.hydrationReady = false
+				f.hydrator.fail(err)
+				hydrationErr = errors.Join(hydrationErr, fmt.Errorf("truncate hydration file: %w", err))
+			}
+		}
+	} else if f.pendingShrinkCommit > 0 || len(f.pending) > 0 {
+		if f.pendingShrinkCommit > 0 {
+			prunePageIndexAndCache(f.index, f.cache, f.pendingShrinkCommit)
+		}
 		// Merge pending into index
 		count := len(f.pending)
 		mergePageIndexes(f.index, nil, f.pending, nil)
@@ -2562,9 +2862,17 @@ func (f *VFSFile) Unlock(elock sqlite3vfs.LockType) error {
 			f.cache.Remove(k)
 		}
 		f.logger.Debug("cache invalidated pages", "count", count)
+		if f.pendingShrinkCommit > 0 && f.hydrator != nil && (f.hydrator.Complete() || f.hydrationReady) && f.commit > 0 {
+			if err := f.hydrator.Truncate(int64(f.commit) * int64(f.pageSize)); err != nil {
+				f.hydrationReady = false
+				f.hydrator.fail(err)
+				hydrationErr = errors.Join(hydrationErr, fmt.Errorf("truncate hydration file: %w", err))
+			}
+		}
 	}
 	f.pending = make(map[uint32]ltx.PageIndexElem)
 	f.pendingReplace = false
+	f.pendingShrinkCommit = 0
 
 	if f.hydrationReady {
 		f.hydrationReady = false
@@ -2798,7 +3106,7 @@ func (f *VFSFile) monitorReplicaClient(ctx context.Context) {
 func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 	f.mu.Lock()
 	pos := f.pos
-	baseCommit := f.commit
+	baseCommit := f.remoteCommit
 	maxTXID1Snapshot := f.maxTXID1
 	maxTXID1AnchoredSnapshot := f.maxTXID1Anchored
 	maxTXID1CoveredSnapshot := f.maxTXID1Covered
@@ -2809,53 +3117,112 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 	newCommit := baseCommit
 	replaceIndex := false
 
+	var snapshotInfo *ltx.FileInfo
 	level0, err := f.pollLevel(ctx, 0, pos.TXID, baseCommit, true, 0)
 	if err != nil {
 		return fmt.Errorf("poll L0: %w", err)
 	}
-	if level0.replaceIndex {
-		replaceIndex = true
-		baseCommit = level0.commit
-		newCommit = level0.commit
-		combined = make(map[uint32]ltx.PageIndexElem)
-		mergePageIndexes(combined, nil, level0.index, nil)
-	} else {
-		if len(level0.index) > 0 {
-			baseCommit = level0.commit
-		}
-		mergePageIndexes(combined, nil, level0.index, nil)
-		if level0.commit > newCommit {
-			newCommit = level0.commit
+	level1, err := f.pollLevel(ctx, 1, maxTXID1Snapshot, level0.commit, maxTXID1AnchoredSnapshot, maxTXID1CoveredSnapshot)
+	gapErr, ok := errors.AsType[*pollGapError](err)
+	if err != nil && !ok {
+		return fmt.Errorf("poll L1: %w", err)
+	}
+	coveredTXID := max(pos.TXID, level0.maxTXID)
+	if gapErr != nil && coveredTXID > level1.maxTXID {
+		level1, err = f.pollLevel(ctx, 1, coveredTXID, level0.commit, false, coveredTXID)
+		gapErr, ok = errors.AsType[*pollGapError](err)
+		if err != nil && !ok {
+			return fmt.Errorf("poll L1: %w", err)
 		}
 	}
-
-	level1, err := f.pollLevel(ctx, 1, maxTXID1Snapshot, baseCommit, maxTXID1AnchoredSnapshot, maxTXID1CoveredSnapshot)
+	f.mu.Lock()
+	checkSnapshot := gapErr != nil || (max(level0.maxTXID, level1.maxTXID) <= pos.TXID && !time.Now().Before(f.nextIdleSnapshotCheck))
+	if checkSnapshot {
+		f.nextIdleSnapshotCheck = time.Now().Add(idleSnapshotInterval)
+	}
+	f.mu.Unlock()
+	if checkSnapshot {
+		snapshot, snapshotErr := NewCompactor(f.client, f.logger).MaxLTXFileInfo(ctx, SnapshotLevel)
+		if snapshotErr != nil {
+			return fmt.Errorf("snapshot baseline: %w", snapshotErr)
+		}
+		if snapshot.MaxTXID > coveredTXID {
+			idx, snapshotErr := FetchPageIndex(ctx, f.client, &snapshot)
+			if snapshotErr != nil {
+				return fmt.Errorf("snapshot page index: %w", snapshotErr)
+			}
+			hdr, snapshotErr := FetchLTXHeader(ctx, f.client, &snapshot)
+			if snapshotErr != nil {
+				return fmt.Errorf("snapshot header: %w", snapshotErr)
+			}
+			level0, err = f.pollLevel(ctx, 0, snapshot.MaxTXID, hdr.Commit, true, 0)
+			if err != nil {
+				return fmt.Errorf("poll L0 after snapshot: %w", err)
+			}
+			level1, err = f.pollLevel(ctx, 1, level0.maxTXID, level0.commit, false, level0.maxTXID)
+			level0.createdAt = latestTime(level0.createdAt, snapshot.CreatedAt)
+			level1.createdAt = latestTime(level1.createdAt, snapshot.CreatedAt)
+			infoCopy := snapshot
+			snapshotInfo = &infoCopy
+			combined = idx
+			newCommit = hdr.Commit
+			replaceIndex = true
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("poll L1: %w", err)
 	}
+
+	var shrinkCommit uint32
+	if level0.replaceIndex {
+		replaceIndex = true
+		shrinkCommit = 0
+		newCommit = level0.commit
+		combined = make(map[uint32]ltx.PageIndexElem)
+	} else {
+		if level0.shrinkCommit > 0 {
+			prunePageIndex(combined, level0.shrinkCommit)
+			shrinkCommit = minNonZeroCommit(shrinkCommit, level0.shrinkCommit)
+			newCommit = level0.commit
+		} else if len(level0.index) > 0 && level0.commit > newCommit {
+			newCommit = level0.commit
+		}
+	}
+	mergePageIndexes(combined, nil, level0.index, nil)
 	if level1.replaceIndex && level1.maxTXID >= level0.maxTXID {
 		replaceIndex = true
+		shrinkCommit = 0
 		newCommit = level1.commit
 		combined = make(map[uint32]ltx.PageIndexElem)
 		mergePageIndexes(combined, nil, level1.index, nil)
-	} else {
+	} else if !replaceIndex || level1.maxTXID >= level0.maxTXID {
+		if len(level1.shrinks) > 0 {
+			pruneInvalidatedByShrinks(combined, level1.shrinks)
+			if level1.maxTXID >= level0.maxTXID {
+				shrinkCommit = minNonZeroCommit(shrinkCommit, level1.shrinkCommit)
+			}
+		}
+		if len(level0.shrinks) > 0 {
+			pruneInvalidatedByShrinks(level1.index, level0.shrinks)
+		}
 		mergePageIndexes(combined, nil, level1.index, nil)
-		if level1.maxTXID >= level0.maxTXID && level1.commit > newCommit {
+		if level1.maxTXID >= level0.maxTXID && (level1.shrinkCommit > 0 || level1.commit > newCommit) {
 			newCommit = level1.commit
 		}
 	}
 
 	// Send updates to a pending list if there are active readers.
 	f.mu.Lock()
-	defer f.mu.Unlock()
 
 	if f.pos != pos {
+		f.mu.Unlock()
 		return nil
 	}
 
 	if f.targetTime != nil {
 		// Skip applying updates while time travel is active to avoid
 		// overwriting the historical snapshot state.
+		f.mu.Unlock()
 		return nil
 	}
 
@@ -2870,6 +3237,7 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 		targetIsMain = false
 	} else {
 		f.pendingReplace = false
+		f.pendingShrinkCommit = 0
 	}
 	if replaceIndex {
 		if f.lockType < sqlite3vfs.LockShared {
@@ -2878,21 +3246,37 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 			baseline = nil
 			targetIsMain = true
 			f.pendingReplace = false
+			f.pendingShrinkCommit = 0
 		} else {
 			f.pending = make(map[uint32]ltx.PageIndexElem)
 			target = f.pending
 			baseline = nil
 			targetIsMain = false
 			f.pendingReplace = true
+			f.pendingShrinkCommit = 0
+		}
+	} else if shrinkCommit > 0 {
+		if targetIsMain {
+			invalidateN += prunePageIndexAndCache(f.index, f.cache, shrinkCommit)
+		} else {
+			prunePageIndex(f.pending, shrinkCommit)
+			if !f.pendingReplace {
+				f.pendingShrinkCommit = minNonZeroCommit(f.pendingShrinkCommit, shrinkCommit)
+			}
 		}
 	}
 	applied := make(map[uint32]ltx.PageIndexElem)
 	mergePageIndexes(target, baseline, combined, applied)
-	for k := range applied {
-		// Invalidate cache if we're updating the main index
-		if targetIsMain {
-			f.cache.Remove(k)
-			invalidateN++
+	if replaceIndex && targetIsMain {
+		f.cache.Purge()
+		invalidateN = len(applied)
+	} else {
+		for k := range applied {
+			// Invalidate cache if we're updating the main index
+			if targetIsMain {
+				f.cache.Remove(k)
+				invalidateN++
+			}
 		}
 	}
 
@@ -2900,31 +3284,71 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 		f.logger.Debug("cache invalidated pages due to new ltx files", "count", invalidateN)
 	}
 
-	if replaceIndex {
-		f.commit = newCommit
-	} else if len(combined) > 0 && newCommit > f.commit {
-		f.commit = newCommit
+	f.pos.TXID = max(level0.maxTXID, level1.maxTXID)
+	if f.pos.TXID > pos.TXID && (replaceIndex || shrinkCommit > 0 || len(combined) > 0) {
+		if replaceIndex || shrinkCommit > 0 || newCommit > f.commit {
+			f.commit = newCommit
+		}
+		f.remoteCommit = newCommit
 	}
 
 	if level0.maxTXID > level1.maxTXID {
-		f.pos.TXID = level0.maxTXID
 		f.latestLTXTime = latestTime(f.latestLTXTime, level0.createdAt)
 	} else {
-		f.pos.TXID = level1.maxTXID
 		f.latestLTXTime = latestTime(f.latestLTXTime, level1.createdAt)
 	}
 
+	if f.pos.TXID > pos.TXID || level1.maxTXID > maxTXID1Snapshot {
+		f.nextIdleSnapshotCheck = time.Time{}
+	}
 	f.maxTXID1 = level1.maxTXID
 	f.maxTXID1Anchored = level1.anchored
 	f.maxTXID1Covered = level1.coveredTXID
 	f.logger.Debug("txid updated", "txid", f.pos.TXID.String(), "maxTXID1", f.maxTXID1.String())
 
-	// Apply updates to hydrated file if hydration is complete
-	if f.hydrator != nil && (f.hydrator.Complete() || f.hydrationReady) && len(applied) > 0 {
-		if err := f.hydrator.ApplyUpdates(ctx, applied); err != nil {
+	hydrator := f.hydrator
+	var truncateSize int64
+	if hydrator != nil && (hydrator.Complete() || f.hydrationReady) && (replaceIndex || shrinkCommit > 0) && targetIsMain && newCommit > 0 {
+		truncateSize = int64(newCommit) * int64(f.pageSize)
+	}
+	applyHydration := hydrator != nil && (hydrator.Complete() || f.hydrationReady) && (len(applied) > 0 || truncateSize > 0)
+	if applyHydration {
+		hydrator.applyMu.Lock()
+	}
+	f.mu.Unlock()
+
+	if applyHydration {
+		infos := make([]*ltx.FileInfo, 0, len(level0.infos)+len(level1.infos)+1)
+		if snapshotInfo != nil {
+			infos = append(infos, snapshotInfo)
+		}
+		infos = append(infos, level0.infos...)
+		infos = append(infos, level1.infos...)
+		var applyErr error
+		if len(applied) > 0 {
+			applyErr = hydrator.applyUpdates(ctx, applied, infos)
+		}
+		var truncateErr error
+		if applyErr == nil && truncateSize > 0 {
+			truncateErr = hydrator.truncate(truncateSize)
+		}
+		if applyErr != nil {
+			hydrator.fail(applyErr)
+		} else if truncateErr != nil {
+			hydrator.fail(truncateErr)
+		}
+		hydrator.applyMu.Unlock()
+		if applyErr != nil {
+			f.mu.Lock()
 			f.hydrationReady = false
-			f.hydrator.Disable()
-			return fmt.Errorf("apply hydration updates: %w", err)
+			f.mu.Unlock()
+			return fmt.Errorf("apply hydration updates: %w", applyErr)
+		}
+		if truncateErr != nil {
+			f.mu.Lock()
+			f.hydrationReady = false
+			f.mu.Unlock()
+			return fmt.Errorf("truncate hydration file: %w", truncateErr)
 		}
 	}
 
@@ -2938,15 +3362,76 @@ func latestTime(a, b time.Time) time.Time {
 	return b
 }
 
+type pollGapError struct {
+	level   int
+	current ltx.TXID
+	next    ltx.FileInfo
+}
+
+func (e *pollGapError) Error() string {
+	return fmt.Sprintf("non-contiguous ltx file: level=%d, current=%s, next=%s-%s", e.level, e.current, e.next.MinTXID, e.next.MaxTXID)
+}
+
+type commitShrink struct {
+	txid   ltx.TXID
+	commit uint32
+}
+
 type pollLevelResult struct {
 	maxTXID      ltx.TXID
 	index        map[uint32]ltx.PageIndexElem
+	infos        []*ltx.FileInfo
 	commit       uint32
 	replaceIndex bool
+	shrinkCommit uint32
+	shrinks      []commitShrink
 	anchored     bool
 	coveredTXID  ltx.TXID
 	// createdAt is the CreatedAt of the newest LTX file applied; zero if none.
 	createdAt time.Time
+}
+
+func pruneInvalidatedByShrinks(index map[uint32]ltx.PageIndexElem, shrinks []commitShrink) {
+	for pgno, elem := range index {
+		for _, s := range shrinks {
+			if pgno > s.commit && elem.MaxTXID <= s.txid {
+				delete(index, pgno)
+				break
+			}
+		}
+	}
+}
+
+func prunePageIndex(index map[uint32]ltx.PageIndexElem, maxPgno uint32) {
+	for pgno := range index {
+		if pgno > maxPgno {
+			delete(index, pgno)
+		}
+	}
+}
+
+func prunePageIndexAndCache(index map[uint32]ltx.PageIndexElem, cache *lru.Cache[uint32, []byte], maxPgno uint32) int {
+	pruned := 0
+	for pgno := range index {
+		if pgno > maxPgno {
+			delete(index, pgno)
+			if cache != nil {
+				cache.Remove(pgno)
+			}
+			pruned++
+		}
+	}
+	return pruned
+}
+
+func minNonZeroCommit(a, b uint32) uint32 {
+	if a == 0 {
+		return b
+	}
+	if b == 0 || a < b {
+		return a
+	}
+	return b
 }
 
 // pollLevel fetches LTX files for a specific level and returns the highest TXID seen,
@@ -2980,6 +3465,8 @@ func (f *VFSFile) pollLevel(ctx context.Context, level int, prevMaxTXID ltx.TXID
 					return nil, applied, fmt.Errorf("fetch page index: %w", err)
 				}
 				mergePageIndexes(result.index, nil, idx, nil)
+				infoCopy := *info
+				result.infos = append(result.infos, &infoCopy)
 				result.coveredTXID = info.MaxTXID
 				applied = true
 				continue
@@ -2997,7 +3484,7 @@ func (f *VFSFile) pollLevel(ctx context.Context, level int, prevMaxTXID ltx.TXID
 				}
 			}
 
-			f.logger.Debug("new ltx file", "level", info.Level, "min", info.MinTXID, "max", info.MaxTXID)
+			f.logger.Debug("new ltx file", "ltx_level", info.Level, "min", info.MinTXID, "max", info.MaxTXID)
 
 			idx, err := FetchPageIndex(ctx, f.client, info)
 			if err != nil {
@@ -3008,9 +3495,18 @@ func (f *VFSFile) pollLevel(ctx context.Context, level int, prevMaxTXID ltx.TXID
 				return nil, applied, fmt.Errorf("fetch header: %w", err)
 			}
 
-			if hdr.Commit < lastCommit {
+			if hdr.IsSnapshot() {
 				result.replaceIndex = true
+				result.shrinkCommit = 0
+				result.shrinks = nil
 				result.index = make(map[uint32]ltx.PageIndexElem)
+				result.infos = nil
+			} else if hdr.Commit < lastCommit {
+				prunePageIndex(result.index, hdr.Commit)
+				result.shrinks = append(result.shrinks, commitShrink{txid: info.MaxTXID, commit: hdr.Commit})
+				if !result.replaceIndex {
+					result.shrinkCommit = minNonZeroCommit(result.shrinkCommit, hdr.Commit)
+				}
 			}
 			lastCommit = hdr.Commit
 			result.commit = hdr.Commit
@@ -3019,6 +3515,8 @@ func (f *VFSFile) pollLevel(ctx context.Context, level int, prevMaxTXID ltx.TXID
 				f.logger.Debug("adding new page index", "page", k, "elem", v)
 			}
 			mergePageIndexes(result.index, nil, idx, nil)
+			infoCopy := *info
+			result.infos = append(result.infos, &infoCopy)
 			result.maxTXID = info.MaxTXID
 			result.createdAt = info.CreatedAt
 			if level >= 1 {
@@ -3049,7 +3547,7 @@ func (f *VFSFile) pollLevel(ctx context.Context, level int, prevMaxTXID ltx.TXID
 	}
 	if seek == 0 {
 		if gap != nil {
-			return result, fmt.Errorf("non-contiguous ltx file: level=%d, current=%s, next=%s-%s", level, result.maxTXID, gap.MinTXID, gap.MaxTXID)
+			return result, &pollGapError{level: level, current: result.maxTXID, next: *gap}
 		}
 		if !recovered {
 			return result, nil
@@ -3059,7 +3557,7 @@ func (f *VFSFile) pollLevel(ctx context.Context, level int, prevMaxTXID ltx.TXID
 			return result, err
 		}
 		if gap != nil {
-			return result, fmt.Errorf("non-contiguous ltx file: level=%d, current=%s, next=%s-%s", level, result.maxTXID, gap.MinTXID, gap.MaxTXID)
+			return result, &pollGapError{level: level, current: result.maxTXID, next: *gap}
 		}
 		return result, nil
 	}
@@ -3073,11 +3571,11 @@ func (f *VFSFile) pollLevel(ctx context.Context, level int, prevMaxTXID ltx.TXID
 		return result, err
 	}
 	if gap != nil {
-		return result, fmt.Errorf("non-contiguous ltx file: level=%d, current=%s, next=%s-%s", level, result.maxTXID, gap.MinTXID, gap.MaxTXID)
+		return result, &pollGapError{level: level, current: result.maxTXID, next: *gap}
 	}
 	if !recovered {
 		if normalGap != nil {
-			return result, fmt.Errorf("non-contiguous ltx file: level=%d, current=%s, next=%s-%s", level, result.maxTXID, normalGap.MinTXID, normalGap.MaxTXID)
+			return result, &pollGapError{level: level, current: result.maxTXID, next: *normalGap}
 		}
 		return result, nil
 	}
@@ -3087,7 +3585,7 @@ func (f *VFSFile) pollLevel(ctx context.Context, level int, prevMaxTXID ltx.TXID
 		return result, err
 	}
 	if gap != nil {
-		return result, fmt.Errorf("non-contiguous ltx file: level=%d, current=%s, next=%s-%s", level, result.maxTXID, gap.MinTXID, gap.MaxTXID)
+		return result, &pollGapError{level: level, current: result.maxTXID, next: *gap}
 	}
 
 	return result, nil
@@ -3106,8 +3604,8 @@ func (f *VFSFile) pageSizeBytes() (uint32, error) {
 
 func detectPageSizeFromInfos(ctx context.Context, client ReplicaClient, infos []*ltx.FileInfo) (uint32, error) {
 	var lastErr error
-	for i := len(infos) - 1; i >= 0; i-- {
-		pageSize, err := readPageSizeFromInfo(ctx, client, infos[i])
+	for _, info := range slices.Backward(infos) {
+		pageSize, err := readPageSizeFromInfo(ctx, client, info)
 		if err != nil {
 			lastErr = err
 			continue
@@ -3296,20 +3794,16 @@ func (f *VFSFile) startCompactionMonitors() {
 
 	// Start snapshot monitor if configured
 	if f.vfs.SnapshotInterval > 0 {
-		f.compactionWg.Add(1)
-		go func() {
-			defer f.compactionWg.Done()
+		f.compactionWg.Go(func() {
 			f.monitorSnapshots(f.compactionCtx)
-		}()
+		})
 	}
 
 	// Start L0 retention monitor if configured
 	if f.vfs.L0Retention > 0 {
-		f.compactionWg.Add(1)
-		go func() {
-			defer f.compactionWg.Done()
+		f.compactionWg.Go(func() {
 			f.monitorL0Retention(f.compactionCtx)
-		}()
+		})
 	}
 
 	f.logger.Info("compaction monitors started",
@@ -3339,9 +3833,7 @@ func (f *VFSFile) Snapshot(ctx context.Context) (*ltx.FileInfo, error) {
 	commit := f.commit
 	pos := f.pos
 	pages := make(map[uint32]ltx.PageIndexElem, len(f.index))
-	for pgno, elem := range f.index {
-		pages[pgno] = elem
-	}
+	maps.Copy(pages, f.index)
 	f.mu.Unlock()
 
 	if pageSize == 0 {
@@ -3403,7 +3895,7 @@ func (f *VFSFile) Snapshot(ctx context.Context) (*ltx.FileInfo, error) {
 
 // monitorCompaction runs periodic compaction for a level.
 func (f *VFSFile) monitorCompaction(ctx context.Context, lvl *CompactionLevel) {
-	f.logger.Info("starting VFS compaction monitor", "level", lvl.Level, "interval", lvl.Interval)
+	f.logger.Info("starting VFS compaction monitor", "ltx_level", lvl.Level, "interval", lvl.Interval)
 
 	ticker := time.NewTicker(lvl.Interval)
 	defer ticker.Stop()
@@ -3418,11 +3910,11 @@ func (f *VFSFile) monitorCompaction(ctx context.Context, lvl *CompactionLevel) {
 				if !errors.Is(err, ErrNoCompaction) &&
 					!errors.Is(err, context.Canceled) &&
 					!errors.Is(err, context.DeadlineExceeded) {
-					f.logger.Error("compaction failed", "level", lvl.Level, "error", err)
+					f.logger.Error("compaction failed", "ltx_level", lvl.Level, "error", err)
 				}
 			} else {
 				f.logger.Debug("compaction completed",
-					"level", lvl.Level,
+					"ltx_level", lvl.Level,
 					"minTXID", info.MinTXID,
 					"maxTXID", info.MaxTXID,
 					"size", info.Size)
@@ -3472,10 +3964,7 @@ func (f *VFSFile) monitorL0Retention(ctx context.Context) {
 	f.logger.Info("starting VFS L0 retention monitor", "retention", f.vfs.L0Retention)
 
 	// Check more frequently than the retention period
-	checkInterval := f.vfs.L0Retention / 4
-	if checkInterval < time.Minute {
-		checkInterval = time.Minute
-	}
+	checkInterval := max(f.vfs.L0Retention/4, time.Minute)
 
 	ticker := time.NewTicker(checkInterval)
 	defer ticker.Stop()

@@ -83,12 +83,32 @@ func (c *ReplicaClient) Init(ctx context.Context) (err error) {
 		return nil
 	}
 
-	if c.client, err = storage.NewClient(context.WithoutCancel(ctx)); err != nil {
+	// Prefer JSON object reads. Against STORAGE_EMULATOR_HOST backends such as
+	// fake-gcs-server, the client's default XML reader path can return
+	// "object doesn't exist" from NewRangeReader even when Attrs succeeds and
+	// the JSON alt=media download API works. WithJSONReads is also recommended
+	// against production GCS, and storage.NewClient handles emulator auth
+	// automatically when STORAGE_EMULATOR_HOST is set.
+	if c.client, err = storage.NewClient(context.WithoutCancel(ctx), storage.WithJSONReads()); err != nil {
 		return fmt.Errorf("failed to create GCS client (bucket: %s): %w", c.Bucket, err)
 	}
 	c.bkt = c.client.Bucket(c.Bucket)
 
 	return nil
+}
+
+// Close closes the underlying GCS storage client.
+func (c *ReplicaClient) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.client == nil {
+		return nil
+	}
+	err := c.client.Close()
+	c.client = nil
+	c.bkt = nil
+	return err
 }
 
 // DeleteAll deletes all LTX files.

@@ -3,12 +3,15 @@ package litestream_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -22,6 +25,610 @@ import (
 	"github.com/benbjohnson/litestream/internal/testingutil"
 	"github.com/benbjohnson/litestream/mock"
 )
+
+type l0WriteRecordingClient struct {
+	litestream.ReplicaClient
+	txIDs         []ltx.TXID
+	snapshotTXIDs []ltx.TXID
+}
+
+func (c *l0WriteRecordingClient) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+	switch level {
+	case 0:
+		c.txIDs = append(c.txIDs, minTXID)
+	case litestream.SnapshotLevel:
+		c.snapshotTXIDs = append(c.snapshotTXIDs, maxTXID)
+	}
+	return c.ReplicaClient.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
+}
+
+// setupRemoteL0Gap writes four transactions, syncs them to the replica, and
+// deletes an interior remote L0 file to simulate an upload that never became
+// durable. It returns the deleted TXID and the current database TXID.
+func setupRemoteL0Gap(t *testing.T, db *litestream.DB, sqldb *sql.DB) (gapTXID, maxTXID ltx.TXID) {
+	t.Helper()
+
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqldb.ExecContext(t.Context(), `CREATE TABLE t (id INT)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		if _, err := sqldb.ExecContext(t.Context(), `INSERT INTO t (id) VALUES (?)`, i); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Replica.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	dpos, err := db.Pos()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dpos.TXID < 4 {
+		t.Fatalf("expected at least 4 transactions, got %s", dpos.TXID)
+	}
+
+	gapTXID = dpos.TXID - 1
+	if err := db.Replica.Client.DeleteLTXFiles(t.Context(), []*ltx.FileInfo{
+		{Level: 0, MinTXID: gapTXID, MaxTXID: gapTXID},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return gapTXID, dpos.TXID
+}
+
+func TestReplica_InvalidatePos_HealsL0Gap(t *testing.T) {
+	db, sqldb := testingutil.MustOpenDBs(t)
+	defer testingutil.MustCloseDBs(t, db, sqldb)
+
+	gapTXID, maxTXID := setupRemoteL0Gap(t, db, sqldb)
+
+	client := &l0WriteRecordingClient{ReplicaClient: db.Replica.Client}
+	db.Replica.Client = client
+	db.Replica.InvalidatePos()
+	if err := db.Replica.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	rd, err := db.Replica.Client.OpenLTXFile(t.Context(), 0, gapTXID, gapTXID, 0, 0)
+	if err != nil {
+		t.Fatalf("missing L0 file was not re-uploaded: %v", err)
+	}
+	_ = rd.Close()
+
+	if got, want := db.Replica.Pos().TXID, maxTXID; got != want {
+		t.Fatalf("replica pos=%s, want %s", got, want)
+	}
+	if got, want := len(client.txIDs), 1; got != want {
+		t.Fatalf("L0 write count=%d, want %d; txids=%v", got, want, client.txIDs)
+	}
+	if got, want := client.txIDs[0], gapTXID; got != want {
+		t.Fatalf("L0 write TXID=%s, want %s", got, want)
+	}
+}
+
+func TestReplica_SnapshotCoveredGapPrefersLocalHeal(t *testing.T) {
+	for _, trigger := range []string{"compaction", "invalidation"} {
+		t.Run(trigger, func(t *testing.T) {
+			db, sqldb := testingutil.MustOpenDBs(t)
+			defer testingutil.MustCloseDBs(t, db, sqldb)
+			if err := db.Sync(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := sqldb.ExecContext(t.Context(), `CREATE TABLE t (id INT)`); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Sync(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Replica.Sync(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			prefix, err := db.Compact(t.Context(), 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := range 4 {
+				if _, err := sqldb.ExecContext(t.Context(), `INSERT INTO t VALUES (?)`, i); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.Sync(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := db.Replica.Sync(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Snapshot(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			gap := prefix.MaxTXID + 1
+			if err := db.Replica.Client.DeleteLTXFiles(t.Context(), []*ltx.FileInfo{
+				{Level: 0, MinTXID: gap, MaxTXID: gap},
+				{Level: 0, MinTXID: gap + 1, MaxTXID: gap + 1},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			client := &l0WriteRecordingClient{ReplicaClient: db.Replica.Client}
+			db.Replica.Client = client
+			if trigger == "compaction" {
+				if _, err := db.Compact(t.Context(), 1); !errors.Is(err, litestream.ErrNoCompaction) {
+					t.Fatalf("compaction bypassed heal: %v", err)
+				}
+			} else {
+				db.Replica.InvalidatePos()
+			}
+			if err := db.Replica.Sync(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(client.txIDs, []ltx.TXID{gap, gap + 1}) || len(client.snapshotTXIDs) != 0 {
+				t.Fatalf("uploads=%v snapshots=%v", client.txIDs, client.snapshotTXIDs)
+			}
+			info, err := db.Compact(t.Context(), 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.MinTXID != gap || info.MaxTXID != gap+3 {
+				t.Fatalf("non-contiguous L1: %#v", info)
+			}
+			opt := litestream.NewRestoreOptions()
+			opt.OutputPath = filepath.Join(t.TempDir(), "historical.db")
+			opt.TXID = gap
+			if err := db.Replica.Restore(t.Context(), opt); err != nil {
+				t.Fatal(err)
+			}
+			restored := testingutil.MustOpenSQLDB(t, opt.OutputPath)
+			defer testingutil.MustCloseSQLDB(t, restored)
+			var count, sum int
+			if err := restored.QueryRowContext(t.Context(), `SELECT COUNT(*), SUM(id) FROM t`).Scan(&count, &sum); err != nil {
+				t.Fatal(err)
+			}
+			if count != 1 || sum != 0 {
+				t.Fatalf("historical count=%d sum=%d", count, sum)
+			}
+		})
+	}
+}
+
+func TestDB_Close_MissingLocalL0SnapshotFallbackDoesNotDeadlock(t *testing.T) {
+	db, sqldb := testingutil.MustOpenDBs(t)
+	db.ShutdownSyncTimeout = 0
+	defer func() { _ = sqldb.Close() }()
+
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqldb.ExecContext(t.Context(), `CREATE TABLE t (id INT)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		if _, err := sqldb.ExecContext(t.Context(), `INSERT INTO t (id) VALUES (?)`, i); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Replica.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	dpos, err := db.Pos()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create an unhealable interior L0 gap discovered only during Close's final replica sync.
+	gapTXID := dpos.TXID - 1
+	if err := db.Replica.Client.DeleteLTXFiles(t.Context(), []*ltx.FileInfo{
+		{Level: 0, MinTXID: gapTXID, MaxTXID: gapTXID},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(db.LTXPath(0, gapTXID, gapTXID)); err != nil {
+		t.Fatal(err)
+	}
+	db.Replica.InvalidatePos()
+
+	closeCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := db.Close(closeCtx); err != nil {
+		t.Fatalf("Close with missing local L0 gap failed: %v", err)
+	}
+}
+
+func TestReplica_Follow_SnapshotGapRecovery(t *testing.T) {
+	db, sqldb := testingutil.MustOpenDBs(t)
+	defer testingutil.MustCloseDBs(t, db, sqldb)
+
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqldb.ExecContext(t.Context(), `CREATE TABLE t (id INT)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Replica.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Restore initial follower DB at TXID 2 and record the -txid sidecar for follow resume.
+	followPath := filepath.Join(t.TempDir(), "follower.db")
+	opt := litestream.NewRestoreOptions()
+	opt.OutputPath = followPath
+	if err := db.Replica.Restore(t.Context(), opt); err != nil {
+		t.Fatal(err)
+	}
+	initPos, err := db.Pos()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(followPath+"-txid", []byte(initPos.TXID.String()+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write several more transactions, create a covering snapshot, delete intermediate L0s, and add one more L0.
+	for i := range 3 {
+		if _, err := sqldb.ExecContext(t.Context(), `INSERT INTO t (id) VALUES (?)`, i); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Replica.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	snapInfo, err := db.Snapshot(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Delete L0 files 3..snapInfo.MaxTXID so follow mode hits a gap only covered by L9 snapshot.
+	var toDelete []*ltx.FileInfo
+	for txid := ltx.TXID(3); txid <= snapInfo.MaxTXID; txid++ {
+		toDelete = append(toDelete, &ltx.FileInfo{Level: 0, MinTXID: txid, MaxTXID: txid})
+	}
+	if err := db.Replica.Client.DeleteLTXFiles(t.Context(), toDelete); err != nil {
+		t.Fatal(err)
+	}
+	// Write one more transaction after the snapshot.
+	if _, err := sqldb.ExecContext(t.Context(), `INSERT INTO t (id) VALUES (99)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Replica.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	finalPos, err := db.Pos()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Run Follow until the follower catches up to finalPos.TXID.
+	followCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	followOpt := litestream.NewRestoreOptions()
+	followOpt.OutputPath = followPath
+	followOpt.Follow = true
+	followOpt.FollowInterval = 5 * time.Millisecond
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- db.Replica.Restore(followCtx, followOpt)
+	}()
+
+	txidPath := followPath + "-txid"
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(txidPath); err == nil {
+			if txid, err := ltx.ParseTXID(strings.TrimSpace(string(b))); err == nil && txid == finalPos.TXID {
+				cancel()
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := <-errCh; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("follow failed: %v", err)
+	}
+
+	// Verify follower database contains all rows including row 99.
+	rdb, err := sql.Open("sqlite", followPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rdb.Close() }()
+	var count int
+	if err := rdb.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM t`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 4 {
+		t.Fatalf("follower row count=%d, want 4", count)
+	}
+}
+
+func TestReplica_InvalidatePos_MissingLocalL0FallsBackToSnapshot(t *testing.T) {
+	for _, scheduler := range []bool{false, true} {
+		t.Run(fmt.Sprintf("store=%v", scheduler), func(t *testing.T) {
+			db, sqldb := testingutil.MustOpenDBs(t)
+			defer testingutil.MustCloseDBs(t, db, sqldb)
+			levels := litestream.CompactionLevels{{Level: 0}, {Level: 1, Interval: time.Nanosecond}, {Level: 2, Interval: time.Nanosecond}}
+			store := litestream.NewStore([]*litestream.DB{db}, levels)
+			compact := func(ctx context.Context, level int) (*ltx.FileInfo, error) {
+				if scheduler {
+					return store.CompactDB(ctx, db, levels[level])
+				}
+				return db.Compact(ctx, level)
+			}
+
+			if err := db.Sync(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := sqldb.ExecContext(t.Context(), `CREATE TABLE t (id INT)`); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Sync(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			for i := range 3 {
+				if _, err := sqldb.ExecContext(t.Context(), `INSERT INTO t (id) VALUES (?)`, i); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.Sync(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := db.Replica.Sync(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+
+			dpos, err := db.Pos()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dpos.TXID < 5 {
+				t.Fatalf("expected at least 5 transactions, got %s", dpos.TXID)
+			}
+
+			gapMinTXID, gapMaxTXID := dpos.TXID-2, dpos.TXID-1
+			if err := db.Replica.Client.DeleteLTXFiles(t.Context(), []*ltx.FileInfo{
+				{Level: 0, MinTXID: gapMinTXID, MaxTXID: gapMinTXID},
+				{Level: 0, MinTXID: gapMaxTXID, MaxTXID: gapMaxTXID},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for txID := gapMinTXID; txID <= gapMaxTXID; txID++ {
+				if err := os.Remove(db.LTXPath(0, txID, txID)); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			for level := 1; level <= 2; level++ {
+				info, err := compact(t.Context(), level)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if info.MaxTXID != gapMinTXID-1 {
+					t.Fatalf("initial prefix: %#v", info)
+				}
+				if scheduler {
+					if _, err := store.CompactDB(t.Context(), db, &litestream.CompactionLevel{Level: level, Interval: 24 * time.Hour}); !errors.Is(err, litestream.ErrCompactionTooEarly) {
+						t.Fatalf("scheduler eligibility: %v", err)
+					}
+				}
+			}
+
+			client := &l0WriteRecordingClient{ReplicaClient: db.Replica.Client}
+			db.Replica.Client = client
+			var logBuf bytes.Buffer
+			db.SetLogger(slog.New(slog.NewTextHandler(&logBuf, nil)))
+
+			var afterSyncPos []ltx.Pos
+			db.Replica.AfterSync = func(pos ltx.Pos) {
+				afterSyncPos = append(afterSyncPos, pos)
+			}
+
+			db.Replica.InvalidatePos()
+			if err := db.Replica.Sync(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if got, want := db.Replica.Pos().TXID, dpos.TXID; got != want {
+				t.Fatalf("replica pos=%s, want %s", got, want)
+			}
+			if len(afterSyncPos) != 1 || afterSyncPos[0].TXID != dpos.TXID {
+				t.Fatalf("afterSyncPos=%v, want single callback at %s", afterSyncPos, dpos.TXID)
+			}
+			if got, want := client.snapshotTXIDs, []ltx.TXID{dpos.TXID}; !slices.Equal(got, want) {
+				t.Fatalf("snapshot TXIDs=%v, want %v", got, want)
+			}
+			for _, field := range []string{
+				`level=WARN`,
+				`msg="local L0 file missing during gap heal, forcing snapshot"`,
+				`gap_min_txid=` + gapMinTXID.String(),
+				`gap_max_txid=` + gapMaxTXID.String(),
+			} {
+				if !strings.Contains(logBuf.String(), field) {
+					t.Fatalf("fallback log missing %q: %s", field, logBuf.String())
+				}
+			}
+
+			db.Replica.InvalidatePos()
+			if err := db.Replica.Sync(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if got, want := client.snapshotTXIDs, []ltx.TXID{dpos.TXID}; !slices.Equal(got, want) {
+				t.Fatalf("snapshot TXIDs after recalculation=%v, want %v", got, want)
+			}
+
+			plan, err := litestream.CalcRestorePlan(t.Context(), client, 0, time.Time{}, db.Logger)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, want := len(plan), 1; got != want {
+				t.Fatalf("restore plan length=%d, want %d: %#v", got, want, plan)
+			}
+			if got, want := plan[0].Level, litestream.SnapshotLevel; got != want {
+				t.Fatalf("restore plan level=%d, want %d", got, want)
+			}
+			if got, want := plan[0].MinTXID, ltx.TXID(1); got != want {
+				t.Fatalf("restore plan min TXID=%s, want %s", got, want)
+			}
+			if got, want := plan[0].MaxTXID, dpos.TXID; got != want {
+				t.Fatalf("restore plan max TXID=%s, want %s", got, want)
+			}
+
+			restorePath := filepath.Join(t.TempDir(), "restore.db")
+			opt := litestream.NewRestoreOptions()
+			opt.OutputPath = restorePath
+			if err := db.Replica.Restore(t.Context(), opt); err != nil {
+				t.Fatal(err)
+			}
+			restoredDB := testingutil.MustOpenSQLDB(t, restorePath)
+			defer testingutil.MustCloseSQLDB(t, restoredDB)
+			var rowN, idSum int
+			if err := restoredDB.QueryRowContext(t.Context(), `SELECT COUNT(*), SUM(id) FROM t`).Scan(&rowN, &idSum); err != nil {
+				t.Fatal(err)
+			}
+			if got, want := rowN, 3; got != want {
+				t.Fatalf("restored row count=%d, want %d", got, want)
+			}
+			if got, want := idSum, 3; got != want {
+				t.Fatalf("restored id sum=%d, want %d", got, want)
+			}
+
+			if _, err := sqldb.ExecContext(t.Context(), `INSERT INTO t (id) VALUES (3)`); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Sync(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Replica.Sync(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if got, want := db.Replica.Pos().TXID, dpos.TXID+1; got != want {
+				t.Fatalf("replica pos after new write=%s, want %s", got, want)
+			}
+
+			if err := client.DeleteLTXFiles(t.Context(), []*ltx.FileInfo{
+				{Level: litestream.SnapshotLevel, MinTXID: 1, MaxTXID: dpos.TXID},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			db.Replica.InvalidatePos()
+			if err := db.Replica.Sync(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if got, want := client.snapshotTXIDs, []ltx.TXID{dpos.TXID, dpos.TXID + 1}; !slices.Equal(got, want) {
+				t.Fatalf("snapshot TXIDs after remote snapshot deletion=%v, want %v", got, want)
+			}
+			plan, err = litestream.CalcRestorePlan(t.Context(), client, 0, time.Time{}, db.Logger)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(plan) != 1 || plan[0].Level != litestream.SnapshotLevel || plan[0].MaxTXID != dpos.TXID+1 {
+				t.Fatalf("restore plan after remote snapshot deletion=%#v", plan)
+			}
+
+			for i := 4; i < 7; i++ {
+				if _, err := sqldb.ExecContext(t.Context(), `INSERT INTO t (id) VALUES (?)`, i); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.Sync(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.Replica.Sync(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			l1, err := compact(t.Context(), 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if l1.MinTXID <= dpos.TXID+1 || l1.MaxTXID != dpos.TXID+4 {
+				t.Fatalf("L1 did not restart after snapshot: %#v", l1)
+			}
+			db.L0Retention = time.Nanosecond
+			if err := db.EnforceL0RetentionByTime(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			for txid := ltx.TXID(1); txid <= dpos.TXID+1; txid++ {
+				if _, err := os.Stat(db.LTXPath(0, txid, txid)); !os.IsNotExist(err) {
+					t.Fatalf("local gapped prefix %s remains: %v", txid, err)
+				}
+			}
+			itr, err := client.LTXFiles(t.Context(), 0, 0, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for itr.Next() {
+				if info := itr.Item(); info.MaxTXID <= dpos.TXID+1 {
+					t.Errorf("gapped L0 prefix retained: %#v", info)
+				}
+			}
+			if err := itr.Close(); err != nil {
+				t.Fatal(err)
+			}
+			l2, err := compact(t.Context(), 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if l2.MaxTXID != l1.MaxTXID {
+				t.Fatalf("L2 did not advance: %#v", l2)
+			}
+			for level := 0; level < litestream.SnapshotLevel; level++ {
+				errs, err := db.Replica.ValidateLevel(t.Context(), level)
+				if err != nil || len(errs) != 0 {
+					t.Fatalf("validate level %d: %v %v", level, errs, err)
+				}
+			}
+			validation, err := store.Validate(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !validation.Valid {
+				t.Fatalf("store validation: %v", validation.Errors)
+			}
+			for i := 7; i < 10; i++ {
+				if _, err := sqldb.ExecContext(t.Context(), `INSERT INTO t (id) VALUES (?)`, i); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.Sync(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.Replica.Sync(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			opt.OutputPath = filepath.Join(t.TempDir(), "later.db")
+			if err := db.Replica.Restore(t.Context(), opt); err != nil {
+				t.Fatal(err)
+			}
+			laterDB := testingutil.MustOpenSQLDB(t, opt.OutputPath)
+			defer testingutil.MustCloseSQLDB(t, laterDB)
+			if err := laterDB.QueryRowContext(t.Context(), `SELECT COUNT(*), SUM(id) FROM t`).Scan(&rowN, &idSum); err != nil {
+				t.Fatal(err)
+			}
+			if rowN != 10 || idSum != 45 {
+				t.Fatalf("later restore count=%d sum=%d", rowN, idSum)
+			}
+		})
+	}
+}
 
 func TestReplica_Sync(t *testing.T) {
 	db, sqldb := testingutil.MustOpenDBs(t)
@@ -42,8 +649,14 @@ func TestReplica_Sync(t *testing.T) {
 
 	t.Logf("position after sync: %s", dpos.String())
 
+	// Reuse db.Replica (swapping in a client this test can inspect directly)
+	// rather than attaching a second, independent Replica to the same DB: only
+	// one Replica is ever meant to walk a DB's local L0 directory forward (see
+	// uploadTarget's local-file cleanup), and db.Replica already exists as a
+	// required field from MustOpenDBs.
 	c := file.NewReplicaClient(t.TempDir())
-	r := litestream.NewReplicaWithClient(db, c)
+	db.Replica.Client = c
+	r := db.Replica
 
 	if err := r.Sync(context.Background()); err != nil {
 		t.Fatal(err)
@@ -51,8 +664,10 @@ func TestReplica_Sync(t *testing.T) {
 
 	t.Logf("second sync")
 
-	// Verify we synced checkpoint page to WAL.
-	rd, err := c.OpenLTXFile(context.Background(), 0, dpos.TXID, dpos.TXID, 0, 0)
+	// Verify we synced checkpoint page to WAL. The initial sync is a
+	// snapshotting write (the base), tagged [1, dpos.TXID] and routed to the
+	// remote snapshot level rather than remote L0.
+	rd, err := c.OpenLTXFile(context.Background(), litestream.SnapshotLevel, 1, dpos.TXID, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -920,6 +1535,527 @@ func TestReplica_CalcRestorePlan(t *testing.T) {
 			t.Fatalf("expected ErrTxNotAvailable, got %v", err)
 		}
 	})
+
+	t.Run("TimestampGapFails", func(t *testing.T) {
+		base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		var c mock.ReplicaClient
+		r := litestream.NewReplicaWithClient(db, &c)
+		c.LTXFilesFunc = func(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+			switch level {
+			case litestream.SnapshotLevel:
+				return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{
+					{Level: litestream.SnapshotLevel, MinTXID: 1, MaxTXID: 1, CreatedAt: base},
+				}), nil
+			case 0:
+				return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{
+					{Level: 0, MinTXID: 1, MaxTXID: 1, CreatedAt: base},
+					{Level: 0, MinTXID: 2, MaxTXID: 2, CreatedAt: base.Add(1 * time.Minute)},
+					{Level: 0, MinTXID: 3, MaxTXID: 3, CreatedAt: base.Add(2 * time.Minute)},
+					{Level: 0, MinTXID: 4, MaxTXID: 4, CreatedAt: base.Add(3 * time.Minute)},
+					// TXID 5 missing
+					{Level: 0, MinTXID: 6, MaxTXID: 6, CreatedAt: base.Add(5 * time.Minute)},
+					{Level: 0, MinTXID: 7, MaxTXID: 7, CreatedAt: base.Add(6 * time.Minute)},
+					{Level: 0, MinTXID: 8, MaxTXID: 8, CreatedAt: base.Add(7 * time.Minute)},
+				}), nil
+			default:
+				return ltx.NewFileInfoSliceIterator(nil), nil
+			}
+		}
+
+		for _, target := range []time.Time{base.Add(7 * time.Minute), base.Add(10 * time.Minute)} {
+			_, err := litestream.CalcRestorePlan(t.Context(), r.Client, 0, target, r.Logger())
+			if err == nil {
+				t.Fatalf("expected non-contiguous error for timestamp %v, got nil", target)
+			}
+			want := "non-contiguous ltx files: have up to 0000000000000004 but next file starts at 0000000000000006"
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("err=%q, want substring %q", err.Error(), want)
+			}
+		}
+	})
+
+	t.Run("TimestampGapSingleFileAtExactTimestampFails", func(t *testing.T) {
+		base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		var c mock.ReplicaClient
+		r := litestream.NewReplicaWithClient(db, &c)
+		c.LTXFilesFunc = func(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+			switch level {
+			case litestream.SnapshotLevel:
+				return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{
+					{Level: litestream.SnapshotLevel, MinTXID: 1, MaxTXID: 1, CreatedAt: base},
+				}), nil
+			case 0:
+				return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{
+					{Level: 0, MinTXID: 2, MaxTXID: 2, CreatedAt: base.Add(1 * time.Minute)},
+					{Level: 0, MinTXID: 3, MaxTXID: 3, CreatedAt: base.Add(2 * time.Minute)},
+					{Level: 0, MinTXID: 4, MaxTXID: 4, CreatedAt: base.Add(3 * time.Minute)},
+					// TXID 5 missing; TXID 6 exists at exact target timestamp.
+					{Level: 0, MinTXID: 6, MaxTXID: 6, CreatedAt: base.Add(5 * time.Minute)},
+				}), nil
+			default:
+				return ltx.NewFileInfoSliceIterator(nil), nil
+			}
+		}
+
+		_, err := litestream.CalcRestorePlan(t.Context(), r.Client, 0, base.Add(5*time.Minute), r.Logger())
+		if err == nil {
+			t.Fatal("expected non-contiguous error, got nil")
+		}
+		want := "non-contiguous ltx files: have up to 0000000000000004 but next file starts at 0000000000000006"
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("err=%q, want substring %q", err.Error(), want)
+		}
+	})
+
+	t.Run("TimestampHealthyStopBeforeFutureFiles", func(t *testing.T) {
+		base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		var c mock.ReplicaClient
+		r := litestream.NewReplicaWithClient(db, &c)
+		c.LTXFilesFunc = func(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+			switch level {
+			case litestream.SnapshotLevel:
+				return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{
+					{Level: litestream.SnapshotLevel, MinTXID: 1, MaxTXID: 1, CreatedAt: base},
+				}), nil
+			case 0:
+				return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{
+					{Level: 0, MinTXID: 2, MaxTXID: 2, CreatedAt: base.Add(1 * time.Minute)},
+					{Level: 0, MinTXID: 3, MaxTXID: 3, CreatedAt: base.Add(2 * time.Minute)},
+					{Level: 0, MinTXID: 4, MaxTXID: 4, CreatedAt: base.Add(3 * time.Minute)},
+					{Level: 0, MinTXID: 5, MaxTXID: 5, CreatedAt: base.Add(4 * time.Minute)},
+					{Level: 0, MinTXID: 6, MaxTXID: 6, CreatedAt: base.Add(5 * time.Minute)},
+				}), nil
+			default:
+				return ltx.NewFileInfoSliceIterator(nil), nil
+			}
+		}
+
+		plan, err := litestream.CalcRestorePlan(t.Context(), r.Client, 0, base.Add(2*time.Minute+30*time.Second), r.Logger())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got, want := len(plan), 3; got != want {
+			t.Fatalf("len(plan)=%d, want %d", got, want)
+		}
+		if got, want := plan[len(plan)-1].MaxTXID, ltx.TXID(3); got != want {
+			t.Fatalf("maxTXID=%s, want %s", got, want)
+		}
+	})
+
+	t.Run("TimestampGapAfterTargetSucceeds", func(t *testing.T) {
+		base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		var c mock.ReplicaClient
+		r := litestream.NewReplicaWithClient(db, &c)
+		c.LTXFilesFunc = func(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+			switch level {
+			case litestream.SnapshotLevel:
+				return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{
+					{Level: litestream.SnapshotLevel, MinTXID: 1, MaxTXID: 1, CreatedAt: base},
+				}), nil
+			case 0:
+				return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{
+					{Level: 0, MinTXID: 2, MaxTXID: 2, CreatedAt: base.Add(1 * time.Minute)},
+					{Level: 0, MinTXID: 3, MaxTXID: 3, CreatedAt: base.Add(2 * time.Minute)},
+					{Level: 0, MinTXID: 4, MaxTXID: 4, CreatedAt: base.Add(3 * time.Minute)},
+					// TXID 5 missing
+					{Level: 0, MinTXID: 6, MaxTXID: 6, CreatedAt: base.Add(5 * time.Minute)},
+				}), nil
+			default:
+				return ltx.NewFileInfoSliceIterator(nil), nil
+			}
+		}
+
+		// Target before TXID 4 (gap is strictly after target).
+		plan, err := litestream.CalcRestorePlan(t.Context(), r.Client, 0, base.Add(2*time.Minute+30*time.Second), r.Logger())
+		if err != nil {
+			t.Fatalf("unexpected error before gap: %v", err)
+		}
+		if got, want := plan[len(plan)-1].MaxTXID, ltx.TXID(3); got != want {
+			t.Fatalf("maxTXID=%s, want %s", got, want)
+		}
+
+		// Target after TXID 4 but strictly before TXID 6.
+		plan, err = litestream.CalcRestorePlan(t.Context(), r.Client, 0, base.Add(4*time.Minute), r.Logger())
+		if err != nil {
+			t.Fatalf("unexpected error between TXID 4 and TXID 6: %v", err)
+		}
+		if got, want := plan[len(plan)-1].MaxTXID, ltx.TXID(4); got != want {
+			t.Fatalf("maxTXID=%s, want %s", got, want)
+		}
+	})
+
+	t.Run("TimestampBridgedByCompactedLevelAfterL0Retention", func(t *testing.T) {
+		base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		var c mock.ReplicaClient
+		r := litestream.NewReplicaWithClient(db, &c)
+		c.LTXFilesFunc = func(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+			switch level {
+			case litestream.SnapshotLevel:
+				return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{
+					{Level: litestream.SnapshotLevel, MinTXID: 1, MaxTXID: 1, CreatedAt: base},
+				}), nil
+			case 1:
+				return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{
+					{Level: 1, MinTXID: 2, MaxTXID: 4, CreatedAt: base.Add(3 * time.Minute)},
+					// L1 covers 5..8, created after target timestamp.
+					{Level: 1, MinTXID: 5, MaxTXID: 8, CreatedAt: base.Add(8 * time.Minute)},
+				}), nil
+			case 0:
+				// L0(5) expired via EnforceL0Retention while L0(6..7) are still retained.
+				return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{
+					{Level: 0, MinTXID: 6, MaxTXID: 6, CreatedAt: base.Add(5 * time.Minute)},
+					{Level: 0, MinTXID: 7, MaxTXID: 7, CreatedAt: base.Add(6 * time.Minute)},
+				}), nil
+			default:
+				return ltx.NewFileInfoSliceIterator(nil), nil
+			}
+		}
+
+		plan, err := litestream.CalcRestorePlan(t.Context(), r.Client, 0, base.Add(7*time.Minute), r.Logger())
+		if err != nil {
+			t.Fatalf("unexpected error on healthy compacted replica: %v", err)
+		}
+		if got, want := len(plan), 2; got != want {
+			t.Fatalf("len(plan)=%d, want %d", got, want)
+		}
+		if got, want := plan[len(plan)-1].MaxTXID, ltx.TXID(4); got != want {
+			t.Fatalf("maxTXID=%s, want %s", got, want)
+		}
+	})
+
+	t.Run("TimestampBridgedByConsecutiveAndOverlappingCompactedLevels", func(t *testing.T) {
+		base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		for _, tc := range []struct {
+			name string
+			l2   []*ltx.FileInfo
+			l1   []*ltx.FileInfo
+			l0   []*ltx.FileInfo
+		}{
+			{
+				name: "ConsecutiveHigherLevelFiles",
+				l1: []*ltx.FileInfo{
+					{Level: 1, MinTXID: 5, MaxTXID: 8, CreatedAt: base.Add(7 * time.Minute)},
+					{Level: 1, MinTXID: 9, MaxTXID: 12, CreatedAt: base.Add(8 * time.Minute)},
+				},
+				l0: []*ltx.FileInfo{
+					// L0(5..9) purged by retention; L0(10) retained at exact target timestamp.
+					{Level: 0, MinTXID: 10, MaxTXID: 10, CreatedAt: base.Add(7 * time.Minute)},
+				},
+			},
+			{
+				name: "OverlappingHigherLevelFiles",
+				l2: []*ltx.FileInfo{
+					{Level: 2, MinTXID: 5, MaxTXID: 8, CreatedAt: base.Add(8 * time.Minute)},
+				},
+				l1: []*ltx.FileInfo{
+					{Level: 1, MinTXID: 6, MaxTXID: 12, CreatedAt: base.Add(8 * time.Minute)},
+				},
+				l0: []*ltx.FileInfo{
+					{Level: 0, MinTXID: 10, MaxTXID: 10, CreatedAt: base.Add(7 * time.Minute)},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var c mock.ReplicaClient
+				r := litestream.NewReplicaWithClient(db, &c)
+				c.LTXFilesFunc = func(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+					switch level {
+					case litestream.SnapshotLevel:
+						return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{
+							{Level: litestream.SnapshotLevel, MinTXID: 1, MaxTXID: 4, CreatedAt: base},
+						}), nil
+					case 2:
+						return ltx.NewFileInfoSliceIterator(tc.l2), nil
+					case 1:
+						return ltx.NewFileInfoSliceIterator(tc.l1), nil
+					case 0:
+						return ltx.NewFileInfoSliceIterator(tc.l0), nil
+					default:
+						return ltx.NewFileInfoSliceIterator(nil), nil
+					}
+				}
+
+				plan, err := litestream.CalcRestorePlan(t.Context(), r.Client, 0, base.Add(7*time.Minute), r.Logger())
+				if err != nil {
+					t.Fatalf("unexpected error on healthy bridged replica: %v", err)
+				}
+				if got, want := len(plan), 1; got != want {
+					t.Fatalf("len(plan)=%d, want %d", got, want)
+				}
+				if got, want := plan[0].MaxTXID, ltx.TXID(4); got != want {
+					t.Fatalf("maxTXID=%s, want %s", got, want)
+				}
+			})
+		}
+	})
+
+	t.Run("TimestampGapBeyondCompactedRangeFails", func(t *testing.T) {
+		base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		for _, tc := range []struct {
+			name     string
+			l1       []*ltx.FileInfo
+			l0       []*ltx.FileInfo
+			targetTS time.Time
+			wantErr  string
+		}{
+			{
+				name: "SkewedTimestampsAfterMissingTXID",
+				l0: []*ltx.FileInfo{
+					{Level: 0, MinTXID: 6, MaxTXID: 6, CreatedAt: base.Add(10 * time.Minute)},
+					{Level: 0, MinTXID: 7, MaxTXID: 7, CreatedAt: base.Add(6 * time.Minute)},
+					{Level: 0, MinTXID: 8, MaxTXID: 8, CreatedAt: base.Add(7 * time.Minute)},
+				},
+				targetTS: base.Add(7 * time.Minute),
+				wantErr:  "non-contiguous ltx files: have up to 0000000000000004 but next file starts at 0000000000000007",
+			},
+			{
+				name: "SkewedTimestampsAfterFutureCompactedBridge",
+				l1: []*ltx.FileInfo{
+					{Level: 1, MinTXID: 5, MaxTXID: 6, CreatedAt: base.Add(8 * time.Minute)},
+					{Level: 1, MinTXID: 7, MaxTXID: 8, CreatedAt: base.Add(9 * time.Minute)},
+				},
+				l0: []*ltx.FileInfo{
+					{Level: 0, MinTXID: 9, MaxTXID: 9, CreatedAt: base.Add(10 * time.Minute)},
+					{Level: 0, MinTXID: 11, MaxTXID: 11, CreatedAt: base.Add(7 * time.Minute)},
+				},
+				targetTS: base.Add(7 * time.Minute),
+				wantErr:  "non-contiguous ltx files: have up to 0000000000000009 but next file starts at 000000000000000b",
+			},
+			{
+				name: "FileAtExactTargetTimestamp",
+				l1: []*ltx.FileInfo{
+					{Level: 1, MinTXID: 5, MaxTXID: 8, CreatedAt: base.Add(8 * time.Minute)},
+				},
+				l0: []*ltx.FileInfo{
+					{Level: 0, MinTXID: 6, MaxTXID: 6, CreatedAt: base.Add(5 * time.Minute)},
+					{Level: 0, MinTXID: 10, MaxTXID: 10, CreatedAt: base.Add(8 * time.Minute)},
+				},
+				targetTS: base.Add(8 * time.Minute),
+				wantErr:  "non-contiguous ltx files: have up to 0000000000000008 but next file starts at 000000000000000a",
+			},
+			{
+				name: "MetadataFallbackOrClockSkewFileBeforeTargetTimestamp",
+				l1: []*ltx.FileInfo{
+					{Level: 1, MinTXID: 5, MaxTXID: 8, CreatedAt: base.Add(8 * time.Minute)},
+				},
+				l0: []*ltx.FileInfo{
+					{Level: 0, MinTXID: 6, MaxTXID: 6, CreatedAt: base.Add(5 * time.Minute)},
+					{Level: 0, MinTXID: 10, MaxTXID: 10, CreatedAt: base.Add(6 * time.Minute)},
+				},
+				targetTS: base.Add(7 * time.Minute),
+				wantErr:  "non-contiguous ltx files: have up to 0000000000000008 but next file starts at 000000000000000a",
+			},
+			{
+				name: "ContiguousFileAtBoundaryFollowedByGapAtTargetTimestamp",
+				l1: []*ltx.FileInfo{
+					{Level: 1, MinTXID: 5, MaxTXID: 8, CreatedAt: base.Add(7 * time.Minute)},
+				},
+				l0: []*ltx.FileInfo{
+					{Level: 0, MinTXID: 9, MaxTXID: 9, CreatedAt: base.Add(7 * time.Minute)},
+					// TXID 10 missing across all levels; TXID 11 at target timestamp.
+					{Level: 0, MinTXID: 11, MaxTXID: 11, CreatedAt: base.Add(7 * time.Minute)},
+				},
+				targetTS: base.Add(7 * time.Minute),
+				wantErr:  "non-contiguous ltx files: have up to 0000000000000009 but next file starts at 000000000000000b",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var c mock.ReplicaClient
+				r := litestream.NewReplicaWithClient(db, &c)
+				c.LTXFilesFunc = func(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+					switch level {
+					case litestream.SnapshotLevel:
+						return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{
+							{Level: litestream.SnapshotLevel, MinTXID: 1, MaxTXID: 4, CreatedAt: base},
+						}), nil
+					case 1:
+						return ltx.NewFileInfoSliceIterator(tc.l1), nil
+					case 0:
+						return ltx.NewFileInfoSliceIterator(tc.l0), nil
+					default:
+						return ltx.NewFileInfoSliceIterator(nil), nil
+					}
+				}
+
+				_, err := litestream.CalcRestorePlan(t.Context(), r.Client, 0, tc.targetTS, r.Logger())
+				if err == nil {
+					t.Fatalf("expected non-contiguous error, got nil")
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err=%q, want substring %q", err.Error(), tc.wantErr)
+				}
+			})
+		}
+	})
+
+	t.Run("TimestampGapAcrossLevelsReportsLowestNextTXID", func(t *testing.T) {
+		base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		var c mock.ReplicaClient
+		r := litestream.NewReplicaWithClient(db, &c)
+		c.LTXFilesFunc = func(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+			switch level {
+			case litestream.SnapshotLevel:
+				return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{
+					{Level: litestream.SnapshotLevel, MinTXID: 1, MaxTXID: 1, CreatedAt: base},
+				}), nil
+			case 1:
+				return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{
+					{Level: 1, MinTXID: 10, MaxTXID: 12, CreatedAt: base.Add(8 * time.Minute)},
+				}), nil
+			case 0:
+				return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{
+					{Level: 0, MinTXID: 2, MaxTXID: 4, CreatedAt: base.Add(3 * time.Minute)},
+					// TXID 5 missing across all levels.
+					{Level: 0, MinTXID: 6, MaxTXID: 6, CreatedAt: base.Add(5 * time.Minute)},
+				}), nil
+			default:
+				return ltx.NewFileInfoSliceIterator(nil), nil
+			}
+		}
+
+		_, err := litestream.CalcRestorePlan(t.Context(), r.Client, 0, base.Add(9*time.Minute), r.Logger())
+		if err == nil {
+			t.Fatal("expected non-contiguous error, got nil")
+		}
+		want := "non-contiguous ltx files: have up to 0000000000000004 but next file starts at 0000000000000006"
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("err=%q, want substring %q", err.Error(), want)
+		}
+	})
+
+	t.Run("TimestampDoesNotDrainFuturePages", func(t *testing.T) {
+		base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		var l0NextCalls int
+		l0Files := make([]*ltx.FileInfo, 0, 100)
+		for i := range 100 {
+			txid := ltx.TXID(6 + i)
+			l0Files = append(l0Files, &ltx.FileInfo{
+				Level:     0,
+				MinTXID:   txid,
+				MaxTXID:   txid,
+				CreatedAt: base.Add(time.Duration(8+i) * time.Minute),
+			})
+		}
+
+		var c mock.ReplicaClient
+		r := litestream.NewReplicaWithClient(db, &c)
+		c.LTXFilesFunc = func(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+			switch level {
+			case litestream.SnapshotLevel:
+				return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{
+					{Level: litestream.SnapshotLevel, MinTXID: 1, MaxTXID: 4, CreatedAt: base},
+				}), nil
+			case 1:
+				return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{
+					{Level: 1, MinTXID: 5, MaxTXID: 105, CreatedAt: base.Add(110 * time.Minute)},
+				}), nil
+			case 0:
+				return &countingFileIterator{
+					FileIterator: ltx.NewFileInfoSliceIterator(l0Files),
+					nextCalls:    &l0NextCalls,
+				}, nil
+			default:
+				return ltx.NewFileInfoSliceIterator(nil), nil
+			}
+		}
+
+		plan, err := litestream.CalcRestorePlan(t.Context(), r.Client, 0, base.Add(7*time.Minute), r.Logger())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got, want := len(plan), 1; got != want {
+			t.Fatalf("len(plan)=%d, want %d", got, want)
+		}
+		if l0NextCalls > 1 {
+			t.Fatalf("l0 iterator drained %d items after target timestamp, want <= 1", l0NextCalls)
+		}
+	})
+}
+
+type countingFileIterator struct {
+	ltx.FileIterator
+	nextCalls *int
+}
+
+func (c *countingFileIterator) Next() bool {
+	*c.nextCalls++
+	return c.FileIterator.Next()
+}
+
+func TestReplica_Restore_MissingLTXFile(t *testing.T) {
+	ctx := t.Context()
+	c := file.NewReplicaClient(t.TempDir())
+
+	dbPath := filepath.Join(t.TempDir(), "db")
+	sqldb := testingutil.MustOpenSQLDB(t, dbPath)
+	defer testingutil.MustCloseSQLDB(t, sqldb)
+
+	db := testingutil.NewDB(t, dbPath)
+	db.MonitorInterval = 0
+	db.Replica = litestream.NewReplicaWithClient(db, c)
+	db.Replica.MonitorEnabled = false
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close(ctx) }()
+
+	if _, err := sqldb.Exec(`CREATE TABLE t (id INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 8; i++ {
+		if _, err := sqldb.Exec(`INSERT INTO t VALUES (?)`, i); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(ctx); err != nil {
+			t.Fatal(err)
+		} else if err := db.Replica.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if i == 1 {
+			if _, err := db.Snapshot(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// Remove TXID 5 (only L0 holds it).
+	if err := c.DeleteLTXFiles(ctx, []*ltx.FileInfo{{Level: 0, MinTXID: 5, MaxTXID: 5}}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		opt     litestream.RestoreOptions
+		wantErr string
+	}{
+		{
+			name:    "latest",
+			opt:     litestream.RestoreOptions{},
+			wantErr: "non-contiguous ltx files: have up to 0000000000000004 but next file starts at 0000000000000006",
+		},
+		{
+			name:    "txid",
+			opt:     litestream.RestoreOptions{TXID: 8},
+			wantErr: "txid 0000000000000008 unavailable",
+		},
+		{
+			name:    "timestamp",
+			opt:     litestream.RestoreOptions{Timestamp: time.Now().Add(time.Hour)},
+			wantErr: "non-contiguous ltx files: have up to 0000000000000004 but next file starts at 0000000000000006",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := tc.opt
+			opt.OutputPath = filepath.Join(t.TempDir(), "restored.db")
+			err := litestream.NewReplicaWithClient(nil, c).Restore(ctx, opt)
+			if err == nil {
+				t.Fatalf("restore (%s) succeeded across missing LTX file, want error", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("restore (%s) err=%q, want substring %q", tc.name, err.Error(), tc.wantErr)
+			}
+		})
+	}
 }
 
 func TestReplica_TimeBounds(t *testing.T) {
@@ -1308,8 +2444,8 @@ func TestReplica_ContextCancellationNoLogs(t *testing.T) {
 	mockClient := &mock.ReplicaClient{
 		LTXFilesFunc: func(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
 			syncCount++
-			// First few calls succeed, then return context.Canceled
-			if syncCount <= 2 {
+			// First calcPos calls (L1, L0, L9) succeed, then block until canceled.
+			if syncCount <= 3 {
 				// Return an empty iterator
 				return ltx.NewFileInfoSliceIterator(nil), nil
 			}
@@ -1562,15 +2698,32 @@ func TestReplica_RestoreV3(t *testing.T) {
 		c := file.NewReplicaClient(replicaDir)
 		r := litestream.NewReplicaWithClient(nil, c)
 
-		outputPath := tmpDir + "/restored.db"
+		filename := "restored#%23.db"
+		if runtime.GOOS != "windows" {
+			filename = "restored?#%23.db"
+		}
+		outputPath := filepath.Join(tmpDir, filename)
 		err := r.RestoreV3(ctx, litestream.RestoreOptions{
-			OutputPath: outputPath,
+			OutputPath:     outputPath,
+			IntegrityCheck: litestream.IntegrityCheckFull,
 		})
 		if err != nil {
 			t.Fatalf("RestoreV3 failed: %v", err)
 		}
 
-		verifyRestoredDB(t, outputPath)
+		readPath := filepath.Join(tmpDir, "verify.db")
+		if err := os.Rename(outputPath, readPath); err != nil {
+			t.Fatal(err)
+		}
+		restored := testingutil.MustOpenSQLDB(t, readPath)
+		defer testingutil.MustCloseSQLDB(t, restored)
+		var count int
+		if err := restored.QueryRowContext(ctx, `SELECT count(DISTINCT value) FROM test WHERE value IN ('wal0','wal1')`).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 2 {
+			t.Fatalf("restored %d distinct WAL rows, want 2", count)
+		}
 	})
 
 	t.Run("MissingWALIndex", func(t *testing.T) {
@@ -2465,9 +3618,15 @@ func TestReplica_Restore_Follow(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Reuse db.Replica (swapping in a client this test can inspect directly)
+	// rather than attaching a second, independent Replica to the same DB: only
+	// one Replica is ever meant to walk a DB's local L0 directory forward (see
+	// uploadTarget's local-file cleanup), and db.Replica already exists as a
+	// required field from MustOpenDBs.
 	replicaDir := t.TempDir()
 	c := file.NewReplicaClient(replicaDir)
-	r := litestream.NewReplicaWithClient(db, c)
+	db.Replica.Client = c
+	r := db.Replica
 
 	if err := r.Sync(ctx); err != nil {
 		t.Fatal(err)
@@ -2505,6 +3664,24 @@ func TestReplica_Restore_Follow(t *testing.T) {
 	}
 	if _, err := os.Stat(outputPath); err != nil {
 		t.Fatalf("restored file not found after waiting: %v", err)
+	}
+
+	// Verify the initial restored database was switched to DELETE journal mode
+	// before publication so read-only consumers do not open it in WAL mode.
+	hdr := make([]byte, 28)
+	restoredFile, err := os.Open(outputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(restoredFile, hdr); err != nil {
+		_ = restoredFile.Close()
+		t.Fatal(err)
+	}
+	if err := restoredFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if hdr[18] != 0x01 || hdr[19] != 0x01 {
+		t.Fatalf("initial follow restore journal mode bytes=%#x,%#x, want 0x01,0x01 (DELETE)", hdr[18], hdr[19])
 	}
 
 	// Insert more data into source and replicate.
@@ -2624,9 +3801,15 @@ func TestReplica_Restore_Follow_WriteTXIDFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Reuse db.Replica (swapping in a client this test can inspect directly)
+	// rather than attaching a second, independent Replica to the same DB: only
+	// one Replica is ever meant to walk a DB's local L0 directory forward (see
+	// uploadTarget's local-file cleanup), and db.Replica already exists as a
+	// required field from MustOpenDBs.
 	replicaDir := t.TempDir()
 	c := file.NewReplicaClient(replicaDir)
-	r := litestream.NewReplicaWithClient(db, c)
+	db.Replica.Client = c
+	r := db.Replica
 	if err := r.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -2734,9 +3917,15 @@ func TestReplica_Restore_Follow_CrashRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Reuse db.Replica (swapping in a client this test can inspect directly)
+	// rather than attaching a second, independent Replica to the same DB: only
+	// one Replica is ever meant to walk a DB's local L0 directory forward (see
+	// uploadTarget's local-file cleanup), and db.Replica already exists as a
+	// required field from MustOpenDBs.
 	replicaDir := t.TempDir()
 	c := file.NewReplicaClient(replicaDir)
-	r := litestream.NewReplicaWithClient(db, c)
+	db.Replica.Client = c
+	r := db.Replica
 	if err := r.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -3226,4 +4415,605 @@ func (c *rendezvousOpenClient) OpenLTXFile(ctx context.Context, level int, minTX
 		time.Sleep(time.Millisecond)
 	}
 	return c.ReplicaClient.OpenLTXFile(ctx, level, minTXID, maxTXID, offset, size)
+}
+
+type countingLTXFilesClient struct {
+	litestream.ReplicaClient
+	l1Calls atomic.Int64
+}
+
+func (c *countingLTXFilesClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+	if level == 1 {
+		c.l1Calls.Add(1)
+	}
+	return c.ReplicaClient.LTXFiles(ctx, level, seek, useMetadata)
+}
+
+func TestReplica_ColdStart_DeduplicatesL1Listing(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "db")
+	replicaDir := filepath.Join(t.TempDir(), "replica")
+
+	sqldb := testingutil.MustOpenSQLDB(t, dbPath)
+	defer testingutil.MustCloseSQLDB(t, sqldb)
+
+	// Phase 1: seed initial data, sync to replica, and compact to L1.
+	{
+		db := litestream.NewDB(dbPath)
+		db.MonitorInterval = 0
+		db.Replica = litestream.NewReplicaWithClient(db, file.NewReplicaClient(replicaDir))
+		db.Replica.MonitorEnabled = false
+		if err := db.Open(); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := sqldb.ExecContext(ctx, `CREATE TABLE t (id INT)`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sqldb.ExecContext(ctx, `INSERT INTO t VALUES (1)`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Replica.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Compact(ctx, 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Phase 2: cold start with a fresh DB + Store + counting replica client.
+	client := &countingLTXFilesClient{ReplicaClient: file.NewReplicaClient(replicaDir)}
+	db := litestream.NewDB(dbPath)
+	db.MonitorInterval = 0
+	db.L0Retention = time.Hour
+	db.Replica = litestream.NewReplicaWithClient(db, client)
+	db.Replica.MonitorEnabled = false
+
+	levels := litestream.CompactionLevels{
+		{Level: 0},
+		{Level: 1, Interval: time.Hour},
+	}
+	store := litestream.NewStore([]*litestream.DB{db}, levels)
+	store.CompactionMonitorEnabled = false
+	store.SnapshotInterval = 0
+	if err := store.Open(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := store.Close(ctx); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	}()
+
+	// Sync locally so DB page size is initialized.
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Cold-start Replica.Sync -> calcPos should populate db.maxLTXFileInfos[1].
+	if err := db.Replica.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := client.l1Calls.Load(); got != 1 {
+		t.Fatalf("L1 LTXFiles calls after Replica.Sync = %d, want 1", got)
+	}
+
+	// 2. Store.CompactDB on L1 should reuse the cached L1 max file info.
+	if _, err := store.CompactDB(ctx, db, levels[1]); err != nil && !errors.Is(err, litestream.ErrCompactionTooEarly) && !errors.Is(err, litestream.ErrNoCompaction) {
+		t.Fatalf("CompactDB() unexpected error = %v", err)
+	}
+	if got := client.l1Calls.Load(); got != 1 {
+		t.Fatalf("L1 LTXFiles calls after CompactDB = %d, want 1", got)
+	}
+
+	// 3. DB.EnforceL0RetentionByTime should also reuse the cached L1 max file info.
+	if err := db.EnforceL0RetentionByTime(ctx); err != nil {
+		t.Fatalf("EnforceL0RetentionByTime() error = %v", err)
+	}
+	if got := client.l1Calls.Load(); got != 1 {
+		t.Fatalf("L1 LTXFiles calls after EnforceL0RetentionByTime = %d, want 1", got)
+	}
+
+	// 4. ResetLocalState clears the cache; subsequent calcPos must re-list L1.
+	if err := db.ResetLocalState(ctx); err != nil {
+		t.Fatalf("ResetLocalState() error = %v", err)
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	db.Replica.InvalidatePos()
+	if err := db.Replica.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := client.l1Calls.Load(); got != 2 {
+		t.Fatalf("L1 LTXFiles calls after ResetLocalState + Sync = %d, want 2", got)
+	}
+}
+
+func newSnapshotCompactionReplica(t *testing.T) (*file.ReplicaClient, time.Time) {
+	t.Helper()
+	ctx := t.Context()
+	client := file.NewReplicaClient(t.TempDir())
+	origin := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	path := filepath.Join(t.TempDir(), "source.db")
+	states := make(map[ltx.TXID][]byte)
+	for txid := ltx.TXID(1); txid <= 6; txid++ {
+		db, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if txid == 1 {
+			if _, err := db.Exec("CREATE TABLE state(value INTEGER); INSERT INTO state VALUES(1)"); err != nil {
+				t.Fatal(err)
+			}
+		} else if _, err := db.Exec("UPDATE state SET value=?", int(txid)); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		states[txid], err = os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(level int, min, max ltx.TXID) {
+		var buf bytes.Buffer
+		enc, err := ltx.NewEncoder(&buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data := states[max]
+		if err := enc.EncodeHeader(ltx.Header{Version: ltx.Version, Flags: ltx.HeaderFlagNoChecksum, PageSize: 4096, Commit: uint32(len(data) / 4096), MinTXID: min, MaxTXID: max, Timestamp: origin.Add(time.Duration(max) * time.Minute).UnixMilli()}); err != nil {
+			t.Fatal(err)
+		}
+		for offset := 0; offset < len(data); offset += 4096 {
+			if err := enc.EncodePage(ltx.PageHeader{Pgno: uint32(offset/4096 + 1)}, data[offset:offset+4096]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := enc.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.WriteLTXFile(ctx, level, min, max, &buf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := litestream.NewCompactor(client, slog.Default())
+	compact := func() {
+		for level := 1; level <= 3; level++ {
+			info, err := c.Compact(ctx, level)
+			if err != nil && !errors.Is(err, litestream.ErrNoCompaction) {
+				t.Fatal(err)
+			}
+			if info != nil {
+				t.Logf("L%d output %d-%d", level, info.MinTXID, info.MaxTXID)
+			} else {
+				t.Logf("L%d: %v", level, err)
+			}
+		}
+	}
+	write(litestream.SnapshotLevel, 1, 1)
+	write(0, 2, 2)
+	write(0, 3, 3)
+	compact()
+	write(0, 4, 4)
+	write(litestream.SnapshotLevel, 1, 5)
+	compact()
+	write(0, 5, 5)
+	write(0, 6, 6)
+	compact()
+	for level := 1; level <= 3; level++ {
+		if err := c.VerifyLevelConsistency(ctx, level); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return client, origin
+}
+
+func assertSnapshotCompactionRestore(t *testing.T, client litestream.ReplicaClient, txid ltx.TXID, timestamp time.Time, want int) {
+	t.Helper()
+	infos, err := litestream.CalcRestorePlan(t.Context(), client, txid, timestamp, slog.Default())
+	if err != nil {
+		t.Errorf("plan target=%d timestamp=%v: %v", txid, timestamp, err)
+		return
+	}
+	var end ltx.TXID
+	for _, info := range infos {
+		t.Logf("plan L%d %d-%d", info.Level, info.MinTXID, info.MaxTXID)
+		end = info.MaxTXID
+	}
+	if end != ltx.TXID(want) {
+		t.Errorf("plan ends at %d, want %d", end, want)
+	}
+	output := filepath.Join(t.TempDir(), "restored.db")
+	r := litestream.NewReplicaWithClient(nil, client)
+	if err := r.Restore(t.Context(), litestream.RestoreOptions{OutputPath: output, TXID: txid, Timestamp: timestamp}); err != nil {
+		t.Errorf("restore: %v", err)
+		return
+	}
+	db, err := sql.Open("sqlite", output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var value int
+	if err := db.QueryRow("SELECT value FROM state").Scan(&value); err != nil {
+		t.Fatal(err)
+	}
+	if value != want {
+		t.Errorf("restored value=%d, want %d", value, want)
+	}
+}
+
+func TestReplica_Restore_SnapshotCompactionRetention(t *testing.T) {
+	for _, retention := range []string{"DB", "Compactor"} {
+		t.Run(retention, func(t *testing.T) {
+			client, origin := newSnapshotCompactionReplica(t)
+			timestamp := origin.Add(4*time.Minute + 30*time.Second)
+			t.Run("PinnedBefore", func(t *testing.T) { assertSnapshotCompactionRestore(t, client, 4, time.Time{}, 4) })
+			t.Run("TimestampBefore", func(t *testing.T) { assertSnapshotCompactionRestore(t, client, 0, timestamp, 4) })
+			if retention == "DB" {
+				db := litestream.NewDB(filepath.Join(t.TempDir(), "unused.db"))
+				db.Replica = litestream.NewReplicaWithClient(db, client)
+				db.L0Retention = 5 * time.Minute
+				if err := db.EnforceL0RetentionByTime(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := litestream.NewCompactor(client, slog.Default()).EnforceL0Retention(t.Context(), 5*time.Minute); err != nil {
+				t.Fatal(err)
+			}
+			itr, err := client.LTXFiles(t.Context(), 0, 0, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for itr.Next() {
+				i := itr.Item()
+				t.Logf("retained L0 %d-%d", i.MinTXID, i.MaxTXID)
+				if i.MaxTXID == 4 {
+					t.Fatal("target L0 was not aged out")
+				}
+			}
+			if err := itr.Close(); err != nil {
+				t.Fatal(err)
+			}
+			t.Run("PinnedAfter", func(t *testing.T) { assertSnapshotCompactionRestore(t, client, 4, time.Time{}, 4) })
+			t.Run("TimestampAfter", func(t *testing.T) { assertSnapshotCompactionRestore(t, client, 0, timestamp, 4) })
+			t.Run("LatestAfter", func(t *testing.T) { assertSnapshotCompactionRestore(t, client, 0, time.Time{}, 6) })
+		})
+	}
+}
+
+type lostAckReplicaClient struct {
+	litestream.ReplicaClient
+	fail bool
+}
+
+func (c *lostAckReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+	info, err := c.ReplicaClient.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
+	if err == nil && c.fail {
+		c.fail = false
+		return nil, errors.New("upload committed but response lost")
+	}
+	return info, err
+}
+
+func TestReplica_Sync_SnapshotCleanupAfterLostAck(t *testing.T) {
+	db, sqlDB := testingutil.MustOpenDBs(t)
+	defer testingutil.MustCloseDBs(t, db, sqlDB)
+	c := &lostAckReplicaClient{ReplicaClient: db.Replica.Client}
+	db.Replica.Client = c
+	if _, err := sqlDB.Exec("CREATE TABLE t (x INTEGER)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Replica.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	c.fail = true
+	if _, err := sqlDB.Exec("INSERT INTO t VALUES (2)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Replica.Sync(t.Context()); err == nil {
+		t.Fatal("expected upload error")
+	}
+	if err := db.Replica.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqlDB.Exec("INSERT INTO t VALUES (3)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Replica.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Compact(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+	db.L0Retention = time.Nanosecond
+	if err := db.EnforceL0RetentionByTime(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(db.LTXPath(0, 1, 1)); !os.IsNotExist(err) {
+		t.Fatalf("superseded snapshot still on disk after retry and retention: %v", err)
+	}
+}
+
+func TestReplica_Sync_DetachedReplicaPreservesStagingSnapshot(t *testing.T) {
+	db, sqlDB := testingutil.MustOpenDBs(t)
+	defer testingutil.MustCloseDBs(t, db, sqlDB)
+	replica := litestream.NewReplicaWithClient(db, file.NewReplicaClient(t.TempDir()))
+	if _, err := sqlDB.Exec("CREATE TABLE t (x INTEGER)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqlDB.Exec("INSERT INTO t VALUES (1)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := replica.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(db.LTXPath(0, 1, 1)); err != nil {
+		t.Fatalf("configured replica still needs staging snapshot: %v", err)
+	}
+	if err := db.Replica.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(db.LTXPath(0, 1, 1)); !os.IsNotExist(err) {
+		t.Fatalf("configured replica did not clean up snapshot: %v", err)
+	}
+}
+
+type countingWriteReplicaClient struct {
+	litestream.ReplicaClient
+	l9Writes  atomic.Int64
+	failTXID  ltx.TXID
+	failLevel int
+}
+
+func (c *countingWriteReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+	if c.failTXID != 0 && level == c.failLevel && minTXID == c.failTXID && maxTXID == c.failTXID {
+		c.failTXID = 0
+		return nil, errors.New("injected transient upload error")
+	}
+	info, err := c.ReplicaClient.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
+	if err == nil && level == litestream.SnapshotLevel {
+		c.l9Writes.Add(1)
+	}
+	return info, err
+}
+
+func TestReplica_Sync_HealsMissingFirstIncrementAfterL9Base(t *testing.T) {
+	ctx := t.Context()
+	db, sqlDB := testingutil.MustOpenDBs(t)
+	defer testingutil.MustCloseDBs(t, db, sqlDB)
+
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE t (id INT);`); err != nil {
+		t.Fatal(err)
+	} else if err := db.SyncAndWait(ctx); err != nil { // TXID 1 -> L9
+		t.Fatal(err)
+	}
+
+	for id := 1; id <= 3; id++ {
+		if _, err := sqlDB.ExecContext(ctx, `INSERT INTO t (id) VALUES (?);`, id); err != nil {
+			t.Fatal(err)
+		} else if err := db.SyncAndWait(ctx); err != nil { // TXID 2, 3, 4 -> L0
+			t.Fatal(err)
+		}
+	}
+
+	// Remove remote TXID 2 while local TXID 2 is still present and L1 is empty.
+	if err := db.Replica.Client.DeleteLTXFiles(ctx, []*ltx.FileInfo{{Level: 0, MinTXID: 2, MaxTXID: 2}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// SyncStatus must report out of sync at the L9 base before repair.
+	st, err := db.SyncStatus(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.InSync || st.LocalTXID != 4 || st.RemoteTXID != 1 {
+		t.Fatalf("SyncStatus before repair = %+v, want {LocalTXID:4 RemoteTXID:1 InSync:false}", st)
+	}
+
+	// InvalidatePos + Sync must detect and re-upload missing TXID 2.
+	db.Replica.InvalidatePos()
+	if err := db.Replica.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err = db.SyncStatus(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.InSync || st.LocalTXID != 4 || st.RemoteTXID != 4 {
+		t.Fatalf("SyncStatus after repair = %+v, want {LocalTXID:4 RemoteTXID:4 InSync:true}", st)
+	}
+
+	// Latest restore must succeed and include all rows.
+	restoredPath := filepath.Join(t.TempDir(), "restored.db")
+	if err := db.Replica.Restore(ctx, litestream.RestoreOptions{
+		OutputPath:     restoredPath,
+		IntegrityCheck: litestream.IntegrityCheckQuick,
+	}); err != nil {
+		t.Fatalf("Restore() after TX2 gap repair failed: %v", err)
+	}
+	restoredSQL := testingutil.MustOpenSQLDB(t, restoredPath)
+	defer testingutil.MustCloseSQLDB(t, restoredSQL)
+	var count int
+	if err := restoredSQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM t;`).Scan(&count); err != nil {
+		t.Fatal(err)
+	} else if count != 3 {
+		t.Fatalf("restored row count = %d, want 3", count)
+	}
+}
+
+func TestReplica_Sync_NoDuplicateBaseUploadOnRestartOrRetry(t *testing.T) {
+	ctx := t.Context()
+	db, sqlDB := testingutil.MustOpenDBs(t)
+	c := &countingWriteReplicaClient{ReplicaClient: db.Replica.Client}
+	db.Replica.Client = c
+
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE t (id INT);`); err != nil {
+		testingutil.MustCloseDBs(t, db, sqlDB)
+		t.Fatal(err)
+	}
+	if err := db.SyncAndWait(ctx); err != nil {
+		testingutil.MustCloseDBs(t, db, sqlDB)
+		t.Fatal(err)
+	}
+	if got := c.l9Writes.Load(); got != 1 {
+		testingutil.MustCloseDBs(t, db, sqlDB)
+		t.Fatalf("initial L9 writes = %d, want 1", got)
+	}
+
+	// Position invalidation while idle at TXID 1 must not re-upload [1,1].
+	db.Replica.InvalidatePos()
+	if err := db.Replica.Sync(ctx); err != nil {
+		testingutil.MustCloseDBs(t, db, sqlDB)
+		t.Fatal(err)
+	}
+	if got := c.l9Writes.Load(); got != 1 {
+		testingutil.MustCloseDBs(t, db, sqlDB)
+		t.Fatalf("L9 writes after InvalidatePos = %d, want 1", got)
+	}
+
+	// Closing and reopening while idle at TXID 1 must not re-upload [1,1].
+	dbPath := db.Path()
+	if err := db.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := sqlDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db2 := testingutil.NewDB(t, dbPath)
+	db2.MonitorInterval = 0
+	db2.Replica = litestream.NewReplica(db2)
+	db2.Replica.Client = c
+	db2.Replica.MonitorEnabled = false
+	if err := db2.Open(); err != nil {
+		t.Fatal(err)
+	}
+	sqlDB2 := testingutil.MustOpenSQLDB(t, dbPath)
+	defer testingutil.MustCloseDBs(t, db2, sqlDB2)
+
+	if err := db2.Replica.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.l9Writes.Load(); got != 1 {
+		t.Fatalf("L9 writes after restart at TXID 1 = %d, want 1", got)
+	}
+
+	// Transient failure uploading TXID 2 resets r.pos; retry must upload only TXID 2, not re-upload [1,1].
+	if _, err := sqlDB2.ExecContext(ctx, `INSERT INTO t (id) VALUES (1);`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db2.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c.failLevel = 0
+	c.failTXID = 2
+	if err := db2.Replica.Sync(ctx); err == nil {
+		t.Fatal("expected injected TXID 2 upload error")
+	}
+	if err := db2.Replica.Sync(ctx); err != nil {
+		t.Fatalf("retry Replica.Sync() failed: %v", err)
+	}
+	if got := c.l9Writes.Load(); got != 1 {
+		t.Fatalf("L9 writes after TXID 2 retry = %d, want 1", got)
+	}
+}
+
+func TestReplica_Sync_SnapshotBeforeBasePreservesPinnedRestore(t *testing.T) {
+	ctx := t.Context()
+	db, sqlDB := testingutil.MustOpenDBs(t)
+	defer testingutil.MustCloseDBs(t, db, sqlDB)
+
+	// Stage TXIDs 1, 2, 3 locally without running Replica.Sync yet.
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE t (id INT);`); err != nil {
+		t.Fatal(err)
+	} else if err := db.Sync(ctx); err != nil { // TXID 1
+		t.Fatal(err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO t (id) VALUES (2);`); err != nil {
+		t.Fatal(err)
+	} else if err := db.Sync(ctx); err != nil { // TXID 2
+		t.Fatal(err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO t (id) VALUES (3);`); err != nil {
+		t.Fatal(err)
+	} else if err := db.Sync(ctx); err != nil { // TXID 3
+		t.Fatal(err)
+	}
+
+	// Upload a periodic snapshot [1,3] to L9 before the initial [1,1] base is uploaded.
+	snapInfo, err := db.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapInfo.MinTXID != 1 || snapInfo.MaxTXID != 3 {
+		t.Fatalf("snapshot range = [%d,%d], want [1,3]", snapInfo.MinTXID, snapInfo.MaxTXID)
+	}
+
+	// First Replica.Sync must still upload [1,1] to L9 and [2,2],[3,3] to L0.
+	if err := db.Replica.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pinned restore to TXID 2 must succeed and contain only the TXID 2 row.
+	restored2 := filepath.Join(t.TempDir(), "restored-tx2.db")
+	if err := db.Replica.Restore(ctx, litestream.RestoreOptions{
+		OutputPath:     restored2,
+		TXID:           2,
+		IntegrityCheck: litestream.IntegrityCheckQuick,
+	}); err != nil {
+		t.Fatalf("Restore(TXID=2) failed: %v", err)
+	}
+	sql2 := testingutil.MustOpenSQLDB(t, restored2)
+	defer testingutil.MustCloseSQLDB(t, sql2)
+	var count, sum int
+	if err := sql2.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(id), 0) FROM t;`).Scan(&count, &sum); err != nil {
+		t.Fatal(err)
+	} else if count != 1 || sum != 2 {
+		t.Fatalf("TXID 2 restored rows: count=%d sum=%d, want count=1 sum=2", count, sum)
+	}
+
+	// Pinned restore to TXID 1 must also succeed with the empty table.
+	restored1 := filepath.Join(t.TempDir(), "restored-tx1.db")
+	if err := db.Replica.Restore(ctx, litestream.RestoreOptions{
+		OutputPath:     restored1,
+		TXID:           1,
+		IntegrityCheck: litestream.IntegrityCheckQuick,
+	}); err != nil {
+		t.Fatalf("Restore(TXID=1) failed: %v", err)
+	}
+	sql1 := testingutil.MustOpenSQLDB(t, restored1)
+	defer testingutil.MustCloseSQLDB(t, sql1)
+	if err := sql1.QueryRowContext(ctx, `SELECT COUNT(*) FROM t;`).Scan(&count); err != nil {
+		t.Fatal(err)
+	} else if count != 0 {
+		t.Fatalf("TXID 1 restored row count = %d, want 0", count)
+	}
 }

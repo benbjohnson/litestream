@@ -67,7 +67,7 @@ var (
 type ConfigValidationError struct {
 	Err   error
 	Field string
-	Value interface{}
+	Value any
 }
 
 func (e *ConfigValidationError) Error() string {
@@ -148,6 +148,8 @@ func (m *Main) Run(ctx context.Context, args []string) (err error) {
 	case cmd == "replicate":
 		return m.runReplicate(ctx, args)
 
+	case cmd == "monitor":
+		return (&MonitorCommand{}).Run(ctx, args)
 	case cmd == "start":
 		return (&StartCommand{}).Run(ctx, args)
 	case cmd == "stop":
@@ -172,6 +174,8 @@ func (m *Main) Run(ctx context.Context, args []string) (err error) {
 		return (&VersionCommand{}).Run(ctx, args)
 	case cmd == "ltx":
 		return (&LTXCommand{}).Run(ctx, args)
+	case cmd == "mcp":
+		return (&MCPCommand{}).Run(ctx, args)
 	case cmd == "wal":
 		// Deprecated: Keep for backward compatibility
 		fmt.Fprintln(os.Stderr, "Warning: 'wal' command is deprecated, please use 'ltx' instead")
@@ -223,6 +227,8 @@ The commands are:
 	info         show daemon information
 	list         list all managed databases
 	ltx          list available LTX files for a database
+	mcp          runs a standalone MCP server (stdio or HTTP)
+	monitor      stream replication status in real-time
 	register     register a database for replication
 	replicate    runs a server to replicate databases
 	reset        reset local state for a database
@@ -283,7 +289,11 @@ type Config struct {
 	Logging internal.LoggingConfig `yaml:"logging"`
 
 	// MCP server options
-	MCPAddr string `yaml:"mcp-addr"`
+	MCPAddr                       string `yaml:"mcp-addr"`
+	MCPAuthToken                  string `yaml:"mcp-auth-token"`
+	MCPAllowUnauthenticatedRemote bool   `yaml:"mcp-allow-unauthenticated-remote"`
+	MCPAllowedRestoreDir          string `yaml:"mcp-allowed-restore-dir"`
+	MCPAllowDaemonMutations       bool   `yaml:"mcp-allow-daemon-mutations"`
 
 	// Shutdown sync retry settings
 	ShutdownTimeout      time.Duration  `yaml:"-"`
@@ -541,11 +551,23 @@ func (c *Config) Validate() error {
 
 func (c *Config) warnSnapshotRetention() {
 	warn := func(field string, snapshot SnapshotConfig) {
-		if snapshot.Interval != nil && snapshot.Retention != nil && *snapshot.Retention < *snapshot.Interval {
+		if snapshot.Retention == nil {
+			return
+		}
+		if snapshot.Interval != nil && *snapshot.Retention < *snapshot.Interval {
 			slog.Warn("snapshot retention is shorter than snapshot interval",
 				"field", field,
 				"retention", *snapshot.Retention,
 				"interval", *snapshot.Interval)
+		}
+		for i, level := range c.Levels {
+			if *snapshot.Retention < level.Interval {
+				slog.Warn("snapshot retention is shorter than compaction level interval",
+					"field", field,
+					"retention", *snapshot.Retention,
+					"ltx_level", i+1,
+					"interval", level.Interval)
+			}
 		}
 	}
 	warn("snapshot.retention", c.Snapshot)
@@ -630,9 +652,40 @@ func ReadConfig(configPath string, expandEnv bool) (Config, error) {
 	return ReadConfigFile(configPath, expandEnv)
 }
 
+// ReadConfigNoLog unmarshals config from configPath without modifying the
+// global logger and refuses stdin ("-") so MCP handlers cannot consume
+// protocol frames or mutate process-wide logging.
+func ReadConfigNoLog(configPath string, expandEnv bool) (Config, error) {
+	configPath, _ = resolveConfigPath(configPath)
+	if configPath == stdinConfigPath {
+		return DefaultConfig(), errors.New("stdin config (\"-\") is not supported in MCP mode")
+	}
+	f, err := OpenConfigFile(configPath)
+	if err != nil {
+		return DefaultConfig(), err
+	}
+	defer f.Close()
+
+	return ParseConfigNoLog(f, expandEnv)
+}
+
 // ParseConfig unmarshals config from a reader.
 // If expandEnv is true then environment variables are expanded in the config.
-func ParseConfig(r io.Reader, expandEnv bool) (_ Config, err error) {
+// With expansion enabled, ${VAR:-default} uses the literal default when VAR is
+// unset or empty. Defaults may contain colons. Expansion is single-pass, and
+// the first closing brace ends the expression. Nested expressions and the shell
+// operators ${VAR-default} and ${VAR:+alt} are unsupported.
+func ParseConfig(r io.Reader, expandEnv bool) (Config, error) {
+	return parseConfig(r, expandEnv, true)
+}
+
+// ParseConfigNoLog unmarshals and validates config without initializing or
+// redirecting the process-wide logger.
+func ParseConfigNoLog(r io.Reader, expandEnv bool) (Config, error) {
+	return parseConfig(r, expandEnv, false)
+}
+
+func parseConfig(r io.Reader, expandEnv, initLogging bool) (_ Config, err error) {
 	config := DefaultConfig()
 
 	// Read configuration.
@@ -644,20 +697,36 @@ func ParseConfig(r io.Reader, expandEnv bool) (_ Config, err error) {
 	// Expand environment variables, if enabled.
 	if expandEnv {
 		buf = []byte(os.Expand(string(buf), func(key string) string {
-			if key == "PID" {
+			// ${VAR:-default} takes the default when VAR is unset or empty,
+			// as in a POSIX shell. os.Expand passes the whole "VAR:-default"
+			// as the key, so it has to be split here.
+			name, def, hasDefault := strings.Cut(key, ":-")
+			if name == "" {
+				return os.Getenv(key)
+			}
+			if name == "PID" {
 				return strconv.Itoa(os.Getpid())
 			}
-			return os.Getenv(key)
+			value := os.Getenv(name)
+			if hasDefault && value == "" {
+				return def
+			}
+			return value
 		}))
 	}
 
 	var raw struct {
 		Snapshot        *SnapshotConfig `yaml:"snapshot"`
-		ShutdownTimeout interface{}     `yaml:"shutdown-timeout"`
+		ShutdownTimeout any             `yaml:"shutdown-timeout"`
 	}
 	if err := yaml.Unmarshal(buf, &raw); err != nil {
 		return config, err
 	}
+	var rawKeys map[string]any
+	if err := yaml.Unmarshal(buf, &rawKeys); err != nil {
+		return config, err
+	}
+	_, mcpAuthTokenSet := rawKeys["mcp-auth-token"]
 	globalSnapshotIntervalSet := raw.Snapshot != nil && raw.Snapshot.Interval != nil
 	globalSnapshotRetentionSet := raw.Snapshot != nil && raw.Snapshot.Retention != nil
 
@@ -702,47 +771,57 @@ func ParseConfig(r io.Reader, expandEnv bool) (_ Config, err error) {
 	config.propagateGlobalSettings()
 
 	// Validate configuration
+	if mcpAuthTokenSet {
+		if err := validateMCPAuthToken(config.MCPAuthToken); err != nil {
+			return config, fmt.Errorf("invalid mcp-auth-token: %w", err)
+		}
+	}
 	if err := config.Validate(); err != nil {
 		return config, err
 	}
 
-	// Configure logging.
-	logOutput := os.Stdout
-	if config.Logging.Stderr {
-		logOutput = os.Stderr
-	}
-	if v := os.Getenv("LOG_LEVEL"); v != "" {
-		config.Logging.Level = v
-	}
-	internal.InitLog(os.Stderr, config.Logging.Level, config.Logging.Type, config.Logging.Source)
-	config.warnSnapshotRetention()
 	if raw.ShutdownTimeout != nil {
 		value, ok := raw.ShutdownTimeout.(string)
 		timeout, err := time.ParseDuration(value)
 		if !ok || err != nil || timeout <= 0 {
-			slog.Warn("invalid shutdown-timeout; using default", "value", raw.ShutdownTimeout, "default", config.ShutdownTimeout)
+			if initLogging {
+				slog.Warn("invalid shutdown-timeout; using default", "value", raw.ShutdownTimeout, "default", config.ShutdownTimeout)
+			}
 		} else {
 			config.ShutdownTimeout = timeout
 		}
 	}
-	if logOutput != os.Stderr {
-		internal.InitLog(logOutput, config.Logging.Level, config.Logging.Type, config.Logging.Source)
-	}
 
-	// The lenient decode above silently drops keys that do not map to a Config
-	// field, so a misspelled or nonexistent setting looks like it took effect.
-	// Decode again in strict mode into a scratch value purely for diagnostics:
-	// yaml.UnmarshalStrict reports both unrecognized and duplicate mapping keys.
-	// These are warnings rather than errors so that existing deployments with a
-	// stray key keep starting.
-	var strictConfig Config
-	if err := yaml.UnmarshalStrict(buf, &strictConfig); err != nil {
-		var typeErr *yaml.TypeError
-		if !errors.As(err, &typeErr) {
-			return config, fmt.Errorf("strictly decode config: %w", err)
+	if initLogging {
+		// Configure logging.
+		logOutput := os.Stdout
+		if config.Logging.Stderr {
+			logOutput = os.Stderr
 		}
-		for _, detail := range typeErr.Errors {
-			slog.Warn("configuration contains unrecognized or duplicate key", "detail", detail)
+		if v := os.Getenv("LOG_LEVEL"); v != "" {
+			config.Logging.Level = v
+		}
+		internal.InitLog(os.Stderr, config.Logging.Level, config.Logging.Type, config.Logging.Source)
+		config.warnSnapshotRetention()
+		if logOutput != os.Stderr {
+			internal.InitLog(logOutput, config.Logging.Level, config.Logging.Type, config.Logging.Source)
+		}
+
+		// The lenient decode above silently drops keys that do not map to a Config
+		// field, so a misspelled or nonexistent setting looks like it took effect.
+		// Decode again in strict mode into a scratch value purely for diagnostics:
+		// yaml.UnmarshalStrict reports both unrecognized and duplicate mapping keys.
+		// These are warnings rather than errors so that existing deployments with a
+		// stray key keep starting.
+		var strictConfig Config
+		if err := yaml.UnmarshalStrict(buf, &strictConfig); err != nil {
+			var typeErr *yaml.TypeError
+			if !errors.As(err, &typeErr) {
+				return config, fmt.Errorf("strictly decode config: %w", err)
+			}
+			for _, detail := range typeErr.Errors {
+				slog.Warn("configuration contains unrecognized or duplicate key", "detail", detail)
+			}
 		}
 	}
 
@@ -845,6 +924,19 @@ func NewDBFromConfig(dbc *DBConfig) (*litestream.DB, error) {
 	db.Replica = r
 
 	return db, nil
+}
+
+// newDBsFromConfig instantiates the databases for a configuration entry. A
+// directory entry expands to every database found in the directory.
+func newDBsFromConfig(dbc *DBConfig) ([]*litestream.DB, error) {
+	if dbc.Dir != "" {
+		return NewDBsFromDirectoryConfig(dbc)
+	}
+	db, err := NewDBFromConfig(dbc)
+	if err != nil {
+		return nil, err
+	}
+	return []*litestream.DB{db}, nil
 }
 
 // NewDBsFromDirectoryConfig scans a directory and creates DB instances for all SQLite databases found.
@@ -1107,7 +1199,7 @@ func IsSQLiteDatabase(path string) bool {
 type ByteSize int64
 
 // UnmarshalYAML implements yaml.Unmarshaler for ByteSize.
-func (b *ByteSize) UnmarshalYAML(unmarshal func(interface{}) error) error {
+func (b *ByteSize) UnmarshalYAML(unmarshal func(any) error) error {
 	var s string
 	if err := unmarshal(&s); err != nil {
 		return err
@@ -1172,6 +1264,7 @@ type ReplicaSettings struct {
 	PutObjectContentMD5 *bool     `yaml:"put-object-content-md5"`
 	SortListings        *bool     `yaml:"sort-listings"`
 	SkipVerify          bool      `yaml:"skip-verify"`
+	CAFile              string    `yaml:"ca-file"`
 	StorageClass        string    `yaml:"storage-class"`
 	PartSize            *ByteSize `yaml:"part-size"`
 	Concurrency         *int      `yaml:"concurrency"`
@@ -1283,6 +1376,9 @@ func (rs *ReplicaSettings) SetDefaults(src *ReplicaSettings) {
 	}
 	if src.SkipVerify {
 		rs.SkipVerify = true
+	}
+	if rs.CAFile == "" {
+		rs.CAFile = src.CAFile
 	}
 	if rs.StorageClass == "" {
 		rs.StorageClass = src.StorageClass
@@ -1518,6 +1614,7 @@ func NewS3ReplicaClientFromConfig(c *ReplicaConfig, _ *litestream.Replica) (_ *s
 
 	bucket, configPath := c.Bucket, c.Path
 	region, endpoint, skipVerify := c.Region, c.Endpoint, c.SkipVerify
+	caFile := c.CAFile
 	storageClass := c.StorageClass
 	putObjectContentMD5 := false
 	sortListings := true
@@ -1551,6 +1648,7 @@ func NewS3ReplicaClientFromConfig(c *ReplicaConfig, _ *litestream.Replica) (_ *s
 		usignAcceptEncodingSet bool
 		urequireContentMD5     bool
 		urequireContentMD5Set  bool
+		ucaFile                string
 		ustorageClass          string
 		upartSize              int64
 		upartSizeSet           bool
@@ -1605,6 +1703,11 @@ func NewS3ReplicaClientFromConfig(c *ReplicaConfig, _ *litestream.Replica) (_ *s
 		if qSkipVerify := query.Get("skipVerify"); qSkipVerify != "" {
 			skipVerify = qSkipVerify == "true"
 		}
+		if v := query.Get("caFile"); v != "" {
+			ucaFile = v
+		} else if v := query.Get("ca-file"); v != "" {
+			ucaFile = v
+		}
 		if v, ok := litestream.BoolQueryValue(query, "signPayload", "sign-payload"); ok {
 			usignPayload = v
 			usignPayloadSet = true
@@ -1653,6 +1756,9 @@ func NewS3ReplicaClientFromConfig(c *ReplicaConfig, _ *litestream.Replica) (_ *s
 		}
 		if endpoint == "" {
 			endpoint = uendpoint
+		}
+		if caFile == "" {
+			caFile = ucaFile
 		}
 		if storageClass == "" {
 			storageClass = ustorageClass
@@ -1710,6 +1816,14 @@ func NewS3ReplicaClientFromConfig(c *ReplicaConfig, _ *litestream.Replica) (_ *s
 		}
 	}
 
+	if caFile != "" {
+		expanded, err := expand(caFile)
+		if err != nil {
+			return nil, fmt.Errorf("cannot expand ca-file path %q: %w", caFile, err)
+		}
+		caFile = expanded
+	}
+
 	// Build replica.
 	client := s3.NewReplicaClient()
 	client.AccessKeyID = c.AccessKeyID
@@ -1720,6 +1834,7 @@ func NewS3ReplicaClientFromConfig(c *ReplicaConfig, _ *litestream.Replica) (_ *s
 	client.Endpoint = endpoint
 	client.ForcePathStyle = forcePathStyle
 	client.SkipVerify = skipVerify
+	client.CAFile = caFile
 	client.StorageClass = storageClass
 
 	client.SignPayload = signSetting.value
@@ -2206,8 +2321,8 @@ func expand(s string) (string, error) {
 	s = StripSQLitePrefix(s)
 
 	// Just expand to absolute path if there is no home directory prefix.
-	prefix := "~" + string(os.PathSeparator)
-	if s != "~" && !strings.HasPrefix(s, prefix) {
+	rest, ok := strings.CutPrefix(s, "~")
+	if !ok || (rest != "" && !os.IsPathSeparator(rest[0])) {
 		return filepath.Abs(s)
 	}
 
@@ -2220,10 +2335,10 @@ func expand(s string) (string, error) {
 	}
 
 	// Return path with tilde replaced by the home directory.
-	if s == "~" {
+	if rest == "" {
 		return u.HomeDir, nil
 	}
-	return filepath.Join(u.HomeDir, strings.TrimPrefix(s, prefix)), nil
+	return filepath.Join(u.HomeDir, filepath.FromSlash(rest[1:])), nil
 }
 
 // StripSQLitePrefix removes SQLite connection string prefixes (sqlite://, sqlite3://)
@@ -2234,8 +2349,8 @@ func StripSQLitePrefix(s string) string {
 		return s
 	}
 	for _, prefix := range []string{"sqlite3://", "sqlite://"} {
-		if strings.HasPrefix(s, prefix) {
-			return strings.TrimPrefix(s, prefix)
+		if after, ok := strings.CutPrefix(s, prefix); ok {
+			return after
 		}
 	}
 	return s
