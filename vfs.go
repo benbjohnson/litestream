@@ -666,22 +666,21 @@ type VFSFile struct {
 
 // Hydrator handles background hydration of the database to a local file.
 type Hydrator struct {
-	path             string      // Full path to hydration file
-	persistent       bool        // True when file should survive across restarts
-	file             *os.File    // Local database file
-	complete         atomic.Bool // True when restore completes
-	tainted          atomic.Bool // True once an applied LTX file failed verification; never persisted
-	txid             ltx.TXID    // TXID the hydrated file is at
-	pendingTXID      ltx.TXID    // Highest applied TXID awaiting deferred truncation on unlock
-	deferredTruncate bool        // True when pinned shrink/replace updated pages but deferred truncation
-	applyMu          sync.RWMutex
-	mu               sync.Mutex     // Protects hydration file writes
-	metaInvalidated  bool           // True once persisted .meta has been unlinked and dir-synced before mutation
-	err              error          // Stores fatal hydration error
-	compactor        *ltx.Compactor // Tracks compaction progress during restore
-	pageSize         uint32         // Page size of the database
-	client           ReplicaClient
-	logger           *slog.Logger
+	path            string      // Full path to hydration file
+	persistent      bool        // True when file should survive across restarts
+	file            *os.File    // Local database file
+	complete        atomic.Bool // True when restore completes
+	tainted         atomic.Bool // True once an applied LTX file failed verification; never persisted
+	txid            ltx.TXID    // TXID the hydrated file is at
+	pendingTXID     ltx.TXID    // Highest applied TXID awaiting deferred truncation on unlock (non-zero when deferred)
+	applyMu         sync.RWMutex
+	mu              sync.Mutex     // Protects hydration file writes
+	metaInvalidated bool           // True once persisted .meta has been unlinked and dir-synced before mutation
+	err             error          // Stores fatal hydration error
+	compactor       *ltx.Compactor // Tracks compaction progress during restore
+	pageSize        uint32         // Page size of the database
+	client          ReplicaClient
+	logger          *slog.Logger
 
 	snapshot      *os.File
 	snapshotPages map[uint32]struct{}
@@ -900,9 +899,8 @@ func (h *Hydrator) Restore(ctx context.Context, infos []*ltx.FileInfo) (retErr e
 	}()
 
 	h.mu.Lock()
-	defer h.mu.Unlock()
-
 	if _, err := h.file.Seek(0, io.SeekStart); err != nil {
+		h.mu.Unlock()
 		_ = pr.CloseWithError(err)
 		closeErr := closeInputs()
 		compactErr := <-compactionDone
@@ -915,6 +913,7 @@ func (h *Hydrator) Restore(ctx context.Context, infos []*ltx.FileInfo) (retErr e
 	if decodeErr != nil {
 		h.txid = 0
 		h.tainted.Store(true)
+		h.mu.Unlock()
 		closeErr := closeInputs()
 		compactErr := <-compactionDone
 		return fmt.Errorf("decode database: %w", errors.Join(decodeErr, compactErr, closeErr))
@@ -922,15 +921,20 @@ func (h *Hydrator) Restore(ctx context.Context, infos []*ltx.FileInfo) (retErr e
 	if compactErr := <-compactionDone; compactErr != nil {
 		h.txid = 0
 		h.tainted.Store(true)
+		h.mu.Unlock()
 		return fmt.Errorf("compact hydration: %w", compactErr)
 	}
+	h.txid = 0
+	h.mu.Unlock()
+
 	if closeErr := closeInputs(); closeErr != nil {
-		h.txid = 0
 		h.tainted.Store(true)
 		return closeErr
 	}
 
+	h.mu.Lock()
 	h.txid = infos[len(infos)-1].MaxTXID
+	h.mu.Unlock()
 	return nil
 }
 
@@ -942,11 +946,7 @@ func (h *Hydrator) rebuild(ctx context.Context, infos []*ltx.FileInfo) error {
 	h.mu.Lock()
 	h.txid = 0
 	h.pendingTXID = 0
-	h.deferredTruncate = false
-	err := h.invalidateMeta()
-	if err == nil {
-		err = h.file.Truncate(0)
-	}
+	err := h.truncateLocked(0)
 	h.mu.Unlock()
 	h.applyMu.Unlock()
 	if err != nil {
@@ -1093,19 +1093,17 @@ func (h *Hydrator) ApplyLTX(ctx context.Context, info *ltx.FileInfo) (err error)
 		return fmt.Errorf("verify ltx file: %w", err)
 	}
 
-	if commit := dec.Header().Commit; commit > 0 {
-		targetSize := int64(commit) * int64(h.pageSize)
-		fi, err := h.file.Stat()
-		if err != nil {
+	targetSize := int64(dec.Header().Commit) * int64(h.pageSize)
+	fi, err := h.file.Stat()
+	if err != nil {
+		h.tainted.Store(true)
+		return fmt.Errorf("stat hydration file: %w", err)
+	}
+	if fi.Size() > targetSize {
+		mutated = true
+		if err := h.file.Truncate(targetSize); err != nil {
 			h.tainted.Store(true)
-			return fmt.Errorf("stat hydration file: %w", err)
-		}
-		if fi.Size() > targetSize {
-			mutated = true
-			if err := h.file.Truncate(targetSize); err != nil {
-				h.tainted.Store(true)
-				return fmt.Errorf("truncate hydration file: %w", err)
-			}
+			return fmt.Errorf("truncate hydration file: %w", err)
 		}
 	}
 
@@ -1407,20 +1405,14 @@ func (h *Hydrator) Truncate(size int64) error {
 func (h *Hydrator) truncate(size int64) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	return h.truncateLocked(size)
+}
+
+func (h *Hydrator) truncateLocked(size int64) error {
 	if err := h.invalidateMeta(); err != nil {
 		return err
 	}
 	return h.file.Truncate(size)
-}
-
-// appliedBaseTXID returns the highest TXID currently represented by the
-// hydrated file, including any staged deferred-truncation batch.
-// Caller must hold h.mu.
-func (h *Hydrator) appliedBaseTXID() ltx.TXID {
-	if h.deferredTruncate && h.pendingTXID > h.txid {
-		return h.pendingTXID
-	}
-	return h.txid
 }
 
 // checkContinuity verifies that the hydrator's applied base TXID matches
@@ -1432,7 +1424,7 @@ func (h *Hydrator) checkContinuity(expectedBase ltx.TXID) error {
 	if h.tainted.Load() || h.err != nil {
 		return nil
 	}
-	base := h.appliedBaseTXID()
+	base := max(h.txid, h.pendingTXID)
 	if base != expectedBase {
 		return fmt.Errorf("hydration continuity gap: hydrator at txid %s, poll started at %s", base, expectedBase)
 	}
@@ -1447,8 +1439,7 @@ func (h *Hydrator) recordAppliedTXID(txid ltx.TXID, deferTruncate bool) {
 	if h.tainted.Load() || h.err != nil {
 		return
 	}
-	if deferTruncate || h.deferredTruncate {
-		h.deferredTruncate = true
+	if deferTruncate || h.pendingTXID != 0 {
 		if txid > h.pendingTXID {
 			h.pendingTXID = txid
 		}
@@ -1470,17 +1461,13 @@ func (h *Hydrator) finalizeDeferredTruncate(size int64) error {
 	if h.tainted.Load() || h.err != nil {
 		return nil
 	}
-	if err := h.invalidateMeta(); err != nil {
-		return err
-	}
-	if err := h.file.Truncate(size); err != nil {
+	if err := h.truncateLocked(size); err != nil {
 		return err
 	}
 	if h.pendingTXID > h.txid {
 		h.txid = h.pendingTXID
 	}
 	h.pendingTXID = 0
-	h.deferredTruncate = false
 	return nil
 }
 
@@ -1494,11 +1481,11 @@ func (h *Hydrator) Close() (err error) {
 
 	h.mu.Lock()
 	txid := h.txid
-	deferredTruncate := h.deferredTruncate
+	hasPendingTruncate := h.pendingTXID != 0
 	h.mu.Unlock()
 
 	var errs []error
-	if h.persistent && txid > 0 && !deferredTruncate && !h.tainted.Load() {
+	if h.persistent && txid > 0 && !hasPendingTruncate && !h.tainted.Load() {
 		if err := h.file.Sync(); err != nil {
 			errs = append(errs, fmt.Errorf("sync hydration file: %w", err))
 		} else if err := h.saveMeta(); err != nil {
@@ -1844,7 +1831,6 @@ func (f *VFSFile) rebuildIndex(ctx context.Context, infos []*ltx.FileInfo, targe
 	}
 
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.hydrationReady = false
 	f.index = index
 	f.commit = commit
@@ -1867,6 +1853,7 @@ func (f *VFSFile) rebuildIndex(ctx context.Context, infos []*ltx.FileInfo, targe
 	if f.cache != nil {
 		f.cache.Purge()
 	}
+	var disabledForTimeTravel bool
 	if target == nil {
 		f.targetTime = nil
 	} else {
@@ -1874,8 +1861,13 @@ func (f *VFSFile) rebuildIndex(ctx context.Context, infos []*ltx.FileInfo, targe
 		f.targetTime = &t
 		if f.hydrator != nil {
 			f.hydrator.Disable()
-			f.logger.Debug("hydration disabled for time travel", "target", t)
+			disabledForTimeTravel = true
 		}
+	}
+	f.mu.Unlock()
+
+	if disabledForTimeTravel {
+		f.logger.Debug("hydration disabled for time travel", "target", *target)
 	}
 
 	return nil
@@ -3503,17 +3495,17 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 	f.mu.Unlock()
 
 	if applyHydration {
-		infos := make([]*ltx.FileInfo, 0, len(level0.infos)+len(level1.infos)+1)
-		if snapshotInfo != nil {
-			infos = append(infos, snapshotInfo)
-		}
-		infos = append(infos, level0.infos...)
-		infos = append(infos, level1.infos...)
 		var applyErr error
 		if advanceHydratorTXID && !replaceIndex {
 			applyErr = hydrator.checkContinuity(pos.TXID)
 		}
 		if applyErr == nil && len(applied) > 0 {
+			infos := make([]*ltx.FileInfo, 0, len(level0.infos)+len(level1.infos)+1)
+			if snapshotInfo != nil {
+				infos = append(infos, snapshotInfo)
+			}
+			infos = append(infos, level0.infos...)
+			infos = append(infos, level1.infos...)
 			applyErr = hydrator.applyUpdates(ctx, applied, infos)
 		}
 		var truncateErr error
