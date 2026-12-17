@@ -267,6 +267,36 @@ func TestLeaser_RenewLease(t *testing.T) {
 	}
 }
 
+func TestLeaser_HetznerConditionalPut(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("If-Match"); got != "old" && got != "next" {
+			t.Errorf("expected bare ETag, got %q", got)
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
+		w.Header().Set("ETag", `"next"`)
+	}))
+	defer server.Close()
+
+	// Keep the HTTP transport pointed at the test server while selecting the Hetzner preset.
+	client := newTestLeaseClient(t, server.URL)
+	client.Endpoint = "https://nbg1.your-objectstorage.com:443"
+	l, err := client.NewLeaser(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	renewed, err := l.RenewLease(t.Context(), &litestream.Lease{ETag: `"old"`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if renewed.ETag != `"next"` {
+		t.Fatalf("unexpected response ETag: %q", renewed.ETag)
+	}
+	if err := l.ReleaseLease(t.Context(), renewed); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestLeaser_RenewLease_LostLease(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPut {
@@ -1025,7 +1055,7 @@ func TestReplicaClient_NewLeaser(t *testing.T) {
 	}
 }
 
-func newTestLeaser(t *testing.T, serverURL string) *Leaser {
+func newTestLeaseClient(t *testing.T, serverURL string) *ReplicaClient {
 	t.Helper()
 
 	client := NewReplicaClient()
@@ -1042,6 +1072,12 @@ func newTestLeaser(t *testing.T, serverURL string) *Leaser {
 		t.Fatalf("Init() error: %v", err)
 	}
 
+	return client
+}
+
+func newTestLeaser(t *testing.T, serverURL string) *Leaser {
+	t.Helper()
+	client := newTestLeaseClient(t, serverURL)
 	leaser := NewLeaser()
 	leaser.Bucket = client.Bucket
 	leaser.Path = client.Path
