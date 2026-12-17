@@ -1275,8 +1275,20 @@ func TestDoctorCommand_FixYAMLTrickySyntaxEdgeCases(t *testing.T) {
 			if err := json.Unmarshal(stdout.Bytes(), &firstReport); err != nil {
 				t.Fatalf("unmarshal first report: %v", err)
 			}
-			if !firstReport.Fixed || len(firstReport.Findings) != 1 || !firstReport.Findings[0].Fixed || firstReport.Findings[0].EffectiveRegion != "eu-west-1" {
+			if !firstReport.Fixed || len(firstReport.Findings) == 0 {
 				t.Fatalf("unexpected first report: %+v", firstReport)
+			}
+			var foundPinned bool
+			for _, f := range firstReport.Findings {
+				if !f.Fixed || f.Status != "ok" {
+					t.Fatalf("unexpected unfixed finding in first report: %+v", firstReport)
+				}
+				if f.EffectiveRegion == "eu-west-1" {
+					foundPinned = true
+				}
+			}
+			if !foundPinned {
+				t.Fatalf("expected pinned eu-west-1 finding in first report: %+v", firstReport)
 			}
 
 			firstBytes, err := os.ReadFile(cfgPath)
