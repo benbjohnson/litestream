@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -48,6 +49,8 @@ type Leaser struct {
 	Path   string
 	TTL    time.Duration
 	Owner  string
+
+	isHetzner bool
 }
 
 func NewLeaser() *Leaser {
@@ -251,6 +254,10 @@ func (l *Leaser) writeLease(ctx context.Context, lease *litestream.Lease, etag s
 	if etag == "" {
 		input.IfNoneMatch = aws.String("*")
 	} else {
+		// Hetzner returns quoted ETags but requires bare values in conditional PUTs.
+		if l.isHetzner {
+			etag = strings.Trim(etag, "\"")
+		}
 		input.IfMatch = aws.String(etag)
 	}
 
