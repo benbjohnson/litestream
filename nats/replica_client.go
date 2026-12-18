@@ -408,6 +408,16 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 	// Combine buffered data with rest of reader
 	rc := internal.NewReadCounter(io.MultiReader(&buf, r))
 
+	// NATS JetStream ObjectStore has no atomic conditional-put API. Perform a
+	// preflight check for non-snapshot files to reject late overwrites.
+	if level != litestream.SnapshotLevel {
+		if _, err := c.objectStore.GetInfo(ctx, objectPath); err == nil {
+			return nil, fmt.Errorf("nats: object %s already exists: %w", objectPath, litestream.ErrLTXExists)
+		} else if !isNotFoundError(err) {
+			return nil, fmt.Errorf("nats: check object %s: %w", objectPath, err)
+		}
+	}
+
 	// Store timestamp in NATS object headers for accurate timestamp retrieval
 	objectInfo, err := c.objectStore.Put(ctx, jetstream.ObjectMeta{
 		Name: objectPath,

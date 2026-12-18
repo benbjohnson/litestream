@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -869,4 +870,283 @@ func startStallingServer(t *testing.T, c *ReplicaClient, stall byte) <-chan stru
 		}
 	}()
 	return stalled
+}
+
+func TestReplicaClient_WriteLTXFile_NoOverwrite(t *testing.T) {
+	t1 := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	t2 := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+
+	t.Run("HardlinkExtension", func(t *testing.T) {
+		for _, level := range []int{0, 1} {
+			t.Run(fmt.Sprintf("Level%d", level), func(t *testing.T) {
+				c, reqs := newRealSFTPClient(t, true, false)
+
+				first := testLTXFileWithPayload(t, 1, 1, []byte("first payload longer"), t1)
+				second := testLTXFileWithPayload(t, 1, 1, []byte("second"), t2)
+
+				if _, err := c.WriteLTXFile(context.Background(), level, 1, 1, bytes.NewReader(first)); err != nil {
+					t.Fatalf("first WriteLTXFile failed: %v", err)
+				}
+
+				_, err := c.WriteLTXFile(context.Background(), level, 1, 1, bytes.NewReader(second))
+				if !errors.Is(err, os.ErrExist) {
+					t.Fatalf("expected os.ErrExist, got %v", err)
+				}
+				if !errors.Is(err, litestream.ErrLTXExists) {
+					t.Fatalf("expected litestream.ErrLTXExists, got %v", err)
+				}
+
+				gotReqs := reqs()
+				if !slices.Contains(gotReqs, "hardlink") {
+					t.Fatalf("expected hardlink extension to be used, requests=%v", gotReqs)
+				}
+				if slices.Contains(gotReqs, "rename") {
+					t.Fatalf("did not expect rename when hardlink extension succeeded/rejected, requests=%v", gotReqs)
+				}
+
+				filename := filepath.FromSlash(litestream.LTXFilePath(c.Path, level, 1, 1))
+				got, err := os.ReadFile(filename)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(got, first) {
+					t.Fatalf("existing file was overwritten: got %d bytes, want %d bytes", len(got), len(first))
+				}
+				assertNoSFTPTmpFiles(t, c.Path)
+			})
+		}
+	})
+
+	t.Run("WithoutHardlinkExtension", func(t *testing.T) {
+		c, reqs := newRealSFTPClient(t, false, false)
+
+		first := testLTXFileWithPayload(t, 1, 1, []byte("first payload longer"), t1)
+		second := testLTXFileWithPayload(t, 1, 1, []byte("second"), t2)
+
+		if _, err := c.WriteLTXFile(context.Background(), 0, 1, 1, bytes.NewReader(first)); err != nil {
+			t.Fatalf("first WriteLTXFile failed: %v", err)
+		}
+
+		_, err := c.WriteLTXFile(context.Background(), 0, 1, 1, bytes.NewReader(second))
+		if !errors.Is(err, os.ErrExist) {
+			t.Fatalf("expected os.ErrExist, got %v", err)
+		}
+		if !errors.Is(err, litestream.ErrLTXExists) {
+			t.Fatalf("expected litestream.ErrLTXExists, got %v", err)
+		}
+
+		gotReqs := reqs()
+		if slices.Contains(gotReqs, "hardlink") {
+			t.Fatalf("did not expect hardlink without extension advertised, requests=%v", gotReqs)
+		}
+		if !slices.Contains(gotReqs, "rename") {
+			t.Fatalf("expected rename fallback on first write, requests=%v", gotReqs)
+		}
+
+		filename := filepath.FromSlash(litestream.LTXFilePath(c.Path, 0, 1, 1))
+		got, err := os.ReadFile(filename)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, first) {
+			t.Fatalf("existing file was overwritten: got %d bytes, want %d bytes", len(got), len(first))
+		}
+		assertNoSFTPTmpFiles(t, c.Path)
+	})
+
+	t.Run("OpUnsupportedFallback", func(t *testing.T) {
+		c, reqs := newRealSFTPClient(t, true, true)
+
+		first := testLTXFileWithPayload(t, 1, 1, []byte("first payload longer"), t1)
+		second := testLTXFileWithPayload(t, 1, 1, []byte("second"), t2)
+
+		if _, err := c.WriteLTXFile(context.Background(), 0, 1, 1, bytes.NewReader(first)); err != nil {
+			t.Fatalf("first WriteLTXFile failed: %v", err)
+		}
+
+		_, err := c.WriteLTXFile(context.Background(), 0, 1, 1, bytes.NewReader(second))
+		if !errors.Is(err, os.ErrExist) {
+			t.Fatalf("expected os.ErrExist, got %v", err)
+		}
+		if !errors.Is(err, litestream.ErrLTXExists) {
+			t.Fatalf("expected litestream.ErrLTXExists, got %v", err)
+		}
+
+		gotReqs := reqs()
+		if !slices.Contains(gotReqs, "hardlink") || !slices.Contains(gotReqs, "rename") {
+			t.Fatalf("expected hardlink attempt followed by rename fallback, requests=%v", gotReqs)
+		}
+
+		filename := filepath.FromSlash(litestream.LTXFilePath(c.Path, 0, 1, 1))
+		got, err := os.ReadFile(filename)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, first) {
+			t.Fatalf("existing file was overwritten: got %d bytes, want %d bytes", len(got), len(first))
+		}
+		assertNoSFTPTmpFiles(t, c.Path)
+	})
+}
+
+func TestReplicaClient_WriteLTXFile_AllowsSnapshotOverwrite(t *testing.T) {
+	c, reqs := newRealSFTPClient(t, true, false)
+
+	t1 := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	t2 := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	first := testLTXFileWithPayload(t, 1, 5, []byte("old snapshot"), t1)
+	second := testLTXFileWithPayload(t, 1, 5, []byte("new snapshot payload"), t2)
+
+	if _, err := c.WriteLTXFile(context.Background(), litestream.SnapshotLevel, 1, 5, bytes.NewReader(first)); err != nil {
+		t.Fatalf("first snapshot WriteLTXFile failed: %v", err)
+	}
+	info, err := c.WriteLTXFile(context.Background(), litestream.SnapshotLevel, 1, 5, bytes.NewReader(second))
+	if err != nil {
+		t.Fatalf("second snapshot WriteLTXFile failed: %v", err)
+	}
+	if info.Size != int64(len(second)) {
+		t.Fatalf("Size=%d, want %d", info.Size, len(second))
+	}
+	if slices.Contains(reqs(), "hardlink") {
+		t.Fatalf("snapshot write should use rename rather than hardlink, requests=%v", reqs())
+	}
+
+	filename := filepath.FromSlash(litestream.LTXFilePath(c.Path, litestream.SnapshotLevel, 1, 5))
+	got, err := os.ReadFile(filename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, second) {
+		t.Fatalf("snapshot not overwritten: got %q, want %q", got, second)
+	}
+	assertNoSFTPTmpFiles(t, c.Path)
+}
+
+func testLTXFileWithPayload(t *testing.T, minTXID, maxTXID ltx.TXID, payload []byte, ts time.Time) []byte {
+	t.Helper()
+	hdr := ltx.Header{
+		Version:   ltx.Version,
+		Flags:     ltx.HeaderFlagNoChecksum,
+		PageSize:  4096,
+		Commit:    1,
+		MinTXID:   minTXID,
+		MaxTXID:   maxTXID,
+		Timestamp: ts.UnixMilli(),
+	}
+	b, err := hdr.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return append(b, payload...)
+}
+
+func assertNoSFTPTmpFiles(t *testing.T, root string) {
+	t.Helper()
+	var leftover []string
+	if err := filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() && strings.HasSuffix(p, ".tmp") {
+			leftover = append(leftover, p)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(leftover) > 0 {
+		t.Fatalf("temporary files remain: %v", leftover)
+	}
+}
+
+// newRealSFTPClient starts an in-process pkg/sftp server backed by t.TempDir()
+// and optionally strips hardlink@openssh.com from SSH_FXP_VERSION or rejects
+// hardlink extended requests with SSH_FX_OP_UNSUPPORTED.
+func newRealSFTPClient(t *testing.T, advertiseHardlink, rejectHardlinkOp bool) (*ReplicaClient, func() []string) {
+	t.Helper()
+
+	clientConn, clientProxy := net.Pipe()
+	serverProxy, serverConn := net.Pipe()
+	server, err := sftp.NewServer(serverConn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = server.Serve() }()
+
+	var mu sync.Mutex
+	var reqs []string
+
+	go func() {
+		defer clientProxy.Close()
+		for {
+			pkt, err := readPacket(serverProxy)
+			if err != nil {
+				return
+			}
+			if !advertiseHardlink && pkt[4] == 2 { // SSH_FXP_VERSION
+				// Minimal version 3 reply advertising no extensions (no hardlink@openssh.com).
+				pkt = []byte("\x00\x00\x00\x05\x02\x00\x00\x00\x03")
+			}
+			if _, err := clientProxy.Write(pkt); err != nil {
+				return
+			}
+		}
+	}()
+
+	go func() {
+		defer serverProxy.Close()
+		for {
+			pkt, err := readPacket(clientProxy)
+			if err != nil {
+				return
+			}
+
+			var reply []byte
+			switch pkt[4] {
+			case 18: // SSH_FXP_RENAME
+				mu.Lock()
+				reqs = append(reqs, "rename")
+				mu.Unlock()
+			case 200: // SSH_FXP_EXTENDED
+				if bytes.Contains(pkt, []byte("hardlink@openssh.com")) {
+					mu.Lock()
+					reqs = append(reqs, "hardlink")
+					mu.Unlock()
+					if rejectHardlinkOp {
+						// SSH_FXP_STATUS with request id and SSH_FX_OP_UNSUPPORTED (8).
+						reply = append(append([]byte{0, 0, 0, 17, 101}, pkt[5:9]...), 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0)
+					}
+				}
+			}
+
+			if reply != nil {
+				_, err = clientProxy.Write(reply)
+			} else {
+				_, err = serverProxy.Write(pkt)
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	sftpClient, err := sftp.NewClientPipe(clientConn, clientConn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = sftpClient.Close()
+		_ = server.Close()
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	})
+
+	c := NewReplicaClient()
+	c.Path = t.TempDir()
+	c.conn = &replicaConn{sftp: sftpClient}
+	return c, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(reqs)
+	}
 }

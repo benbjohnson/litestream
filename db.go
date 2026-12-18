@@ -659,6 +659,9 @@ func (db *DB) ResetLocalState(ctx context.Context) error {
 	if err := os.RemoveAll(db.LTXDir()); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove ltx directory: %w", err)
 	}
+	if db.Replica != nil {
+		db.Replica.clearConflict()
+	}
 
 	// Clear cached LTX file info
 	db.maxLTXFileInfos.Lock()
@@ -1040,6 +1043,10 @@ func (db *DB) SyncStatus(ctx context.Context) (SyncStatus, error) {
 	localPos, err := db.Pos()
 	if err != nil {
 		return SyncStatus{}, fmt.Errorf("local position: %w", err)
+	}
+
+	if err := db.Replica.ConflictErr(); err != nil {
+		return SyncStatus{}, err
 	}
 
 	remotePos, _, err := db.Replica.calcPos(ctx)
@@ -2191,6 +2198,9 @@ func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 	l0Dir := db.LTXLevelDir(0)
 	if err := os.RemoveAll(l0Dir); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove L0 directory: %w", err)
+	}
+	if db.Replica != nil {
+		db.Replica.clearConflict()
 	}
 	db.invalidatePosCache()
 	if err := internal.MkdirAll(l0Dir, db.dirInfo); err != nil {

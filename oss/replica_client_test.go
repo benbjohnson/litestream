@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,6 +18,8 @@ import (
 
 	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss"
 	"github.com/superfly/ltx"
+
+	litestream "github.com/benbjohnson/litestream"
 )
 
 func TestReplicaClient_Type(t *testing.T) {
@@ -652,4 +655,337 @@ func TestReplicaClient_BareBucketRootPrefix(t *testing.T) {
 			t.Fatalf("got TXIDs %v, want [1]", got)
 		}
 	})
+}
+
+type conditionalOSSServer struct {
+	srv                *httptest.Server
+	mu                 sync.Mutex
+	objects            map[string][]byte
+	uploads            map[string]map[int][]byte
+	uploadCounter      int
+	forbidHeaders      []string
+	rejectAtCompletion bool
+}
+
+func newConditionalOSSServer(t *testing.T, conflictStatus int, conflictCode string, rejectAtCompletion bool) *conditionalOSSServer {
+	t.Helper()
+	s := &conditionalOSSServer{
+		objects:            make(map[string][]byte),
+		uploads:            make(map[string]map[int][]byte),
+		rejectAtCompletion: rejectAtCompletion,
+	}
+
+	extractKey := func(r *http.Request) string {
+		key := strings.TrimPrefix(r.URL.EscapedPath(), "/test-bucket/")
+		if unesc, err := url.PathUnescape(key); err == nil {
+			return unesc
+		}
+		return key
+	}
+
+	writeOSSError := func(w http.ResponseWriter, status int, code, msg string) {
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(status)
+		fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>%s</Code><Message>%s</Message></Error>`, code, msg)
+	}
+
+	s.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer r.Body.Close()
+		q := r.URL.Query()
+		key := extractKey(r)
+
+		switch {
+		case r.Method == http.MethodGet && q.Get("list-type") == "2":
+			prefix := q.Get("prefix")
+			s.mu.Lock()
+			var keys []string
+			for k := range s.objects {
+				if strings.HasPrefix(k, prefix) {
+					keys = append(keys, k)
+				}
+			}
+			slices.Sort(keys)
+			var b strings.Builder
+			b.WriteString(`<ListBucketResult><IsTruncated>false</IsTruncated>`)
+			for _, k := range keys {
+				fmt.Fprintf(&b, `<Contents><Key>%s</Key><Size>%d</Size><LastModified>2026-10-30T00:00:00Z</LastModified></Contents>`, k, len(s.objects[k]))
+			}
+			s.mu.Unlock()
+			b.WriteString(`</ListBucketResult>`)
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = io.WriteString(w, b.String())
+
+		case r.Method == http.MethodGet:
+			s.mu.Lock()
+			data, ok := s.objects[key]
+			if ok {
+				data = append([]byte(nil), data...)
+			}
+			s.mu.Unlock()
+			if !ok {
+				writeOSSError(w, http.StatusNotFound, "NoSuchKey", "The specified key does not exist.")
+				return
+			}
+			if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+				spec := strings.TrimPrefix(rng, "bytes=")
+				startStr, endStr, _ := strings.Cut(spec, "-")
+				start, _ := strconv.Atoi(startStr)
+				end := len(data) - 1
+				if endStr != "" {
+					if parsedEnd, err := strconv.Atoi(endStr); err == nil && parsedEnd < end {
+						end = parsedEnd
+					}
+				}
+				if start > len(data) {
+					start = len(data)
+				}
+				if end < start {
+					data = nil
+				} else {
+					data = data[start : end+1]
+				}
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+
+		case r.Method == http.MethodPost && q.Has("uploads"):
+			_, _ = io.Copy(io.Discard, r.Body)
+			forbid := r.Header.Get("x-oss-forbid-overwrite")
+			s.mu.Lock()
+			s.forbidHeaders = append(s.forbidHeaders, forbid)
+			_, exists := s.objects[key]
+			if !s.rejectAtCompletion && forbid == "true" && exists {
+				s.mu.Unlock()
+				writeOSSError(w, conflictStatus, conflictCode, "object already exists")
+				return
+			}
+			s.uploadCounter++
+			uploadID := fmt.Sprintf("mock-upload-%d", s.uploadCounter)
+			s.uploads[uploadID] = make(map[int][]byte)
+			s.mu.Unlock()
+			w.Header().Set("Content-Type", "application/xml")
+			fmt.Fprintf(w, `<InitiateMultipartUploadResult><Bucket>test-bucket</Bucket><Key>%s</Key><UploadId>%s</UploadId></InitiateMultipartUploadResult>`, key, uploadID)
+
+		case r.Method == http.MethodPut && q.Get("partNumber") != "":
+			uploadID := q.Get("uploadId")
+			partNumber, err := strconv.Atoi(q.Get("partNumber"))
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			s.mu.Lock()
+			if s.uploads[uploadID] == nil {
+				s.uploads[uploadID] = make(map[int][]byte)
+			}
+			s.uploads[uploadID][partNumber] = body
+			s.mu.Unlock()
+			w.Header().Set("ETag", fmt.Sprintf(`"part-etag-%d"`, partNumber))
+			w.WriteHeader(http.StatusOK)
+
+		case r.Method == http.MethodPost && q.Get("uploadId") != "":
+			_, _ = io.Copy(io.Discard, r.Body)
+			uploadID := q.Get("uploadId")
+			forbid := r.Header.Get("x-oss-forbid-overwrite")
+
+			s.mu.Lock()
+			s.forbidHeaders = append(s.forbidHeaders, forbid)
+			_, exists := s.objects[key]
+			if forbid == "true" && exists {
+				s.mu.Unlock()
+				writeOSSError(w, conflictStatus, conflictCode, "object already exists")
+				return
+			}
+			parts := s.uploads[uploadID]
+			var assembled []byte
+			for i := 1; i <= len(parts); i++ {
+				assembled = append(assembled, parts[i]...)
+			}
+			delete(s.uploads, uploadID)
+			s.objects[key] = assembled
+			s.mu.Unlock()
+
+			w.Header().Set("Content-Type", "application/xml")
+			fmt.Fprintf(w, `<CompleteMultipartUploadResult><Bucket>test-bucket</Bucket><Key>%s</Key><ETag>"mock-etag"</ETag></CompleteMultipartUploadResult>`, key)
+
+		case r.Method == http.MethodDelete && q.Get("uploadId") != "":
+			uploadID := q.Get("uploadId")
+			s.mu.Lock()
+			delete(s.uploads, uploadID)
+			s.mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+
+		case r.Method == http.MethodPut:
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			forbid := r.Header.Get("x-oss-forbid-overwrite")
+
+			s.mu.Lock()
+			s.forbidHeaders = append(s.forbidHeaders, forbid)
+			_, exists := s.objects[key]
+			if forbid == "true" && exists {
+				s.mu.Unlock()
+				writeOSSError(w, conflictStatus, conflictCode, "object already exists")
+				return
+			}
+			s.objects[key] = body
+			s.mu.Unlock()
+			w.Header().Set("ETag", `"mock-etag"`)
+			w.WriteHeader(http.StatusOK)
+
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(s.srv.Close)
+	return s
+}
+
+func TestReplicaClient_WriteLTXFile_NoOverwrite(t *testing.T) {
+	newClient := func(endpoint string) *ReplicaClient {
+		c := NewReplicaClient()
+		c.Bucket = "test-bucket"
+		c.Path = "replica"
+		c.Region = "cn-hangzhou"
+		c.Endpoint = endpoint
+		c.AccessKeyID = "test-key"
+		c.AccessKeySecret = "test-secret"
+		return c
+	}
+
+	readObject := func(t *testing.T, c *ReplicaClient, level int, minTXID, maxTXID ltx.TXID) []byte {
+		t.Helper()
+		rc, err := c.OpenLTXFile(t.Context(), level, minTXID, maxTXID, 0, 0)
+		if err != nil {
+			t.Fatalf("OpenLTXFile() error: %v", err)
+		}
+		defer rc.Close()
+		got, err := io.ReadAll(rc)
+		if err != nil {
+			t.Fatalf("ReadAll() error: %v", err)
+		}
+		return got
+	}
+
+	tests := []struct {
+		name               string
+		conflictStatus     int
+		conflictCode       string
+		rejectAtCompletion bool
+	}{
+		{
+			name:           "Conflict409_FileAlreadyExists_Initiate",
+			conflictStatus: http.StatusConflict,
+			conflictCode:   "FileAlreadyExists",
+		},
+		{
+			name:               "Conflict409_FileAlreadyExists_Complete",
+			conflictStatus:     http.StatusConflict,
+			conflictCode:       "FileAlreadyExists",
+			rejectAtCompletion: true,
+		},
+		{
+			name:               "PreconditionFailed412",
+			conflictStatus:     http.StatusPreconditionFailed,
+			conflictCode:       "PreconditionFailed",
+			rejectAtCompletion: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := newConditionalOSSServer(t, tt.conflictStatus, tt.conflictCode, tt.rejectAtCompletion)
+			c := newClient(srv.srv.URL)
+
+			firstData := mustOSSLTX(t)
+			secondData := append([]byte(nil), firstData[:len(firstData)-1]...)
+			secondData = append(secondData, firstData[len(firstData)-1]^0xFF)
+
+			if _, err := c.WriteLTXFile(t.Context(), 0, 1, 1, bytes.NewReader(firstData)); err != nil {
+				t.Fatalf("first WriteLTXFile() error: %v", err)
+			}
+
+			_, err := c.WriteLTXFile(t.Context(), 0, 1, 1, bytes.NewReader(secondData))
+			if err == nil {
+				t.Fatal("expected second WriteLTXFile() to fail, got nil")
+			}
+			if !errors.Is(err, os.ErrExist) {
+				t.Fatalf("expected os.ErrExist, got %v", err)
+			}
+			if !errors.Is(err, litestream.ErrLTXExists) {
+				t.Fatalf("expected litestream.ErrLTXExists, got %v", err)
+			}
+
+			srv.mu.Lock()
+			headers := slices.Clone(srv.forbidHeaders)
+			srv.mu.Unlock()
+			if len(headers) == 0 {
+				t.Fatal("expected at least one upload request with x-oss-forbid-overwrite")
+			}
+			for i, hdr := range headers {
+				if hdr != "true" {
+					t.Errorf("request[%d] x-oss-forbid-overwrite = %q, want %q", i, hdr, "true")
+				}
+			}
+
+			if got := readObject(t, c, 0, 1, 1); !bytes.Equal(got, firstData) {
+				t.Fatalf("remote object modified: got %d bytes, want original %d bytes", len(got), len(firstData))
+			}
+		})
+	}
+}
+
+func TestReplicaClient_WriteLTXFile_AllowsSnapshotOverwrite(t *testing.T) {
+	srv := newConditionalOSSServer(t, http.StatusConflict, "FileAlreadyExists", false)
+	c := NewReplicaClient()
+	c.Bucket = "test-bucket"
+	c.Path = "replica"
+	c.Region = "cn-hangzhou"
+	c.Endpoint = srv.srv.URL
+	c.AccessKeyID = "test-key"
+	c.AccessKeySecret = "test-secret"
+
+	firstData := mustOSSLTX(t)
+	secondData := append([]byte(nil), firstData...)
+	secondData[len(secondData)-1] ^= 0xFF
+
+	if _, err := c.WriteLTXFile(t.Context(), litestream.SnapshotLevel, 1, 5, bytes.NewReader(firstData)); err != nil {
+		t.Fatalf("first snapshot WriteLTXFile() error: %v", err)
+	}
+	if _, err := c.WriteLTXFile(t.Context(), litestream.SnapshotLevel, 1, 5, bytes.NewReader(secondData)); err != nil {
+		t.Fatalf("second snapshot WriteLTXFile() error: %v", err)
+	}
+
+	srv.mu.Lock()
+	headers := slices.Clone(srv.forbidHeaders)
+	srv.mu.Unlock()
+	if len(headers) == 0 {
+		t.Fatal("expected upload requests")
+	}
+	for i, hdr := range headers {
+		if hdr != "" {
+			t.Errorf("snapshot request[%d] x-oss-forbid-overwrite = %q, want empty", i, hdr)
+		}
+	}
+
+	rc, err := c.OpenLTXFile(t.Context(), litestream.SnapshotLevel, 1, 5, 0, 0)
+	if err != nil {
+		t.Fatalf("OpenLTXFile() error: %v", err)
+	}
+	defer rc.Close()
+	got, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatalf("ReadAll() error: %v", err)
+	}
+	if !bytes.Equal(got, secondData) {
+		t.Fatalf("snapshot not overwritten: got %d bytes, want %d bytes", len(got), len(secondData))
+	}
 }
