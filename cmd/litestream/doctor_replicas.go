@@ -32,21 +32,23 @@ func diagnoseDeprecatedReplicas(dbPath, replicaType, configPath string, isStdin 
 	}
 }
 
-func findUniqueMappingEntry(mapping *yaml.Node, key string) (*yaml.Node, *yaml.Node, error) {
+func findUniqueMappingEntry(mapping *yaml.Node, key string) (int, *yaml.Node, *yaml.Node, error) {
 	if mapping == nil || mapping.Kind != yaml.MappingNode {
-		return nil, nil, nil
+		return -1, nil, nil, nil
 	}
+	pairIdx := -1
 	var foundKey, foundVal *yaml.Node
 	for i := 0; i+1 < len(mapping.Content); i += 2 {
 		if mapping.Content[i].Value == key {
 			if foundKey != nil {
-				return nil, nil, fmt.Errorf("refusing to rewrite duplicate %q key", key)
+				return -1, nil, nil, fmt.Errorf("refusing to rewrite duplicate %q key", key)
 			}
+			pairIdx = i
 			foundKey = mapping.Content[i]
 			foundVal = mapping.Content[i+1]
 		}
 	}
-	return foundKey, foundVal, nil
+	return pairIdx, foundKey, foundVal, nil
 }
 
 // planReplicasRewriteEdits plans byte-span edits to rewrite a single-element
@@ -54,24 +56,15 @@ func findUniqueMappingEntry(mapping *yaml.Node, key string) (*yaml.Node, *yaml.N
 // untouched bytes (comments, formatting, $ENV_VAR placeholders, escaped literal
 // dollar signs, and line endings).
 func planReplicasRewriteEdits(raw []byte, lineStarts []int, dbsNode *yaml.Node, fix replicasFix) ([]byteSpanEdit, error) {
-	if fix.dbIndex < 0 || fix.dbIndex >= len(dbsNode.Content) {
-		return nil, fmt.Errorf("db index %d out of range in YAML document", fix.dbIndex)
-	}
-	dbNode := dbsNode.Content[fix.dbIndex]
-	if dbNode.Kind != yaml.MappingNode {
-		return nil, fmt.Errorf("refusing to rewrite non-mapping db entry %d (aliases and templates are not modified automatically)", fix.dbIndex)
-	}
-	if dbNode.Anchor != "" {
-		return nil, fmt.Errorf("refusing to rewrite anchored db entry %d (&%s)", fix.dbIndex, dbNode.Anchor)
-	}
-	if findMappingValue(dbNode, "<<") != nil {
-		return nil, fmt.Errorf("refusing to rewrite db entry %d using YAML merge key (<<)", fix.dbIndex)
+	dbNode, err := validateEditableDBNode(dbsNode, fix.dbIndex)
+	if err != nil {
+		return nil, err
 	}
 	if findMappingValue(dbNode, "replica") != nil {
 		return nil, fmt.Errorf("refusing to rewrite db entry %d with both 'replica' and 'replicas'", fix.dbIndex)
 	}
 
-	replicasKey, replicasVal, err := findUniqueMappingEntry(dbNode, "replicas")
+	_, replicasKey, replicasVal, err := findUniqueMappingEntry(dbNode, "replicas")
 	if err != nil {
 		return nil, fmt.Errorf("db entry %d: %w", fix.dbIndex, err)
 	}
