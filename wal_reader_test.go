@@ -3,10 +3,12 @@ package litestream_test
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"log/slog"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/benbjohnson/litestream"
@@ -312,4 +314,209 @@ func TestWALReader_FrameSaltsUntil(t *testing.T) {
 			t.Fatalf("salt 2 not found")
 		}
 	})
+
+	t.Run("ExactEOFWithFullRead", func(t *testing.T) {
+		b, err := os.ReadFile("testdata/wal-reader/ok/wal")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Truncate right after the first frame header so ReadAt returns (24, io.EOF).
+		hdrOnlyFrame := b[:litestream.WALHeaderSize+litestream.WALFrameHeaderSize]
+		r, err := litestream.NewWALReader(&eofAtEndReaderAt{data: hdrOnlyFrame}, slog.Default())
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := r.FrameSaltsUntil(context.Background(), [2]uint32{0, 0})
+		if err != nil {
+			t.Fatalf("FrameSaltsUntil returned unexpected error: %v", err)
+		}
+		if got, want := len(m), 1; got != want {
+			t.Fatalf("len(m)=%d, want %d", got, want)
+		}
+	})
+
+	t.Run("IOError", func(t *testing.T) {
+		b, err := os.ReadFile("testdata/wal-reader/ok/wal")
+		if err != nil {
+			t.Fatal(err)
+		}
+		errDisk := errors.New("simulated disk read error")
+		r, err := litestream.NewWALReader(&failAtOffsetReaderAt{
+			data:       b,
+			failOffset: litestream.WALHeaderSize,
+			err:        errDisk,
+		}, slog.Default())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.FrameSaltsUntil(context.Background(), [2]uint32{0, 0}); !errors.Is(err, errDisk) {
+			t.Fatalf("FrameSaltsUntil err=%v, want %v", err, errDisk)
+		}
+	})
+
+	t.Run("ContextCanceled", func(t *testing.T) {
+		b, err := os.ReadFile("testdata/wal-reader/frame-salts/wal")
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := litestream.NewWALReader(bytes.NewReader(b), slog.Default())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := r.FrameSaltsUntil(ctx, [2]uint32{0, 0}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("FrameSaltsUntil err=%v, want %v", err, context.Canceled)
+		}
+	})
+}
+
+func TestWALReader_ReadAtContractAndPageSize(t *testing.T) {
+	t.Run("HeaderExactEOFWithFullRead", func(t *testing.T) {
+		b, err := os.ReadFile("testdata/wal-reader/ok/wal")
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := litestream.NewWALReader(&eofAtEndReaderAt{data: b[:litestream.WALHeaderSize]}, slog.Default())
+		if err != nil {
+			t.Fatalf("NewWALReader failed on exact-EOF 32-byte header: %v", err)
+		}
+		if got, want := r.PageSize(), uint32(4096); got != want {
+			t.Fatalf("PageSize()=%d, want %d", got, want)
+		}
+	})
+
+	t.Run("LastFrameExactEOFWithFullRead", func(t *testing.T) {
+		b, err := os.ReadFile("testdata/wal-reader/ok/wal")
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := litestream.NewWALReader(&eofAtEndReaderAt{data: b}, slog.Default())
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, r.PageSize())
+		frames := 0
+		for {
+			_, _, err := r.ReadFrame(context.Background(), buf)
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				t.Fatalf("frame %d unexpected error: %v", frames+1, err)
+			}
+			frames++
+		}
+		if got, want := frames, 3; got != want {
+			t.Fatalf("read %d frames, want %d (final frame dropped on n==len(p) with io.EOF)", got, want)
+		}
+	})
+
+	t.Run("PropagatesIOErrors", func(t *testing.T) {
+		b, err := os.ReadFile("testdata/wal-reader/ok/wal")
+		if err != nil {
+			t.Fatal(err)
+		}
+		errDisk := errors.New("simulated EIO")
+
+		// Header I/O error must not be disguised as io.EOF.
+		if _, err := litestream.NewWALReader(&failAtOffsetReaderAt{
+			data:       b,
+			failOffset: 0,
+			err:        errDisk,
+		}, slog.Default()); !errors.Is(err, errDisk) {
+			t.Fatalf("header read err=%v, want %v", err, errDisk)
+		}
+
+		// Frame header I/O error must not be disguised as io.EOF.
+		r, err := litestream.NewWALReader(&failAtOffsetReaderAt{
+			data:       b,
+			failOffset: litestream.WALHeaderSize,
+			err:        errDisk,
+		}, slog.Default())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := r.ReadFrame(context.Background(), make([]byte, r.PageSize())); !errors.Is(err, errDisk) {
+			t.Fatalf("frame header read err=%v, want %v", err, errDisk)
+		}
+
+		// Frame page data I/O error must not be disguised as io.EOF.
+		r, err = litestream.NewWALReader(&failAtOffsetReaderAt{
+			data:       b,
+			failOffset: litestream.WALHeaderSize + litestream.WALFrameHeaderSize,
+			err:        errDisk,
+		}, slog.Default())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := r.ReadFrame(context.Background(), make([]byte, r.PageSize())); !errors.Is(err, errDisk) {
+			t.Fatalf("frame data read err=%v, want %v", err, errDisk)
+		}
+	})
+
+	t.Run("PageSizeValidation", func(t *testing.T) {
+		makeHeader := func(pageSize uint32) []byte {
+			hdr := make([]byte, litestream.WALHeaderSize)
+			binary.BigEndian.PutUint32(hdr[0:4], 0x377f0683) // big-endian checksum magic
+			binary.BigEndian.PutUint32(hdr[4:8], 3007000)    // SQLite WAL version
+			binary.BigEndian.PutUint32(hdr[8:12], pageSize)
+			c0, c1 := litestream.WALChecksum(binary.BigEndian, 0, 0, hdr[:24])
+			binary.BigEndian.PutUint32(hdr[24:28], c0)
+			binary.BigEndian.PutUint32(hdr[28:32], c1)
+			return hdr
+		}
+
+		for _, invalid := range []uint32{0, 7, 256, 4095, 65535, 131072, 0xffffffe8} {
+			_, err := litestream.NewWALReader(bytes.NewReader(makeHeader(invalid)), slog.Default())
+			if err == nil || !strings.Contains(err.Error(), "invalid wal page size") {
+				t.Fatalf("pageSize=%d: err=%v, want invalid wal page size error", invalid, err)
+			}
+		}
+
+		for _, valid := range []uint32{512, 1024, 4096, 65536} {
+			r, err := litestream.NewWALReader(bytes.NewReader(makeHeader(valid)), slog.Default())
+			if err != nil {
+				t.Fatalf("pageSize=%d: unexpected err=%v", valid, err)
+			}
+			if r.PageSize() != valid {
+				t.Fatalf("PageSize()=%d, want %d", r.PageSize(), valid)
+			}
+		}
+	})
+}
+
+// eofAtEndReaderAt implements io.ReaderAt returning (len(p), io.EOF) when a read
+// reaches exact end-of-input, which is explicitly allowed by the io.ReaderAt contract.
+type eofAtEndReaderAt struct {
+	data []byte
+}
+
+func (r *eofAtEndReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off >= int64(len(r.data)) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[off:])
+	if off+int64(n) >= int64(len(r.data)) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+// failAtOffsetReaderAt returns a non-EOF I/O error with partial/zero bytes at failOffset.
+type failAtOffsetReaderAt struct {
+	data       []byte
+	failOffset int64
+	err        error
+}
+
+func (r *failAtOffsetReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off >= r.failOffset {
+		return 0, r.err
+	}
+	n := copy(p, r.data[off:])
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
 }
