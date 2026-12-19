@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -92,6 +93,8 @@ type DB struct {
 	replicaInitialized         bool
 	startupVerified            bool
 	afterPassiveBarrierRelease func()
+	stagedAnchor               atomic.Pointer[ltx.FileInfo]
+	retentionMu                sync.RWMutex
 
 	// last file info for each level
 	maxLTXFileInfos struct {
@@ -665,6 +668,7 @@ func (db *DB) ResetLocalState(ctx context.Context) error {
 	db.maxLTXFileInfos.m = make(map[int]*ltx.FileInfo)
 	db.maxLTXFileInfos.Unlock()
 
+	db.stagedAnchor.Store(nil)
 	db.invalidatePosCache()
 
 	db.Logger.Info("local state reset complete, next sync will create fresh snapshot")
@@ -828,8 +832,10 @@ func (db *DB) MaxLTX() (minTXID, maxTXID ltx.TXID, err error) {
 	return minTXID, maxTXID, nil
 }
 
-// openLevel0Anchor opens the local L0 file with MaxTXID == maxTXID (either a
-// snapshot [1, maxTXID], including [1,1], or a [maxTXID, maxTXID] file for maxTXID > 1).
+// openLevel0Anchor opens the local L0 file with MaxTXID == maxTXID.
+// It tries the O(1) [maxTXID, maxTXID] and [1, maxTXID] fast paths first,
+// then falls back to scanning local L0 for an exact-range compacted anchor
+// (e.g. [minTXID, maxTXID] staged from L1-L8 during behind-replica recovery).
 func (db *DB) openLevel0Anchor(maxTXID ltx.TXID) (f *os.File, minTXID ltx.TXID, err error) {
 	minTXID = maxTXID
 	path := db.LTXPath(0, minTXID, maxTXID)
@@ -838,6 +844,28 @@ func (db *DB) openLevel0Anchor(maxTXID ltx.TXID) (f *os.File, minTXID ltx.TXID, 
 		minTXID = 1
 		path = db.LTXPath(0, minTXID, maxTXID)
 		f, err = os.Open(path)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		ents, readErr := os.ReadDir(db.LTXLevelDir(0))
+		if readErr == nil {
+			var matchedMin ltx.TXID
+			for _, ent := range ents {
+				min, max, parseErr := ltx.ParseFilename(ent.Name())
+				if parseErr != nil || max != maxTXID {
+					continue
+				}
+				if min > matchedMin {
+					matchedMin = min
+				}
+			}
+			if matchedMin != 0 {
+				minTXID = matchedMin
+				path = db.LTXPath(0, minTXID, maxTXID)
+				f, err = os.Open(path)
+			}
+		} else if !errors.Is(readErr, os.ErrNotExist) {
+			return nil, 0, NewLTXError("open", db.LTXLevelDir(0), 0, uint64(minTXID), uint64(maxTXID), readErr)
+		}
 	}
 	if err != nil {
 		return nil, 0, NewLTXError("open", path, 0, uint64(minTXID), uint64(maxTXID), err)
@@ -902,7 +930,13 @@ func (db *DB) reconcileLocalSnapshots(remoteTXID ltx.TXID) error {
 	}
 	for _, entry := range entries {
 		minTXID, maxTXID, err := ltx.ParseFilename(entry.Name())
-		if err != nil || minTXID != 1 || maxTXID >= remoteTXID {
+		if err != nil || (minTXID != 1 && minTXID == maxTXID) {
+			continue
+		}
+		if maxTXID >= remoteTXID {
+			if minTXID > 1 && minTXID < maxTXID && maxTXID == remoteTXID && db.stagedAnchor.Load() == nil {
+				db.stagedAnchor.Store(&ltx.FileInfo{MinTXID: minTXID, MaxTXID: maxTXID})
+			}
 			continue
 		}
 		if err := os.Remove(filepath.Join(db.LTXLevelDir(0), entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -912,20 +946,48 @@ func (db *DB) reconcileLocalSnapshots(remoteTXID ltx.TXID) error {
 	return nil
 }
 
+// SetRetentionEnabled updates RetentionEnabled safely for concurrent readers
+// and propagates the setting to the DB's compactor.
+func (db *DB) SetRetentionEnabled(v bool) {
+	db.retentionMu.Lock()
+	db.RetentionEnabled = v
+	db.retentionMu.Unlock()
+	if db.compactor != nil {
+		db.compactor.SetRetentionEnabled(v)
+	}
+}
+
+func (db *DB) retentionEnabled() bool {
+	db.retentionMu.RLock()
+	v := db.RetentionEnabled
+	db.retentionMu.RUnlock()
+	return v
+}
+
 // deleteSupersededLocalSnapshot removes the local staging copy of a sync-path
-// snapshot once the replica advances past it. Sync-path snapshots upload to L9
-// and are not cleaned up by EnforceL0RetentionByTime.
+// snapshot or behind-replica compacted anchor once the replica advances past it.
+// Neither lives in remote L0, so EnforceL0RetentionByTime will not remove them.
 func (db *DB) deleteSupersededLocalSnapshot(prevTXID, curMinTXID, curMaxTXID ltx.TXID) {
 	if prevTXID == 0 {
 		return
 	}
+	curPath := db.LTXPath(0, curMinTXID, curMaxTXID)
 	stalePath := db.LTXPath(0, 1, prevTXID)
-	if stalePath == db.LTXPath(0, curMinTXID, curMaxTXID) {
-		return
+	if stalePath != curPath {
+		// Best-effort cleanup; reconcileLocalSnapshots removes leftovers on resume.
+		if err := os.Remove(stalePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			db.Logger.Debug("failed to remove superseded local snapshot file", "path", stalePath, "error", err)
+		}
 	}
-	// Best-effort cleanup; reconcileLocalSnapshots removes leftovers on resume.
-	if err := os.Remove(stalePath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		db.Logger.Debug("failed to remove superseded local snapshot file", "path", stalePath, "error", err)
+	if staged := db.stagedAnchor.Load(); staged != nil && staged.MaxTXID < curMaxTXID {
+		stagedPath := db.LTXPath(0, staged.MinTXID, staged.MaxTXID)
+		if stagedPath != curPath {
+			if err := os.Remove(stagedPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				db.Logger.Debug("failed to remove superseded local compacted anchor", "path", stagedPath, "error", err)
+			} else {
+				db.stagedAnchor.CompareAndSwap(staged, nil)
+			}
+		}
 	}
 }
 
@@ -1142,7 +1204,7 @@ func (db *DB) Open() (err error) {
 
 	// Set the compactor client once before starting any goroutines.
 	db.compactor.VerifyCompaction = db.VerifyCompaction
-	db.compactor.RetentionEnabled = db.RetentionEnabled
+	db.compactor.SetRetentionEnabled(db.retentionEnabled())
 	db.compactor.client = db.Replica.Client
 	db.compactor.SpillDir = db.metaPath
 
@@ -1438,6 +1500,9 @@ func (db *DB) syncDBForShutdownWithRetry(ctx context.Context, syncer shutdownSyn
 func (db *DB) syncReplicaWithRetry(ctx context.Context) error {
 	if db.Replica == nil {
 		return nil
+	}
+	if err := db.Replica.getRemoteHeadErr(); err != nil {
+		return err
 	}
 
 	done := db.Done
@@ -2160,8 +2225,8 @@ func (db *DB) ensureWALExists(ctx context.Context) (err error) {
 
 // checkDatabaseBehindReplica detects when local LTX state lags the replica's
 // durable head (e.g. after restoring to a fresh volume, issue #781). It stages
-// the remote head file (from L0 or L9) as the local L0 anchor and seeds the
-// replica position so the next sync continues the same lineage monotonically.
+// the validated remote head file as the local L0 anchor and seeds the replica
+// position so the next sync continues the same lineage monotonically.
 func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 	// Get database position from local L0 files
 	dbPos, err := db.Pos()
@@ -2169,8 +2234,10 @@ func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 		return fmt.Errorf("get database position: %w", err)
 	}
 
-	// Check both L0 and L9 so a snapshot-only replica head is not treated as empty.
-	headInfo, headLevel, err := db.Replica.remoteHead(ctx)
+	// Resolve the remote head: fast L0/L9 check on healthy managed restarts,
+	// escalating to all-level restore-plan validation when local state is
+	// missing/behind, L0 is empty, or retention is externally managed.
+	headInfo, headLevel, err := db.Replica.remoteHead(ctx, dbPos.TXID, db.retentionEnabled())
 	if err != nil {
 		return fmt.Errorf("get replica head: %w", err)
 	} else if headInfo.MaxTXID == 0 {
@@ -2189,6 +2256,7 @@ func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 
 	// Clear local L0 files
 	l0Dir := db.LTXLevelDir(0)
+	db.stagedAnchor.Store(nil)
 	if err := os.RemoveAll(l0Dir); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove L0 directory: %w", err)
 	}
@@ -2231,6 +2299,13 @@ func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 	// Atomically rename temp file to final path
 	if err := os.Rename(tmpPath, localPath); err != nil {
 		return fmt.Errorf("rename L0 file: %w", err)
+	}
+	if headLevel > 0 && headLevel < SnapshotLevel {
+		db.stagedAnchor.Store(&ltx.FileInfo{
+			Level:   headLevel,
+			MinTXID: minTXID,
+			MaxTXID: maxTXID,
+		})
 	}
 	db.invalidatePosCache()
 
@@ -3755,7 +3830,7 @@ func (db *DB) EnforceSnapshotRetention(ctx context.Context, timestamp time.Time)
 	}
 
 	// Remove files marked for deletion from remote storage (unless retention disabled).
-	if !db.RetentionEnabled {
+	if !db.retentionEnabled() {
 		db.Logger.Debug("skipping remote deletion (retention disabled)", "ltx_level", SnapshotLevel, "count", len(deleted))
 	} else if err := db.Replica.Client.DeleteLTXFiles(ctx, deleted); err != nil {
 		return 0, fmt.Errorf("remove ltx files: %w", err)
@@ -3914,7 +3989,7 @@ func (db *DB) enforceL0Retention(ctx context.Context, force bool) (err error) {
 		}
 	}
 
-	if !db.RetentionEnabled {
+	if !db.retentionEnabled() {
 		db.Logger.Debug("skipping remote deletion (retention disabled)", "ltx_level", 0, "count", len(deleted))
 	} else if err := db.Replica.Client.DeleteLTXFiles(ctx, deleted); err != nil {
 		return fmt.Errorf("remove expired l0 files: %w", err)

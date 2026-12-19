@@ -7992,3 +7992,74 @@ func TestDB_CloseUnderConcurrentWrites(t *testing.T) {
 		t.Fatalf("restored rows=%d, want >= %d", count, minExpected)
 	}
 }
+
+func TestDB_OpenLevel0Anchor_CompactedFallback(t *testing.T) {
+	db := NewDB(filepath.Join(t.TempDir(), "db"))
+	l0Dir := db.LTXLevelDir(0)
+	if err := os.MkdirAll(l0Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Compacted anchor [2,10] in local L0 (neither [10,10] nor [1,10]).
+	anchorPath := db.LTXPath(0, 2, 10)
+	if err := os.WriteFile(anchorPath, []byte("compacted"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	f, minTXID, err := db.openLevel0Anchor(10)
+	if err != nil {
+		t.Fatalf("openLevel0Anchor(10) error = %v", err)
+	}
+	_ = f.Close()
+	if minTXID != 2 {
+		t.Fatalf("minTXID = %d, want 2", minTXID)
+	}
+
+	// Fast path [10,10] takes precedence when present.
+	exactPath := db.LTXPath(0, 10, 10)
+	if err := os.WriteFile(exactPath, []byte("exact"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f, minTXID, err = db.openLevel0Anchor(10)
+	if err != nil {
+		t.Fatalf("openLevel0Anchor(10) fast path error = %v", err)
+	}
+	_ = f.Close()
+	if minTXID != 10 {
+		t.Fatalf("minTXID = %d, want 10", minTXID)
+	}
+
+	// Unreadable matched compacted anchor reports accurate MinTXID and MaxTXID in LTXError.
+	if os.Geteuid() != 0 {
+		unreadablePath := db.LTXPath(0, 3, 20)
+		if err := os.WriteFile(unreadablePath, []byte("compacted"), 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(unreadablePath, 0o644) })
+
+		_, _, err := db.openLevel0Anchor(20)
+		if err == nil {
+			t.Fatal("expected error for unreadable compacted anchor")
+		}
+		ltxErr, ok := errors.AsType[*LTXError](err)
+		if !ok {
+			t.Fatalf("expected *LTXError, got %T: %v", err, err)
+		}
+		if ltxErr.MinTXID != 3 || ltxErr.MaxTXID != 20 || ltxErr.Path != unreadablePath {
+			t.Fatalf("unexpected LTXError bounds/path: %+v, want MinTXID=3 MaxTXID=20 Path=%q", ltxErr, unreadablePath)
+		}
+	}
+
+	// Missing anchor returns LTXError with ErrNotExist.
+	_, _, err = db.openLevel0Anchor(99)
+	if err == nil {
+		t.Fatal("expected error for missing anchor")
+	}
+	ltxErr, ok := errors.AsType[*LTXError](err)
+	if !ok {
+		t.Fatalf("expected *LTXError, got %T: %v", err, err)
+	}
+	if ltxErr.MaxTXID != 99 || !errors.Is(ltxErr.Err, os.ErrNotExist) {
+		t.Fatalf("unexpected LTXError: %+v", ltxErr)
+	}
+}

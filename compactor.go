@@ -27,6 +27,7 @@ type Compactor struct {
 	client              ReplicaClient
 	logger              *slog.Logger
 	snapshotTransitions snapshotTransitionLog
+	retentionMu         sync.RWMutex
 
 	// MaxSourceFiles is the target maximum number of source files merged into one
 	// destination file; overlapping L1+ sources may join the current batch so
@@ -116,6 +117,20 @@ func NewCompactor(client ReplicaClient, logger *slog.Logger) *Compactor {
 
 func (c *Compactor) setLogger(logger *slog.Logger) {
 	c.logger = logger
+}
+
+// SetRetentionEnabled updates RetentionEnabled safely for concurrent readers.
+func (c *Compactor) SetRetentionEnabled(v bool) {
+	c.retentionMu.Lock()
+	c.RetentionEnabled = v
+	c.retentionMu.Unlock()
+}
+
+func (c *Compactor) retentionEnabled() bool {
+	c.retentionMu.RLock()
+	v := c.RetentionEnabled
+	c.retentionMu.RUnlock()
+	return v
 }
 
 // MaxLTXFileInfo returns metadata for the last LTX file in a level.
@@ -297,14 +312,33 @@ func (c *Compactor) compactBatch(ctx context.Context, dstLevel int, prevMaxTXID 
 					continue
 				}
 			} else if srcLevel == 0 {
-				c.logger.Warn("stopping compaction at TXID gap",
-					"ltx_level", srcLevel,
-					"expected_min_txid", expectedMinTXID,
-					"actual_min_txid", info.MinTXID)
-				if c.SourceGapHandler != nil {
-					c.SourceGapHandler(srcLevel, expectedMinTXID, info.MinTXID)
+				var bridgedMax ltx.TXID
+				if localUnavailable {
+					var higherLevels [SnapshotLevel][]*ltx.FileInfo
+					for lvl := dstLevel + 1; lvl < SnapshotLevel; lvl++ {
+						files, _, listErr := listLTXFilesFromClient(ctx, c.client, lvl)
+						if listErr != nil {
+							return nil, false, fmt.Errorf("higher-level baseline L%d: %w", lvl, listErr)
+						}
+						higherLevels[lvl] = files
+					}
+					bridgedMax = advanceContiguous(higherLevels, max(expectedMinTXID-1, snapshot.MaxTXID))
 				}
-				break
+				if bridgedMax >= info.MinTXID-1 {
+					baselineTXID = bridgedMax
+					if info.MaxTXID <= baselineTXID {
+						continue
+					}
+				} else {
+					c.logger.Warn("stopping compaction at TXID gap",
+						"ltx_level", srcLevel,
+						"expected_min_txid", expectedMinTXID,
+						"actual_min_txid", info.MinTXID)
+					if c.SourceGapHandler != nil {
+						c.SourceGapHandler(srcLevel, expectedMinTXID, info.MinTXID)
+					}
+					break
+				}
 			}
 		}
 
@@ -538,7 +572,7 @@ func (c *Compactor) EnforceSnapshotRetention(ctx context.Context, retention time
 		deleted = deleted[:len(deleted)-1]
 	}
 
-	if !c.RetentionEnabled {
+	if !c.retentionEnabled() {
 		c.logger.Debug("skipping remote deletion (retention disabled)", "ltx_level", SnapshotLevel, "count", len(deleted))
 	} else if err := c.client.DeleteLTXFiles(ctx, deleted); err != nil {
 		return 0, fmt.Errorf("remove ltx files: %w", err)
@@ -586,7 +620,7 @@ func (c *Compactor) EnforceRetentionByTXID(ctx context.Context, level int, txID 
 		deleted = deleted[:len(deleted)-1]
 	}
 
-	if !c.RetentionEnabled {
+	if !c.retentionEnabled() {
 		c.logger.Debug("skipping remote deletion (retention disabled)", "ltx_level", level, "count", len(deleted))
 	} else if err := c.client.DeleteLTXFiles(ctx, deleted); err != nil {
 		return fmt.Errorf("remove ltx files: %w", err)
@@ -674,7 +708,7 @@ func (c *Compactor) EnforceL0Retention(ctx context.Context, retention time.Durat
 		return nil
 	}
 
-	if !c.RetentionEnabled {
+	if !c.retentionEnabled() {
 		c.logger.Debug("skipping remote deletion (retention disabled)", "ltx_level", 0, "count", len(deleted))
 	} else if err := c.client.DeleteLTXFiles(ctx, deleted); err != nil {
 		return fmt.Errorf("remove expired l0 files: %w", err)
