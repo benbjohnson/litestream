@@ -291,4 +291,53 @@ func TestResolveRootPrefix(t *testing.T) {
 			t.Fatalf("err = %v, want %v", err, wantErr)
 		}
 	})
+
+	t.Run("InvalidateDuringInFlightProbeDoesNotCacheStalePrefix", func(t *testing.T) {
+		var resolver internal.RootPrefixResolver
+		probeStarted := make(chan struct{})
+		releaseProbe := make(chan struct{})
+		var once sync.Once
+
+		staleList := makeListFunc([]string{"./0000/0000000000000001-0000000000000001.ltx"}, nil)
+		blockingList := func(ctx context.Context, prefix string, maxKeys int32, fn func(string) bool) error {
+			once.Do(func() {
+				close(probeStarted)
+				<-releaseProbe
+			})
+			return staleList(ctx, prefix, maxKeys, fn)
+		}
+
+		firstPrefixCh := make(chan string, 1)
+		firstErrCh := make(chan error, 1)
+		go func() {
+			p, err := resolver.Resolve(context.Background(), "", nil, "s3", "mybucket", litestream.SnapshotLevel, blockingList)
+			firstPrefixCh <- p
+			firstErrCh <- err
+		}()
+
+		<-probeStarted
+		// Simulate DeleteAll invalidating the cache while the earlier probe is in flight.
+		resolver.Invalidate()
+		close(releaseProbe)
+
+		if err := <-firstErrCh; err != nil {
+			t.Fatalf("first Resolve() err = %v", err)
+		}
+		if got := <-firstPrefixCh; got != "./" {
+			t.Fatalf("first Resolve() prefix = %q, want %q", got, "./")
+		}
+
+		// Subsequent Resolve after invalidation must re-probe and observe the empty bucket ("").
+		var freshCalls []string
+		got, err := resolver.Resolve(context.Background(), "", nil, "s3", "mybucket", litestream.SnapshotLevel, makeListFunc(nil, &freshCalls))
+		if err != nil {
+			t.Fatalf("second Resolve() err = %v", err)
+		}
+		if got != "" {
+			t.Fatalf("second Resolve() prefix = %q, want empty string after invalidation", got)
+		}
+		if len(freshCalls) == 0 {
+			t.Fatal("expected second Resolve() to re-probe after concurrent Invalidate()")
+		}
+	})
 }

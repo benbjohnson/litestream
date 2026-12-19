@@ -27,6 +27,7 @@ type RootPrefixResolver struct {
 	prefix   string
 	resolved bool
 	ch       chan struct{}
+	gen      uint64
 }
 
 // Resolve returns the object key prefix for LTX operations.
@@ -55,6 +56,7 @@ func (r *RootPrefixResolver) Resolve(ctx context.Context, clientPath string, log
 			}
 		}
 
+		startGen := r.gen
 		ch := make(chan struct{})
 		r.ch = ch
 		r.mu.Unlock()
@@ -62,7 +64,7 @@ func (r *RootPrefixResolver) Resolve(ctx context.Context, clientPath string, log
 		prefix, err := ResolveRootPrefix(ctx, logger, backend, bucket, maxLevel, listKeys)
 
 		r.mu.Lock()
-		if err == nil {
+		if err == nil && r.gen == startGen {
 			r.bucket = bucket
 			r.prefix = prefix
 			r.resolved = true
@@ -81,6 +83,8 @@ func (r *RootPrefixResolver) Resolve(ctx context.Context, clientPath string, log
 // Invalidate clears the cached prefix so the next Resolve re-probes the bucket.
 func (r *RootPrefixResolver) Invalidate() {
 	r.mu.Lock()
+	r.gen++
+	r.bucket = ""
 	r.prefix = ""
 	r.resolved = false
 	r.mu.Unlock()
