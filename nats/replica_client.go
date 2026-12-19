@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -246,6 +247,22 @@ func (c *ReplicaClient) Close() error {
 	return nil
 }
 
+// pathPrefix returns the normalized object key prefix for c.Path, matching
+// the path cleaning applied by path.Join in litestream.LTXFilePath.
+func (c *ReplicaClient) pathPrefix() string {
+	if c.Path == "" {
+		return ""
+	}
+	clean := path.Clean(c.Path)
+	if clean == "." {
+		return ""
+	}
+	if clean == "/" {
+		return "/"
+	}
+	return clean + "/"
+}
+
 // ltxPath returns the object path for an LTX file.
 func (c *ReplicaClient) ltxPath(level int, minTXID, maxTXID ltx.TXID) string {
 	return litestream.LTXFilePath(c.Path, level, minTXID, maxTXID)
@@ -253,14 +270,18 @@ func (c *ReplicaClient) ltxPath(level int, minTXID, maxTXID ltx.TXID) string {
 
 // parseLTXPath parses an LTX object path and returns level, minTXID, and maxTXID.
 func (c *ReplicaClient) parseLTXPath(objPath string) (level int, minTXID, maxTXID ltx.TXID, err error) {
-	// Remove the base path prefix if present
-	if c.Path != "" && strings.HasPrefix(objPath, c.Path+"/") {
-		objPath = strings.TrimPrefix(objPath, c.Path+"/")
+	// Remove the normalized base path prefix if configured.
+	if prefix := c.pathPrefix(); prefix != "" {
+		var ok bool
+		objPath, ok = strings.CutPrefix(objPath, prefix)
+		if !ok {
+			return 0, 0, 0, fmt.Errorf("invalid ltx path: %s", objPath)
+		}
 	}
 
 	// Expected format: "ltx/<level>/<minTXID>-<maxTXID>.ltx"
 	parts := strings.Split(objPath, "/")
-	if len(parts) < 3 || parts[0] != "ltx" {
+	if len(parts) != 3 || parts[0] != "ltx" {
 		return 0, 0, 0, fmt.Errorf("invalid ltx path: %s", objPath)
 	}
 
@@ -342,9 +363,12 @@ func (c *ReplicaClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, 
 		})
 	}
 
-	// Sort by minTXID
+	// Sort by MinTXID, then MaxTXID.
 	sort.Slice(fileInfos, func(i, j int) bool {
-		return fileInfos[i].MinTXID < fileInfos[j].MinTXID
+		if fileInfos[i].MinTXID != fileInfos[j].MinTXID {
+			return fileInfos[i].MinTXID < fileInfos[j].MinTXID
+		}
+		return fileInfos[i].MaxTXID < fileInfos[j].MaxTXID
 	})
 
 	return &ltxFileIterator{files: fileInfos, index: -1}, nil
@@ -471,7 +495,15 @@ func (c *ReplicaClient) DeleteAll(ctx context.Context) error {
 		}
 	}
 
+	prefix := c.pathPrefix()
+	if prefix == "" {
+		prefix = litestream.LTXDir("") + "/"
+	}
+
 	for _, objInfo := range objectList {
+		if !strings.HasPrefix(objInfo.Name, prefix) {
+			continue
+		}
 		if err := c.objectStore.Delete(ctx, objInfo.Name); err != nil {
 			if !isNotFoundError(err) {
 				return fmt.Errorf("failed to delete object %s: %w", objInfo.Name, err)

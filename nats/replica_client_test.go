@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -350,4 +351,136 @@ func TestReplicaClientDefaults(t *testing.T) {
 	if client.Timeout != 10*time.Second {
 		t.Errorf("Expected Timeout=10s, got %v", client.Timeout)
 	}
+}
+
+type mockObjectStore struct {
+	jetstream.ObjectStore
+	objects []*jetstream.ObjectInfo
+	deleted []string
+}
+
+func (m *mockObjectStore) List(ctx context.Context, opts ...jetstream.ListObjectsOpt) ([]*jetstream.ObjectInfo, error) {
+	return m.objects, nil
+}
+
+func (m *mockObjectStore) Delete(ctx context.Context, name string) error {
+	m.deleted = append(m.deleted, name)
+	return nil
+}
+
+func TestReplicaClient_DeleteAll_ScopedToPath(t *testing.T) {
+	t.Run("ConfiguredPath", func(t *testing.T) {
+		store := &mockObjectStore{
+			objects: []*jetstream.ObjectInfo{
+				{ObjectMeta: jetstream.ObjectMeta{Name: "db1/ltx/0/0000000000000001-0000000000000001.ltx"}},
+				{ObjectMeta: jetstream.ObjectMeta{Name: "db2/ltx/0/0000000000000001-0000000000000001.ltx"}},
+				{ObjectMeta: jetstream.ObjectMeta{Name: "db10/ltx/0/0000000000000001-0000000000000001.ltx"}},
+				{ObjectMeta: jetstream.ObjectMeta{Name: "unrelated.txt"}},
+			},
+		}
+		client := NewReplicaClient()
+		client.Path = "db1/"
+		client.objectStore = store
+
+		if err := client.DeleteAll(t.Context()); err != nil {
+			t.Fatalf("DeleteAll: %v", err)
+		}
+		want := []string{"db1/ltx/0/0000000000000001-0000000000000001.ltx"}
+		if !slices.Equal(store.deleted, want) {
+			t.Fatalf("deleted=%v, want %v", store.deleted, want)
+		}
+	})
+
+	t.Run("EmptyPath", func(t *testing.T) {
+		store := &mockObjectStore{
+			objects: []*jetstream.ObjectInfo{
+				{ObjectMeta: jetstream.ObjectMeta{Name: "ltx/0/0000000000000001-0000000000000001.ltx"}},
+				{ObjectMeta: jetstream.ObjectMeta{Name: "unrelated/keep.txt"}},
+			},
+		}
+		client := NewReplicaClient()
+		client.Path = ""
+		client.objectStore = store
+
+		if err := client.DeleteAll(t.Context()); err != nil {
+			t.Fatalf("DeleteAll: %v", err)
+		}
+		want := []string{"ltx/0/0000000000000001-0000000000000001.ltx"}
+		if !slices.Equal(store.deleted, want) {
+			t.Fatalf("deleted=%v, want %v", store.deleted, want)
+		}
+	})
+}
+
+func TestReplicaClient_LTXFiles_PathNormalizationAndSorting(t *testing.T) {
+	store := &mockObjectStore{
+		objects: []*jetstream.ObjectInfo{
+			{ObjectMeta: jetstream.ObjectMeta{Name: "db1/ltx/0/0000000000000001-0000000000000005.ltx"}, Size: 50},
+			{ObjectMeta: jetstream.ObjectMeta{Name: "db1/ltx/0/0000000000000001-0000000000000002.ltx"}, Size: 20},
+			{ObjectMeta: jetstream.ObjectMeta{Name: "db1/ltx/0/0000000000000003-0000000000000003.ltx/extra"}, Size: 30},
+			{ObjectMeta: jetstream.ObjectMeta{Name: "db2/ltx/0/0000000000000004-0000000000000004.ltx"}, Size: 40},
+		},
+	}
+	client := NewReplicaClient()
+	client.Path = "db1/"
+	client.objectStore = store
+
+	itr, err := client.LTXFiles(t.Context(), 0, 0, false)
+	if err != nil {
+		t.Fatalf("LTXFiles: %v", err)
+	}
+	defer itr.Close()
+
+	infos, err := ltx.SliceFileIterator(itr)
+	if err != nil {
+		t.Fatalf("SliceFileIterator: %v", err)
+	}
+	if len(infos) != 2 {
+		t.Fatalf("len(infos)=%d, want 2: %+v", len(infos), infos)
+	}
+	if infos[0].MinTXID != 1 || infos[0].MaxTXID != 2 || infos[1].MinTXID != 1 || infos[1].MaxTXID != 5 {
+		t.Fatalf("unexpected order: [(%d,%d), (%d,%d)], want [(1,2), (1,5)]",
+			infos[0].MinTXID, infos[0].MaxTXID, infos[1].MinTXID, infos[1].MaxTXID)
+	}
+}
+
+func TestReplicaClient_parseLTXPath_EdgeCases(t *testing.T) {
+	t.Run("TrailingSlashPath", func(t *testing.T) {
+		c := NewReplicaClient()
+		c.Path = "db1/"
+		lvl, minTX, maxTX, err := c.parseLTXPath("db1/ltx/0/0000000000000001-0000000000000002.ltx")
+		if err != nil {
+			t.Fatalf("parseLTXPath unexpected error: %v", err)
+		}
+		if lvl != 0 || minTX != 1 || maxTX != 2 {
+			t.Fatalf("got (%d, %d, %d), want (0, 1, 2)", lvl, minTX, maxTX)
+		}
+	})
+
+	t.Run("RootSlashPath", func(t *testing.T) {
+		c := NewReplicaClient()
+		c.Path = "/"
+		lvl, minTX, maxTX, err := c.parseLTXPath("/ltx/1/0000000000000003-0000000000000004.ltx")
+		if err != nil {
+			t.Fatalf("parseLTXPath unexpected error: %v", err)
+		}
+		if lvl != 1 || minTX != 3 || maxTX != 4 {
+			t.Fatalf("got (%d, %d, %d), want (1, 3, 4)", lvl, minTX, maxTX)
+		}
+	})
+
+	t.Run("RejectsExtraPathSegments", func(t *testing.T) {
+		c := NewReplicaClient()
+		if _, _, _, err := c.parseLTXPath("ltx/0/0000000000000001-0000000000000001.ltx/extra"); err == nil {
+			t.Fatal("expected error for extra path segment")
+		}
+	})
+
+	t.Run("RejectsMismatchedPrefix", func(t *testing.T) {
+		c := NewReplicaClient()
+		c.Path = "db1"
+		if _, _, _, err := c.parseLTXPath("ltx/0/0000000000000001-0000000000000001.ltx"); err == nil {
+			t.Fatal("expected error for path missing configured prefix")
+		}
+	})
 }
