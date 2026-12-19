@@ -174,19 +174,42 @@ func (dm *DirectoryMonitor) addDirectoryWatch(path string) error {
 	return nil
 }
 
-func (dm *DirectoryMonitor) removeDirectoryWatch(path string) {
-	abspath := filepath.Clean(path)
+func dirPrefix(dir string) string {
+	cleaned := filepath.Clean(dir)
+	if strings.HasSuffix(cleaned, string(os.PathSeparator)) {
+		return cleaned
+	}
+	return cleaned + string(os.PathSeparator)
+}
+
+func (dm *DirectoryMonitor) removeDirectoryWatchesUnder(dir string) {
+	abspath := filepath.Clean(dir)
+	prefix := dirPrefix(abspath)
 
 	dm.mu.Lock()
-	defer dm.mu.Unlock()
-
-	if _, ok := dm.watchedDirs[abspath]; !ok {
-		return
+	var toRemove []string
+	for watched := range dm.watchedDirs {
+		if watched == abspath || strings.HasPrefix(watched, prefix) {
+			delete(dm.watchedDirs, watched)
+			toRemove = append(toRemove, watched)
+		}
 	}
-	delete(dm.watchedDirs, abspath)
+	dm.mu.Unlock()
 
-	if err := dm.watcher.Remove(abspath); err != nil {
-		dm.logger.Debug("remove directory watch", "path", abspath, "error", err)
+	for _, watched := range toRemove {
+		if err := dm.watcher.Remove(watched); err != nil {
+			dm.logger.Debug("remove directory watch", "path", watched, "error", err)
+		}
+	}
+}
+
+func (dm *DirectoryMonitor) clearPendingEventsUnder(dir string) {
+	abspath := filepath.Clean(dir)
+	prefix := dirPrefix(abspath)
+	for pending := range dm.pendingEvents {
+		if pending == abspath || strings.HasPrefix(pending, prefix) {
+			delete(dm.pendingEvents, pending)
+		}
 	}
 }
 
@@ -205,9 +228,9 @@ func (dm *DirectoryMonitor) handleEvent(event fsnotify.Event) bool {
 	info, statErr := os.Stat(path)
 	isDir := statErr == nil && info.IsDir()
 
-	// Early pattern check for create/write only. Rename must pass through
-	// to removal handling below, since the old path may be a tracked DB.
-	if !isDir && event.Op&(fsnotify.Create|fsnotify.Write) != 0 {
+	// Early pattern check for create/write only. Remove/rename must pass through
+	// to removal handling below, since the old path may be a tracked DB or watched dir.
+	if !isDir && event.Op&(fsnotify.Remove|fsnotify.Rename) == 0 && event.Op&(fsnotify.Create|fsnotify.Write) != 0 {
 		if !dm.matchesPattern(path) {
 			return false
 		}
@@ -217,17 +240,21 @@ func (dm *DirectoryMonitor) handleEvent(event fsnotify.Event) bool {
 	_, wasWatchedDir := dm.watchedDirs[path]
 	dm.mu.Unlock()
 
-	if isDir && event.Op&(fsnotify.Create|fsnotify.Rename) != 0 {
-		if dm.recursive {
+	// An existing directory that was created or renamed into place should be
+	// watched and scanned without falling through to removal handling.
+	if isDir && event.Op&fsnotify.Remove == 0 {
+		if event.Op&(fsnotify.Create|fsnotify.Rename) != 0 && dm.recursive {
 			if err := dm.addDirectoryWatch(path); err != nil {
 				dm.logger.Error("add directory watch", "path", path, "error", err)
 			}
 			dm.scanDirectory(path)
 		}
+		return false
 	}
 
 	if (isDir || wasWatchedDir) && event.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
-		dm.removeDirectoryWatch(path)
+		dm.removeDirectoryWatchesUnder(path)
+		dm.clearPendingEventsUnder(path)
 		dm.removeDatabasesUnder(path)
 		return false
 	}
@@ -242,11 +269,16 @@ func (dm *DirectoryMonitor) handleEvent(event fsnotify.Event) bool {
 	}
 
 	if event.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
+		delete(dm.pendingEvents, path)
 		dm.removeDatabase(path)
+		if statErr == nil && event.Op&fsnotify.Remove == 0 && dm.matchesPattern(path) {
+			dm.pendingEvents[path] |= event.Op
+			return true
+		}
 		return false
 	}
 
-	if event.Op&(fsnotify.Create|fsnotify.Write|fsnotify.Rename) != 0 {
+	if event.Op&(fsnotify.Create|fsnotify.Write) != 0 {
 		dm.pendingEvents[path] |= event.Op
 		return true
 	}
@@ -342,13 +374,14 @@ func (dm *DirectoryMonitor) removeDatabase(path string) {
 }
 
 func (dm *DirectoryMonitor) removeDatabasesUnder(dir string) {
-	prefix := dir + string(os.PathSeparator)
+	abspath := filepath.Clean(dir)
+	prefix := dirPrefix(abspath)
 
 	dm.mu.Lock()
 	var toClose []*litestream.DB
 	var toClosePaths []string
 	for path, db := range dm.dbs {
-		if path == dir || strings.HasPrefix(path, prefix) {
+		if path == abspath || strings.HasPrefix(path, prefix) {
 			toClose = append(toClose, db)
 			toClosePaths = append(toClosePaths, path)
 		}
