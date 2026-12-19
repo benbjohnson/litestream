@@ -159,11 +159,41 @@ func (c *ReplicaClient) getConn(ctx context.Context) (*replicaConn, error) {
 		config.Auth = append(config.Auth, ssh.PublicKeys(signer))
 	}
 
-	// Connect via SSH.
-	sshClient, err := ssh.Dial("tcp", c.sshAddr(), config)
+	// Connect via SSH, honoring both ctx and DialTimeout during dial,
+	// SSH handshake, and SFTP subsystem setup.
+	dialCtx := ctx
+	if c.DialTimeout > 0 {
+		var cancel context.CancelFunc
+		dialCtx, cancel = context.WithTimeout(ctx, c.DialTimeout)
+		defer cancel()
+	}
+
+	addr := c.sshAddr()
+	var dialer net.Dialer
+	netConn, err := dialer.DialContext(dialCtx, "tcp", addr)
 	if err != nil {
 		return nil, err
 	}
+
+	// Abort the in-progress handshake if dialCtx is canceled or expires.
+	// Unregister before caching c.conn so later cancellation of the caller's
+	// ctx does not tear down the shared connection.
+	stopAbort := context.AfterFunc(dialCtx, func() {
+		_ = netConn.Close()
+	})
+	abortErr := func(err error) error {
+		if !stopAbort() && dialCtx.Err() != nil {
+			return dialCtx.Err()
+		}
+		return err
+	}
+
+	sshConn, chans, reqs, err := ssh.NewClientConn(netConn, addr, config)
+	if err != nil {
+		_ = netConn.Close()
+		return nil, abortErr(err)
+	}
+	sshClient := ssh.NewClient(sshConn, chans, reqs)
 
 	// Wrap connection with an SFTP client.
 	// Configure options based on client settings
@@ -174,8 +204,14 @@ func (c *ReplicaClient) getConn(ctx context.Context) (*replicaConn, error) {
 
 	sftpClient, err := sftp.NewClient(sshClient, opts...)
 	if err != nil {
-		sshClient.Close()
-		return nil, err
+		_ = sshClient.Close()
+		return nil, abortErr(err)
+	}
+
+	if !stopAbort() {
+		_ = sftpClient.Close()
+		_ = sshClient.Close()
+		return nil, dialCtx.Err()
 	}
 
 	c.conn = &replicaConn{sftp: sftpClient, ssh: sshClient}
