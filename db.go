@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -33,6 +34,7 @@ import (
 // Default DB settings.
 const (
 	DefaultMonitorInterval      = 1 * time.Second
+	DefaultFullVerifyInterval   = 1 * time.Minute
 	DefaultCheckpointInterval   = 1 * time.Minute
 	DefaultBusyTimeout          = 1 * time.Second
 	DefaultMinCheckpointPageN   = 1000
@@ -86,12 +88,15 @@ type DB struct {
 	maintenanceMu sync.Mutex
 	opened        bool // true if Open() was called and Close() not yet called
 	syncState     syncState
+	idle          walIdleState
 	syncDiag      diagState
 
 	lastLTXPage                *verifiedLTXPage
 	replicaInitialized         bool
 	startupVerified            bool
+	idleCacheGen               atomic.Uint64
 	afterPassiveBarrierRelease func()
+	onWALIndexMaxFrame         func()
 
 	// last file info for each level
 	maxLTXFileInfos struct {
@@ -130,8 +135,10 @@ type DB struct {
 	totalWALBytesCounter        prometheus.Counter
 	txIDGauge                   prometheus.Gauge
 	syncNCounter                prometheus.Counter
+	syncSkippedCounter          prometheus.Counter
 	syncErrorNCounter           prometheus.Counter
 	syncSecondsCounter          prometheus.Counter
+	dbIdleGauge                 prometheus.Gauge
 	diskFullGauge               prometheus.Gauge
 	localLTXFilesGauge          prometheus.Gauge
 	localLTXBytesGauge          prometheus.Gauge
@@ -169,6 +176,11 @@ type DB struct {
 
 	// Frequency at which to perform db sync.
 	MonitorInterval time.Duration
+
+	// Maximum duration between full WAL/LTX verifications while the
+	// background monitor is in the idle fast-path. Zero disables the
+	// idle fast-path. Default: 1 minute.
+	FullVerifyInterval time.Duration
 
 	// Maximum WAL bytes to process in a single sync executor run.
 	// The limit is checked at commit boundaries so a single transaction
@@ -242,6 +254,24 @@ func (enc *verifyingLTXEncoder) EncodePage(hdr ltx.PageHeader, data []byte) erro
 	return nil
 }
 
+// walIdleState caches the verified WAL end position from a published or
+// verified LTX file so background monitor ticks can skip full verification
+// while the WAL file size and header salts remain unchanged.
+type walIdleState struct {
+	valid            bool
+	gen              uint64
+	pos              ltx.Pos
+	physicalSize     int64
+	walOffset        int64
+	salt1            uint32
+	salt2            uint32
+	lastFullVerifyAt time.Time
+}
+
+func (s *walIdleState) clear() {
+	*s = walIdleState{}
+}
+
 // syncState holds mutable sync-tracking fields extracted from DB.
 // These fields are threaded through sync/checkpoint methods via pointer.
 type syncState struct {
@@ -268,6 +298,8 @@ type syncState struct {
 type syncExecutor struct {
 	writeTx             *sql.Tx
 	state               syncState
+	idle                walIdleState
+	idleCacheGen        uint64
 	pos                 ltx.Pos
 	posChanged          bool
 	l0FileInfo          *ltx.FileInfo
@@ -364,6 +396,7 @@ func NewDB(path string) *DB {
 		TruncatePageN:        DefaultTruncatePageN,
 		CheckpointInterval:   DefaultCheckpointInterval,
 		MonitorInterval:      DefaultMonitorInterval,
+		FullVerifyInterval:   DefaultFullVerifyInterval,
 		MaxSyncWALBytes:      DefaultMaxSyncWALBytes,
 		BusyTimeout:          DefaultBusyTimeout,
 		L0Retention:          DefaultL0Retention,
@@ -421,8 +454,10 @@ func (db *DB) initMetrics() {
 	db.totalWALBytesCounter = totalWALBytesCounterVec.WithLabelValues(db.path)
 	db.txIDGauge = txIDIndexGaugeVec.WithLabelValues(db.path)
 	db.syncNCounter = syncNCounterVec.WithLabelValues(db.path)
+	db.syncSkippedCounter = syncSkippedCounterVec.WithLabelValues(db.path)
 	db.syncErrorNCounter = syncErrorNCounterVec.WithLabelValues(db.path)
 	db.syncSecondsCounter = syncSecondsCounterVec.WithLabelValues(db.path)
+	db.dbIdleGauge = dbIdleGaugeVec.WithLabelValues(db.path)
 	db.diskFullGauge = diskFullGaugeVec.WithLabelValues(db.path)
 	db.localLTXFilesGauge = localLTXFilesGaugeVec.WithLabelValues(db.path)
 	db.localLTXBytesGauge = localLTXBytesGaugeVec.WithLabelValues(db.path)
@@ -461,8 +496,10 @@ func (db *DB) deleteMetrics() {
 	totalWALBytesCounterVec.DeletePartialMatch(labels)
 	txIDIndexGaugeVec.DeletePartialMatch(labels)
 	syncNCounterVec.DeletePartialMatch(labels)
+	syncSkippedCounterVec.DeletePartialMatch(labels)
 	syncErrorNCounterVec.DeletePartialMatch(labels)
 	syncSecondsCounterVec.DeletePartialMatch(labels)
+	dbIdleGaugeVec.DeletePartialMatch(labels)
 	diskFullGaugeVec.DeletePartialMatch(labels)
 	compactionVerifyErrorCounterVec.DeletePartialMatch(labels)
 	checkpointNCounterVec.DeletePartialMatch(labels)
@@ -655,12 +692,26 @@ func (db *DB) ResetLocalState(ctx context.Context) error {
 		"meta_path", db.metaPath,
 		"ltx_dir", db.LTXDir())
 
+	// Invalidate the idle fast-path cache before removal begins and again on
+	// every exit so a partial RemoveAll failure or a concurrent executor cannot
+	// leave or republish pre-reset idle state. Keep db.pos and maxLTXFileInfos
+	// intact until RemoveAll succeeds so a partial reset surfaces the missing
+	// L0 anchor error instead of silently reusing TXID 1.
+	invalidateIdleState := func() {
+		db.invalidateIdleCache()
+		db.mu.Lock()
+		db.idle.clear()
+		db.mu.Unlock()
+	}
+	invalidateIdleState()
+	defer invalidateIdleState()
+
 	// Remove all LTX files
 	if err := os.RemoveAll(db.LTXDir()); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove ltx directory: %w", err)
 	}
 
-	// Clear cached LTX file info
+	// Clear cached LTX file info and position only after removal succeeds.
 	db.maxLTXFileInfos.Lock()
 	db.maxLTXFileInfos.m = make(map[int]*ltx.FileInfo)
 	db.maxLTXFileInfos.Unlock()
@@ -981,6 +1032,11 @@ func (db *DB) invalidatePosCache() {
 	db.pos.Lock()
 	db.pos.value = nil
 	db.pos.Unlock()
+	db.invalidateIdleCache()
+}
+
+func (db *DB) invalidateIdleCache() {
+	db.idleCacheGen.Add(1)
 }
 
 // Notify returns a channel that closes when the shadow WAL changes.
@@ -1119,6 +1175,8 @@ func (db *DB) Open() (err error) {
 	// Recreate context for fresh start (handles reopen after close)
 	db.ctx, db.cancel = context.WithCancel(context.Background())
 	db.syncState.walContinuityVerified = false
+	db.idle.clear()
+	db.invalidateIdleCache()
 	db.mu.Unlock()
 
 	// Close deletes the per-database series, so recreate them.
@@ -1228,6 +1286,8 @@ func (db *DB) Close(ctx context.Context) (err error) {
 	db.replicaInitialized = false
 	db.startupVerified = false
 	db.syncState = syncState{}
+	db.idle.clear()
+	db.invalidateIdleCache()
 	db.rtx = nil
 	db.mu.Unlock()
 
@@ -1259,7 +1319,7 @@ type dbShutdownSyncer struct {
 }
 
 func (s dbShutdownSyncer) Sync(ctx context.Context) error {
-	_, err := s.db.syncLocked(ctx, 0, false)
+	_, err := s.db.syncLocked(ctx, 0, false, false)
 	return err
 }
 
@@ -1759,12 +1819,20 @@ func (db *DB) releaseReadLock() error {
 
 // Sync copies pending data from the WAL to the shadow WAL.
 func (db *DB) Sync(ctx context.Context) error {
-	for {
+	return db.syncLoop(ctx, false)
+}
+
+func (db *DB) syncMonitor(ctx context.Context) error {
+	return db.syncLoop(ctx, true)
+}
+
+func (db *DB) syncLoop(ctx context.Context, allowIdleFastPath bool) error {
+	for i := 0; ; i++ {
 		if err := ctx.Err(); err != nil {
 			return context.Cause(ctx)
 		}
 
-		result, err := db.syncOnce(ctx, db.MaxSyncWALBytes)
+		result, err := db.syncOnceWithIdle(ctx, db.MaxSyncWALBytes, allowIdleFastPath && i == 0)
 		if err != nil {
 			return err
 		} else if !result.synced || !result.limited || result.syncedToWALEnd {
@@ -1774,12 +1842,16 @@ func (db *DB) Sync(ctx context.Context) error {
 }
 
 func (db *DB) syncOnce(ctx context.Context, maxSyncWALBytes int64) (syncResult, error) {
+	return db.syncOnceWithIdle(ctx, maxSyncWALBytes, false)
+}
+
+func (db *DB) syncOnceWithIdle(ctx context.Context, maxSyncWALBytes int64, allowIdleFastPath bool) (syncResult, error) {
 	result, err := func() (syncResult, error) {
 		if err := db.lockExec(ctx); err != nil {
 			return syncResult{}, err
 		}
 		defer db.execSem.Release(1)
-		return db.syncLocked(ctx, maxSyncWALBytes, true)
+		return db.syncLocked(ctx, maxSyncWALBytes, true, allowIdleFastPath)
 	}()
 	if err == nil && !result.limited {
 		db.maybeUpdateLocalLTXMetrics(result.synced)
@@ -1808,7 +1880,65 @@ func addDurationToCounter(counter prometheus.Counter, d time.Duration) {
 	}
 }
 
-func (db *DB) syncLocked(ctx context.Context, maxSyncWALBytes int64, checkpoint bool) (result syncResult, err error) {
+func readWALSizeAndSalts(path string) (size int64, salt1, salt2 uint32, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	defer func() { _ = f.Close() }()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	if fi.Size() < WALHeaderSize {
+		return 0, 0, 0, io.ErrUnexpectedEOF
+	}
+
+	var hdr [WALHeaderSize]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		return 0, 0, 0, err
+	}
+	return fi.Size(), binary.BigEndian.Uint32(hdr[16:20]), binary.BigEndian.Uint32(hdr[20:24]), nil
+}
+
+func (db *DB) canSkipIdleSync(exec *syncExecutor) bool {
+	if db.FullVerifyInterval <= 0 {
+		return false
+	}
+
+	db.mu.RLock()
+	startupVerified := db.startupVerified
+	db.mu.RUnlock()
+	if !startupVerified {
+		return false
+	}
+
+	idle := exec.idle
+	if !idle.valid ||
+		idle.gen != db.idleCacheGen.Load() ||
+		exec.pos.TXID == 0 ||
+		idle.pos != exec.pos ||
+		!exec.state.walContinuityVerified ||
+		!exec.state.syncedToWALEnd ||
+		idle.walOffset < WALHeaderSize ||
+		idle.physicalSize != idle.walOffset ||
+		idle.walOffset != exec.state.lastSyncedWALOffset ||
+		idle.lastFullVerifyAt.IsZero() ||
+		time.Since(idle.lastFullVerifyAt) >= db.FullVerifyInterval {
+		exec.idle.clear()
+		return false
+	}
+
+	size, salt1, salt2, err := readWALSizeAndSalts(db.WALPath())
+	if err != nil || size != idle.physicalSize || size != idle.walOffset || salt1 != idle.salt1 || salt2 != idle.salt2 {
+		exec.idle.clear()
+		return false
+	}
+	return true
+}
+
+func (db *DB) syncLocked(ctx context.Context, maxSyncWALBytes int64, checkpoint bool, allowIdleFastPath bool) (result syncResult, err error) {
 	db.beginSyncDiag(diagOpSync)
 	defer func() { db.finishSyncDiag(err) }()
 
@@ -1829,12 +1959,19 @@ func (db *DB) syncLocked(ctx context.Context, maxSyncWALBytes int64, checkpoint 
 
 	exec, err := db.newSyncExecutor(ctx)
 	if err != nil {
+		db.invalidateIdleCache()
+		db.dbIdleGauge.Set(0)
 		return result, err
 	} else if exec == nil {
+		db.dbIdleGauge.Set(0)
 		db.Logger.Debug("sync: no database found")
 		return result, nil
 	}
 	defer func() {
+		if err != nil {
+			exec.idle.clear()
+			db.dbIdleGauge.Set(0)
+		}
 		db.applySyncExecutor(exec, true)
 		if err == nil {
 			db.mu.Lock()
@@ -1842,6 +1979,37 @@ func (db *DB) syncLocked(ctx context.Context, maxSyncWALBytes int64, checkpoint 
 			db.mu.Unlock()
 		}
 	}()
+
+	if allowIdleFastPath && db.canSkipIdleSync(exec) {
+		db.syncSkippedCounter.Inc()
+		db.Logger.Log(ctx, internal.LevelTrace, "sync: skip", "reason", "wal unchanged")
+
+		origWALSize := exec.state.lastSyncedWALOffset
+		if checkpoint {
+			db.setSyncDiagPhase(diagPhaseCheckpointIfNeeded, func(s *diagState) {
+				s.txID = exec.pos.TXID
+				s.lastSyncedWALOffset = exec.state.lastSyncedWALOffset
+			})
+			if err := db.checkpointIfNeeded(ctx, exec, origWALSize, origWALSize); err != nil {
+				return result, fmt.Errorf("checkpoint: %w", err)
+			}
+		}
+
+		result.synced = exec.synced
+		result.syncedToWALEnd = exec.state.syncedToWALEnd
+		if exec.synced {
+			db.dbIdleGauge.Set(0)
+			db.txIDGauge.Set(float64(exec.pos.TXID))
+			if fi, err := os.Stat(db.path); err == nil {
+				db.dbSizeGauge.Set(float64(fi.Size()))
+			}
+			db.walSizeGauge.Set(float64(exec.state.lastSyncedWALOffset))
+		} else {
+			db.dbIdleGauge.Set(1)
+		}
+		return result, nil
+	}
+	db.dbIdleGauge.Set(0)
 
 	// Ensure WAL has at least one frame in it.
 	db.setSyncDiagPhase(diagPhaseEnsureWAL, func(s *diagState) {
@@ -2403,6 +2571,9 @@ func (db *DB) verifyWithExecutor(ctx context.Context, exec *syncExecutor, proof 
 }
 
 func (db *DB) walIndexMaxFrame(ctx context.Context, salt1, salt2 uint32) (int, error) {
+	if db.onWALIndexMaxFrame != nil {
+		db.onWALIndexMaxFrame()
+	}
 	const maxAttempts = 10
 	var err error
 	for attempt := range maxAttempts {
@@ -2501,6 +2672,7 @@ type syncResult struct {
 	synced         bool
 	limited        bool
 	syncedToWALEnd bool
+	idle           walIdleState
 	pos            *ltx.Pos
 	l0FileInfo     *ltx.FileInfo
 }
@@ -2539,9 +2711,17 @@ func (db *DB) newSyncExecutor(ctx context.Context) (*syncExecutor, error) {
 		return nil, fmt.Errorf("pos: %w", err)
 	}
 
+	idleCacheGen := db.idleCacheGen.Load()
+	idle := db.idle
+	if !idle.valid || idle.gen != idleCacheGen || idle.pos != pos {
+		idle.clear()
+	}
+
 	return &syncExecutor{
-		state: db.syncState,
-		pos:   pos,
+		state:        db.syncState,
+		idle:         idle,
+		idleCacheGen: idleCacheGen,
+		pos:          pos,
 	}, nil
 }
 
@@ -2565,7 +2745,13 @@ func (db *DB) applySyncExecutor(exec *syncExecutor, notify bool) {
 	}
 
 	db.mu.Lock()
+	if db.idleCacheGen.Load() != exec.idleCacheGen {
+		exec.idle.clear()
+	} else if exec.idle.valid && (exec.idle.gen != exec.idleCacheGen || exec.idle.pos != exec.pos) {
+		exec.idle.clear()
+	}
 	db.syncState = exec.state
+	db.idle = exec.idle
 	if notify && exec.synced {
 		close(db.notify)
 		db.notify = make(chan struct{})
@@ -2579,6 +2765,7 @@ func (exec *syncExecutor) applySyncResult(result syncResult) {
 	}
 	exec.state.lastSyncedWALOffset = result.newWALSize
 	exec.state.syncedToWALEnd = result.syncedToWALEnd
+	exec.idle = result.idle
 	if result.pos != nil {
 		exec.pos = *result.pos
 		exec.posChanged = true
@@ -2745,6 +2932,23 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 
 	// Exit if we have no new WAL pages and we aren't snapshotting.
 	if !info.snapshotting && sz == 0 {
+		if !info.resetWAL && !limited && exec.pos.TXID > 0 && exec.state.walContinuityVerified && info.offset >= WALHeaderSize {
+			if walSize, err := db.walFileSize(); err == nil && walSize == info.offset {
+				result.syncedToWALEnd = true
+				result.idle = walIdleState{
+					valid:            true,
+					gen:              exec.idleCacheGen,
+					pos:              exec.pos,
+					physicalSize:     walSize,
+					walOffset:        info.offset,
+					salt1:            info.salt1,
+					salt2:            info.salt2,
+					lastFullVerifyAt: time.Now(),
+				}
+			} else {
+				result.syncedToWALEnd = false
+			}
+		}
 		db.Logger.Log(ctx, internal.LevelTrace, "sync: skip", "reason", "no new wal pages")
 		return result, nil
 	}
@@ -2943,6 +3147,18 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 
 	if walSize, err := db.walFileSize(); err == nil {
 		result.syncedToWALEnd = finalOffset == walSize
+		if !limited && result.syncedToWALEnd && finalOffset >= WALHeaderSize {
+			result.idle = walIdleState{
+				valid:            true,
+				gen:              exec.idleCacheGen,
+				pos:              encPos,
+				physicalSize:     walSize,
+				walOffset:        finalOffset,
+				salt1:            rd.salt1,
+				salt2:            rd.salt2,
+				lastFullVerifyAt: time.Now(),
+			}
+		}
 	} else {
 		result.syncedToWALEnd = false
 	}
@@ -3077,11 +3293,19 @@ func (db *DB) Checkpoint(ctx context.Context, mode string) (err error) {
 
 	exec, err := db.newSyncExecutor(ctx)
 	if err != nil {
+		db.invalidateIdleCache()
+		db.dbIdleGauge.Set(0)
 		return err
 	} else if exec == nil {
 		return nil
 	}
-	defer db.applySyncExecutor(exec, true)
+	defer func() {
+		if err != nil {
+			exec.idle.clear()
+			db.dbIdleGauge.Set(0)
+		}
+		db.applySyncExecutor(exec, true)
+	}()
 
 	_, err = db.checkpointWithExecutor(ctx, mode, exec)
 	return err
@@ -3201,7 +3425,9 @@ func (db *DB) checkpointWithExecutor(ctx context.Context, mode string, exec *syn
 	}
 
 	// Execute checkpoint and immediately issue a write to the WAL to ensure
-	// a new page is written.
+	// a new page is written. Clear the idle cache before modifying WAL state;
+	// post-checkpoint sync will repopulate it only from a published LTX.
+	exec.idle.clear()
 	db.setSyncDiagPhase(diagPhaseCheckpointExec,
 		func(s *diagState) {
 			s.checkpointMode = mode
@@ -3967,7 +4193,7 @@ func (db *DB) monitor() {
 		// end so checkpointIfNeeded() runs. A single bounded chunk per
 		// tick would cap drain throughput and starve the TruncatePageN
 		// emergency checkpoint while behind, growing the WAL unbounded.
-		if err := db.Sync(db.ctx); err != nil && !isShutdownError(db.ctx, err) {
+		if err := db.syncMonitor(db.ctx); err != nil && !isShutdownError(db.ctx, err) {
 			consecutiveErrs++
 
 			// Exponential backoff: MonitorInterval -> 2x -> 4x -> ... -> max
@@ -4201,6 +4427,11 @@ var (
 		Help: "Number of sync operations performed",
 	}, []string{"db"})
 
+	syncSkippedCounterVec = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "litestream_sync_skipped_total",
+		Help: "Number of monitor sync operations skipped because the WAL was unchanged",
+	}, []string{"db"})
+
 	syncErrorNCounterVec = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "litestream_sync_error_count",
 		Help: "Number of sync errors that have occurred",
@@ -4209,6 +4440,11 @@ var (
 	syncSecondsCounterVec = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "litestream_sync_seconds",
 		Help: "Time spent syncing shadow WAL, in seconds",
+	}, []string{"db"})
+
+	dbIdleGaugeVec = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "litestream_db_idle",
+		Help: "Whether the database monitor is currently in the idle fast-path (1 = idle, 0 = active)",
 	}, []string{"db"})
 
 	diskFullGaugeVec = promauto.NewGaugeVec(prometheus.GaugeOpts{
