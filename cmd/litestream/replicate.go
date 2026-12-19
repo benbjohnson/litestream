@@ -525,6 +525,9 @@ func (c *ReplicateCommand) Run(ctx context.Context) (err error) {
 		if err != nil {
 			return fmt.Errorf("cannot parse exec command: %w", err)
 		}
+		if len(execArgs) == 0 {
+			return fmt.Errorf("cannot parse exec command: empty command")
+		}
 
 		c.cmd = exec.CommandContext(ctx, execArgs[0], execArgs[1:]...)
 		c.cmd.Env = os.Environ()
@@ -627,9 +630,11 @@ func (c *ReplicateCommand) restoreIfNeeded(ctx context.Context, dbConfig *DBConf
 	}
 
 	// Skip if database already exists
-	if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+	if _, err := os.Stat(dbPath); err == nil {
 		slog.Info("database exists, skipping restore", "path", dbPath)
 		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("cannot access database path: %w", err)
 	}
 
 	// Get replica config (handles both Replica and Replicas fields)
@@ -647,6 +652,11 @@ func (c *ReplicateCommand) restoreIfNeeded(ctx context.Context, dbConfig *DBConf
 	if err != nil {
 		return fmt.Errorf("cannot create replica for restore: %w", err)
 	}
+	defer func() {
+		if closeErr := closeReplicaClient(r.Client); closeErr != nil {
+			slog.Warn("close restore replica client", "path", dbPath, "error", closeErr)
+		}
+	}()
 
 	// Attempt restore
 	opt := litestream.NewRestoreOptions()

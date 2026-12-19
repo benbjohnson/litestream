@@ -408,3 +408,61 @@ func TestNewMetricsServer(t *testing.T) {
 		}
 	})
 }
+
+func TestReplicateCommand_Run_WhitespaceOnlyExec(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "db.sqlite")
+	createWALSQLiteDB(t, dbPath, "x")
+	replicaURL := "file://" + filepath.ToSlash(filepath.Join(dir, "replica"))
+
+	cmd := main.NewReplicateCommand()
+	if err := cmd.ParseFlags(t.Context(), []string{"-exec", "   ", dbPath, replicaURL}); err != nil {
+		t.Fatalf("ParseFlags() error = %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = cmd.Close(ctx)
+	})
+
+	err := cmd.Run(t.Context())
+	if err == nil {
+		t.Fatal("expected error for whitespace-only -exec command, got nil")
+	}
+	if !strings.Contains(err.Error(), "empty") {
+		t.Fatalf("expected empty exec command error, got: %v", err)
+	}
+}
+
+func TestReplicateCommand_Run_RestoreIfNotExistsSurfacesStatError(t *testing.T) {
+	dir := t.TempDir()
+	// Create a regular file where a parent directory is expected so os.Stat
+	// on dbPath fails with ENOTDIR rather than ErrNotExist.
+	blockingFile := filepath.Join(dir, "not-a-dir")
+	if err := os.WriteFile(blockingFile, []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(blockingFile, "app.db")
+	replicaURL := "file://" + filepath.ToSlash(filepath.Join(dir, "replica"))
+
+	cmd := main.NewReplicateCommand()
+	if err := cmd.ParseFlags(t.Context(), []string{"-restore-if-db-not-exists", dbPath, replicaURL}); err != nil {
+		t.Fatalf("ParseFlags() error = %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = cmd.Close(ctx)
+	})
+
+	err := cmd.Run(t.Context())
+	if err == nil {
+		t.Fatal("expected error when database path cannot be stat'd, got nil")
+	}
+	if !strings.Contains(err.Error(), "cannot access database path") {
+		t.Fatalf("expected stat error from restoreIfNeeded, got: %v", err)
+	}
+	if cmd.Store != nil {
+		t.Fatal("expected Store not to be initialized when restoreIfNeeded encounters a stat error")
+	}
+}
