@@ -62,7 +62,7 @@ func NewWALReaderWithOffset(ctx context.Context, rd io.ReaderAt, offset int64, s
 	r.salt1, r.salt2 = salt1, salt2
 
 	// Ensure offset is positioned on a frame start.
-	frameSize := int64(r.pageSize + WALFrameHeaderSize)
+	frameSize := int64(r.pageSize) + WALFrameHeaderSize
 	if (offset-WALHeaderSize)%frameSize != 0 {
 		return nil, fmt.Errorf("unaligned wal offset %d for page size %d", offset, r.pageSize)
 	}
@@ -112,9 +112,7 @@ func (r *WALReader) Offset() int64 {
 func (r *WALReader) readHeader() error {
 	// If we have a partial WAL, then mark WAL as done.
 	hdr := make([]byte, WALHeaderSize)
-	if n, err := r.r.ReadAt(hdr, 0); n < len(hdr) {
-		return io.EOF
-	} else if err != nil {
+	if err := readFullAt(r.r, hdr, 0); err != nil {
 		return err
 	}
 
@@ -141,7 +139,11 @@ func (r *WALReader) readHeader() error {
 		return fmt.Errorf("unsupported wal version: %d", version)
 	}
 
-	r.pageSize = binary.BigEndian.Uint32(hdr[8:])
+	pageSize := binary.BigEndian.Uint32(hdr[8:])
+	if !isValidWALPageSize(pageSize) {
+		return fmt.Errorf("invalid wal page size: %d", pageSize)
+	}
+	r.pageSize = pageSize
 	r.seq = binary.BigEndian.Uint32(hdr[12:])
 	r.salt1 = binary.BigEndian.Uint32(hdr[16:])
 	r.salt2 = binary.BigEndian.Uint32(hdr[20:])
@@ -168,24 +170,20 @@ func (r *WALReader) readFrame(ctx context.Context, data []byte, verifyChecksum b
 		return 0, 0, fmt.Errorf("WALReader.ReadFrame(): buffer size (%d) must match page size (%d)", len(data), r.pageSize)
 	}
 
-	frameSize := r.pageSize + WALFrameHeaderSize
-	offset := WALHeaderSize + (int64(r.frameN) * int64(frameSize))
-	if r.end > 0 && offset+int64(frameSize) > r.end {
+	frameSize := int64(r.pageSize) + WALFrameHeaderSize
+	offset := WALHeaderSize + (int64(r.frameN) * frameSize)
+	if r.end > 0 && offset+frameSize > r.end {
 		return 0, 0, io.EOF
 	}
 
 	// Read WAL frame header.
 	hdr := make([]byte, WALFrameHeaderSize)
-	if n, err := r.r.ReadAt(hdr, offset); n != len(hdr) {
-		return 0, 0, io.EOF
-	} else if err != nil {
+	if err := readFullAt(r.r, hdr, offset); err != nil {
 		return 0, 0, err
 	}
 
 	// Read WAL page data.
-	if n, err := r.r.ReadAt(data, offset+WALFrameHeaderSize); n != len(data) {
-		return 0, 0, io.EOF
-	} else if err != nil {
+	if err := readFullAt(r.r, data, offset+WALFrameHeaderSize); err != nil {
 		return 0, 0, err
 	}
 
@@ -305,9 +303,13 @@ func (r *WALReader) pageMap(ctx context.Context, maxBytes, endOffset int64) (m m
 // FrameSaltsUntil returns a set of all unique frame salts in the WAL file.
 func (r *WALReader) FrameSaltsUntil(ctx context.Context, until [2]uint32) (map[[2]uint32]struct{}, error) {
 	m := make(map[[2]uint32]struct{})
-	for offset := int64(WALHeaderSize); ; offset += int64(WALFrameHeaderSize + r.pageSize) {
-		hdr := make([]byte, WALFrameHeaderSize)
-		if n, err := r.r.ReadAt(hdr, offset); n != len(hdr) {
+	hdr := make([]byte, WALFrameHeaderSize)
+	frameSize := int64(WALFrameHeaderSize) + int64(r.pageSize)
+	for offset := int64(WALHeaderSize); ; offset += frameSize {
+		if err := ctx.Err(); err != nil {
+			return nil, context.Cause(ctx)
+		}
+		if err := readFullAt(r.r, hdr, offset); errors.Is(err, io.EOF) {
 			break
 		} else if err != nil {
 			return nil, err
@@ -326,6 +328,26 @@ func (r *WALReader) FrameSaltsUntil(ctx context.Context, until [2]uint32) (map[[
 	}
 
 	return m, nil
+}
+
+// readFullAt reads len(p) bytes from r at off following the io.ReaderAt contract:
+// a full read accompanied by io.EOF succeeds, a short read with io.EOF or
+// io.ErrUnexpectedEOF maps to io.EOF, and non-EOF I/O errors are returned as-is.
+func readFullAt(r io.ReaderAt, p []byte, off int64) error {
+	n, err := r.ReadAt(p, off)
+	if n == len(p) && (err == nil || errors.Is(err, io.EOF)) {
+		return nil
+	}
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return io.EOF
+	}
+	return err
+}
+
+// isValidWALPageSize reports whether pageSize is a valid SQLite page size
+// (power of two in [512, 65536]).
+func isValidWALPageSize(pageSize uint32) bool {
+	return pageSize >= 512 && pageSize <= 65536 && pageSize&(pageSize-1) == 0
 }
 
 // WALChecksum computes a running SQLite WAL checksum over a byte slice.
