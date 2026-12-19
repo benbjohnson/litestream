@@ -148,3 +148,137 @@ func TestReplicaClient_OpenLTXFileWithoutContentLength(t *testing.T) {
 		t.Fatalf("read %q, want %q", got, body)
 	}
 }
+
+func TestReplicaClient_DeleteAll_EmptyAndTrailingSlashPath(t *testing.T) {
+	for _, tt := range []struct {
+		name           string
+		path           string
+		initialBlobs   []string
+		wantDeleted    []string
+		wantRemaining  []string
+		wantListPrefix string
+	}{
+		{
+			name: "EmptyPath",
+			path: "",
+			initialBlobs: []string{
+				litestream.LTXFilePath("", 0, 1, 1),
+				"unrelated/keep.txt",
+			},
+			wantDeleted:    []string{litestream.LTXFilePath("", 0, 1, 1)},
+			wantRemaining:  []string{"unrelated/keep.txt"},
+			wantListPrefix: "ltx/",
+		},
+		{
+			name: "TrailingSlashes",
+			path: "integration//",
+			initialBlobs: []string{
+				litestream.LTXFilePath("integration//", 0, 1, 1),
+				"other/keep.txt",
+			},
+			wantDeleted:    []string{litestream.LTXFilePath("integration//", 0, 1, 1)},
+			wantRemaining:  []string{"other/keep.txt"},
+			wantListPrefix: "integration/",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			blobs := slices.Clone(tt.initialBlobs)
+			var deleted []string
+			var gotPrefix string
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method {
+				case http.MethodGet:
+					gotPrefix = r.URL.Query().Get("prefix")
+					response := listBlobsResponse{
+						ServiceEndpoint: serverURL(r),
+						ContainerName:   "litestream-test",
+					}
+					for _, name := range blobs {
+						if strings.HasPrefix(name, gotPrefix) {
+							response.Blobs = append(response.Blobs, newListBlob(name))
+						}
+					}
+					w.Header().Set("Content-Type", "application/xml")
+					if err := xml.NewEncoder(w).Encode(response); err != nil {
+						t.Errorf("encode response: %v", err)
+					}
+				case http.MethodDelete:
+					blobName := strings.TrimPrefix(r.URL.Path, "/litestream-test/")
+					deleted = append(deleted, blobName)
+					blobs = slices.DeleteFunc(blobs, func(s string) bool { return s == blobName })
+					w.WriteHeader(http.StatusAccepted)
+				default:
+					http.Error(w, "unexpected method", http.StatusMethodNotAllowed)
+				}
+			}))
+			t.Cleanup(server.Close)
+
+			client, err := azblob.NewClientWithNoCredential(server.URL, nil)
+			if err != nil {
+				t.Fatalf("NewClientWithNoCredential: %v", err)
+			}
+			rc := NewReplicaClient()
+			rc.client = client
+			rc.Bucket = "litestream-test"
+			rc.Path = tt.path
+
+			if err := rc.DeleteAll(t.Context()); err != nil {
+				t.Fatalf("DeleteAll: %v", err)
+			}
+			if gotPrefix != tt.wantListPrefix {
+				t.Fatalf("list prefix=%q, want %q", gotPrefix, tt.wantListPrefix)
+			}
+			if !slices.Equal(deleted, tt.wantDeleted) {
+				t.Fatalf("deleted=%v, want %v", deleted, tt.wantDeleted)
+			}
+			if !slices.Equal(blobs, tt.wantRemaining) {
+				t.Fatalf("remaining=%v, want %v", blobs, tt.wantRemaining)
+			}
+		})
+	}
+}
+
+func TestReplicaClient_LTXFiles_SkipsNestedBlobsAndMissingProperties(t *testing.T) {
+	direct1 := litestream.LTXFilePath("integration", 0, 1, 1)
+	nested2 := litestream.LTXLevelDir("integration", 0) + "/nested/" + ltx.FormatFilename(2, 2)
+	direct3 := litestream.LTXFilePath("integration", 0, 3, 3)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		ts := time.Date(2026, time.August, 21, 12, 0, 0, 0, time.UTC).Format(http.TimeFormat)
+		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="utf-8"?>`+
+			`<EnumerationResults ServiceEndpoint="`+serverURL(r)+`" ContainerName="litestream-test"><Blobs>`+
+			`<Blob><Name>`+direct1+`</Name><Properties><Creation-Time>`+ts+`</Creation-Time><Content-Length>10</Content-Length></Properties></Blob>`+
+			`<Blob><Name>`+nested2+`</Name><Properties><Creation-Time>`+ts+`</Creation-Time><Content-Length>20</Content-Length></Properties></Blob>`+
+			`<Blob><Name>`+direct3+`</Name><Properties></Properties></Blob>`+
+			`</Blobs></EnumerationResults>`)
+	}))
+	t.Cleanup(server.Close)
+
+	client, err := azblob.NewClientWithNoCredential(server.URL, nil)
+	if err != nil {
+		t.Fatalf("NewClientWithNoCredential: %v", err)
+	}
+	rc := NewReplicaClient()
+	rc.client = client
+	rc.Bucket = "litestream-test"
+	rc.Path = "integration"
+
+	itr, err := rc.LTXFiles(t.Context(), 0, 0, false)
+	if err != nil {
+		t.Fatalf("LTXFiles: %v", err)
+	}
+	defer itr.Close()
+
+	var got []ltx.TXID
+	for itr.Next() {
+		got = append(got, itr.Item().MinTXID)
+	}
+	if err := itr.Err(); err != nil {
+		t.Fatalf("Err: %v", err)
+	}
+	if want := []ltx.TXID{1, 3}; !slices.Equal(got, want) {
+		t.Fatalf("MinTXIDs=%v, want %v", got, want)
+	}
+}

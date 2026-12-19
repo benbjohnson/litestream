@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path"
 	"strings"
 	"sync"
 	"time"
@@ -322,10 +321,12 @@ func (c *ReplicaClient) DeleteAll(ctx context.Context) error {
 		return err
 	}
 
-	// List all blobs with the configured path prefix
-	prefix := "/"
+	// List all blobs with the configured path prefix.
+	// When Path is empty, scope deletion to "ltx/" so root-level LTX files
+	// are deleted without removing unrelated blobs in the container.
+	prefix := litestream.LTXDir("") + "/"
 	if c.Path != "" {
-		prefix = strings.TrimSuffix(c.Path, "/") + "/"
+		prefix = strings.TrimRight(c.Path, "/") + "/"
 	}
 
 	pager := c.client.NewListBlobsFlatPager(c.Bucket, &azblob.ListBlobsFlatOptions{
@@ -342,6 +343,9 @@ func (c *ReplicaClient) DeleteAll(ctx context.Context) error {
 		}
 
 		for _, item := range resp.Segment.BlobItems {
+			if item == nil || item.Name == nil {
+				continue
+			}
 			internal.OperationTotalCounterVec.WithLabelValues(ReplicaClientType, "DELETE").Inc()
 
 			_, err := c.client.DeleteBlob(ctx, c.Bucket, *item.Name, nil)
@@ -362,6 +366,7 @@ type ltxFileIterator struct {
 	client *ReplicaClient
 	level  int
 	seek   ltx.TXID
+	prefix string
 
 	pager     *runtime.Pager[azblob.ListBlobsFlatResponse]
 	pageItems []*ltx.FileInfo
@@ -375,17 +380,18 @@ type ltxFileIterator struct {
 func newLTXFileIterator(ctx context.Context, client *ReplicaClient, level int, seek ltx.TXID) *ltxFileIterator {
 	ctx, cancel := context.WithCancel(ctx)
 
+	// Create paginator for listing blobs with level prefix
+	dir := litestream.LTXLevelDir(client.Path, level)
+	prefix := dir + "/"
+
 	itr := &ltxFileIterator{
 		ctx:    ctx,
 		cancel: cancel,
 		client: client,
 		level:  level,
 		seek:   seek,
+		prefix: prefix,
 	}
-
-	// Create paginator for listing blobs with level prefix
-	dir := litestream.LTXLevelDir(client.Path, level)
-	prefix := dir + "/"
 
 	itr.pager = client.client.NewListBlobsFlatPager(client.Bucket, &azblob.ListBlobsFlatOptions{
 		Prefix:  &prefix,
@@ -443,18 +449,36 @@ func (itr *ltxFileIterator) loadNextPage() bool {
 	itr.pageIndex = 0
 
 	for _, item := range resp.Segment.BlobItems {
-		key := path.Base(*item.Name)
-		minTXID, maxTXID, err := ltx.ParseFilename(key)
+		if item == nil || item.Name == nil {
+			continue
+		}
+		rel, ok := strings.CutPrefix(*item.Name, itr.prefix)
+		if !ok || strings.Contains(rel, "/") {
+			continue // Skip blobs outside the level directory or in nested subdirectories
+		}
+		minTXID, maxTXID, err := ltx.ParseFilename(rel)
 		if err != nil {
 			continue // Skip non-LTX files
 		}
 
+		var size int64
+		var createdAt time.Time
+		if item.Properties != nil {
+			if item.Properties.ContentLength != nil {
+				size = *item.Properties.ContentLength
+			}
+			if item.Properties.CreationTime != nil {
+				createdAt = item.Properties.CreationTime.UTC()
+			}
+		}
+
 		// Build file info
 		info := &ltx.FileInfo{
-			Level:   itr.level,
-			MinTXID: minTXID,
-			MaxTXID: maxTXID,
-			Size:    *item.Properties.ContentLength,
+			Level:     itr.level,
+			MinTXID:   minTXID,
+			MaxTXID:   maxTXID,
+			Size:      size,
+			CreatedAt: createdAt,
 		}
 
 		// Skip if below seek TXID
@@ -469,7 +493,6 @@ func (itr *ltxFileIterator) loadNextPage() bool {
 
 		// Always use accurate timestamp from metadata since it's zero-cost
 		// Azure includes metadata in LIST operations, so no extra API call needed
-		info.CreatedAt = item.Properties.CreationTime.UTC()
 		if item.Metadata != nil {
 			if ts, ok := item.Metadata[MetadataKeyTimestamp]; ok && ts != nil {
 				if parsed, err := time.Parse(time.RFC3339Nano, *ts); err == nil {
