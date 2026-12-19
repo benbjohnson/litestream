@@ -54,23 +54,28 @@ type ResumableReader struct {
 	// than Read: Compactor.Compact closes its source readers when it returns
 	// while its compaction goroutine may still be reading them. Once closed is
 	// set, Read must not reopen the stream or it would leak the new connection.
-	mu     sync.Mutex
-	rc     io.ReadCloser
-	cancel context.CancelFunc
-	closed bool
+	mu       sync.Mutex
+	rc       io.ReadCloser
+	cancel   context.CancelFunc
+	closed   bool
+	closedCh chan struct{}
 }
 
 // NewResumableReader creates a ResumableReader. Primarily exposed for testing.
 func NewResumableReader(ctx context.Context, client LTXFileOpener, level int, minTXID, maxTXID ltx.TXID, size int64, rc io.ReadCloser, logger *slog.Logger) *ResumableReader {
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
 	return &ResumableReader{
-		ctx:     ctx,
-		client:  client,
-		level:   level,
-		minTXID: minTXID,
-		maxTXID: maxTXID,
-		size:    size,
-		rc:      rc,
-		logger:  logger,
+		ctx:      ctx,
+		client:   client,
+		level:    level,
+		minTXID:  minTXID,
+		maxTXID:  maxTXID,
+		size:     size,
+		rc:       rc,
+		logger:   logger,
+		closedCh: make(chan struct{}),
 	}
 }
 
@@ -161,6 +166,10 @@ func (r *ResumableReader) Read(p []byte) (int, error) {
 			// (server closed idle connection). When the file size is known
 			// and we haven't read it all, treat as a connection drop.
 			if r.size > 0 && r.offset < r.size {
+				if r.isClosed() {
+					r.dropStream()
+					return n, os.ErrClosed
+				}
 				r.logger.Debug("premature EOF on ltx file, reconnecting",
 					"ltx_level", r.level, "min", r.minTXID, "max", r.maxTXID,
 					"offset", r.offset, "size", r.size, "attempt", r.retryN+1)
@@ -180,6 +189,10 @@ func (r *ResumableReader) Read(p []byte) (int, error) {
 
 		// Non-EOF error (connection reset, timeout, etc.). Close the dead
 		// stream so the next iteration reopens from the current offset.
+		if r.isClosed() {
+			r.dropStream()
+			return n, os.ErrClosed
+		}
 		r.logger.Debug("read error on ltx file, reconnecting",
 			"ltx_level", r.level, "min", r.minTXID, "max", r.maxTXID,
 			"error", err, "offset", r.offset, "attempt", r.retryN+1)
@@ -242,6 +255,9 @@ func (r *ResumableReader) Close() error {
 		return nil
 	}
 	r.closed = true
+	if r.closedCh != nil {
+		close(r.closedCh)
+	}
 	rc, cancel := r.rc, r.cancel
 	r.rc, r.cancel = nil, nil
 	r.mu.Unlock()
@@ -253,6 +269,13 @@ func (r *ResumableReader) Close() error {
 		return rc.Close()
 	}
 	return nil
+}
+
+func (r *ResumableReader) isClosed() bool {
+	r.mu.Lock()
+	closed := r.closed
+	r.mu.Unlock()
+	return closed
 }
 
 // stream returns the current underlying stream, or nil if the next read should
@@ -303,6 +326,13 @@ func (r *ResumableReader) dropStream() {
 }
 
 func (r *ResumableReader) retry(err error) error {
+	if r.isClosed() {
+		return os.ErrClosed
+	}
+	if ctxErr := r.ctx.Err(); ctxErr != nil {
+		r.err = ctxErr
+		return r.err
+	}
 	r.retryN++
 	if r.retryN > resumableReaderMaxRetries {
 		r.err = fmt.Errorf("max retries exceeded reading ltx file (level=%d, min=%s, max=%s, offset=%d): %w",
@@ -313,11 +343,15 @@ func (r *ResumableReader) retry(err error) error {
 	// Wait before the caller reopens. Retrying with no delay lands every
 	// attempt inside the same provider throttle window, so the attempts are
 	// spent without the provider ever getting a chance to recover.
+	timer := time.NewTimer(resumableReaderBackoff << (r.retryN - 1))
+	defer timer.Stop()
 	select {
+	case <-r.closedCh:
+		return os.ErrClosed
 	case <-r.ctx.Done():
 		r.err = r.ctx.Err()
 		return r.err
-	case <-time.After(resumableReaderBackoff << (r.retryN - 1)):
+	case <-timer.C:
 	}
 	return nil
 }

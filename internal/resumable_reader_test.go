@@ -813,3 +813,109 @@ func TestResumableReader_PreopenedStreamStalls(t *testing.T) {
 		t.Fatalf("opens = %d, want %d", got, resumableReaderMaxRetries+1)
 	}
 }
+
+func TestResumableReader_CloseAbortsBackoffImmediately(t *testing.T) {
+	ctx := t.Context()
+	opened := make(chan struct{}, 1)
+	client := &testLTXFileOpener{
+		OpenLTXFileFunc: func(_ context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+			select {
+			case opened <- struct{}{}:
+			default:
+			}
+			return nil, fmt.Errorf("transient error")
+		},
+	}
+
+	r := NewResumableReader(ctx, client, 0, 1, 1, 16, nil, slog.Default())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := r.Read(make([]byte, 8))
+		errCh <- err
+	}()
+
+	<-opened
+	start := time.Now()
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("Read() error = %v, want os.ErrClosed", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Read() did not return after Close()")
+	}
+
+	if elapsed := time.Since(start); elapsed >= 150*time.Millisecond {
+		t.Fatalf("Read() took %v after Close(); expected immediate abort of retry backoff", elapsed)
+	}
+}
+
+func TestResumableReader_CloseDuringBlockedReadSkipsRetry(t *testing.T) {
+	ctx := t.Context()
+	started, done := make(chan struct{}), make(chan struct{})
+	stream := &blockedReadCloser{started: started, done: done}
+	client := &testLTXFileOpener{
+		OpenLTXFileFunc: func(reqCtx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+			stream.ctx = reqCtx
+			return stream, nil
+		},
+	}
+
+	r := NewResumableReader(ctx, client, 0, 1, 1, 16, nil, slog.Default())
+	// Exhaust retry budget prior to the final blocked read so entering retry()
+	// on Close would wrongly return "max retries exceeded" instead of os.ErrClosed.
+	r.retryN = resumableReaderMaxRetries
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := r.Read(make([]byte, 8))
+		errCh <- err
+	}()
+
+	<-started
+	start := time.Now()
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("Read() error = %v, want os.ErrClosed", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Read() did not return after Close()")
+	}
+
+	if elapsed := time.Since(start); elapsed >= 150*time.Millisecond {
+		t.Fatalf("Read() took %v after Close(); expected immediate return without backoff", elapsed)
+	}
+}
+
+func TestResumableReader_NilLoggerDoesNotPanic(t *testing.T) {
+	data := []byte("hello world")
+	var opens atomic.Int32
+	client := &testLTXFileOpener{
+		OpenLTXFileFunc: func(_ context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+			if opens.Add(1) == 1 {
+				return io.NopCloser(&errorAfterN{data: data, n: 5, err: fmt.Errorf("connection reset")}), nil
+			}
+			return io.NopCloser(bytes.NewReader(data[offset:])), nil
+		},
+	}
+
+	r := NewResumableReader(t.Context(), client, 0, 1, 1, int64(len(data)), nil, nil)
+	defer r.Close()
+
+	got, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("io.ReadAll() error = %v", err)
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatalf("got %q, want %q", got, data)
+	}
+}
