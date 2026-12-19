@@ -63,6 +63,34 @@ func TestInitLog_AllLevels(t *testing.T) {
 	}
 }
 
+func TestInitLog_CaseInsensitiveAndUnknownType(t *testing.T) {
+	orig := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(orig) })
+
+	tests := []struct {
+		name       string
+		typ        string
+		wantSubstr string
+	}{
+		{name: "uppercase json", typ: "JSON", wantSubstr: `"msg":"hello"`},
+		{name: "mixed case pretty", typ: " Pretty ", wantSubstr: "hello"},
+		{name: "uppercase text", typ: "TEXT", wantSubstr: "msg=hello"},
+		{name: "unrecognized type falls back to text", typ: "logfmt", wantSubstr: "msg=hello"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			internal.InitLog(&buf, "INFO", tt.typ, false)
+			slog.Default().Info("hello")
+
+			if got := buf.String(); !strings.Contains(got, tt.wantSubstr) {
+				t.Fatalf("InitLog(%q) output = %q, want substring %q", tt.typ, got, tt.wantSubstr)
+			}
+		})
+	}
+}
+
 func TestReplaceAttr_TraceLevel(t *testing.T) {
 	a := slog.Attr{Key: slog.LevelKey, Value: slog.AnyValue(internal.LevelTrace)}
 	got := internal.ReplaceAttr(nil, a)
