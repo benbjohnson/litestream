@@ -20,6 +20,7 @@ import (
 	yamlv2 "gopkg.in/yaml.v2"
 
 	"github.com/benbjohnson/litestream"
+	"github.com/benbjohnson/litestream/file"
 	"github.com/benbjohnson/litestream/s3"
 )
 
@@ -101,7 +102,7 @@ func (c *DoctorCommand) Run(ctx context.Context, args []string) error {
 	fs.SetOutput(stderr)
 	configPath, noExpandEnv := registerConfigFlag(fs)
 	checkS3 := fs.Bool("check-s3", false, "query S3 GetBucketLocation and ListObjectsV2 to verify bucket regions and access")
-	fix := fs.Bool("fix", false, "write discovered explicit region: entries into the config file (implies -check-s3)")
+	fix := fs.Bool("fix", false, "apply safe in-place config fixes (pin discovered S3 regions, migrate single-element replicas: to replica:, remove deprecated replica.name; implies -check-s3)")
 	jsonOutput := fs.Bool("json", false, "output raw JSON")
 	fs.Usage = c.Usage
 	if err := fs.Parse(args); err != nil {
@@ -137,6 +138,10 @@ func (c *DoctorCommand) Run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	rawDoc, err := unmarshalRawYAMLDocV2(rawBytes, expandEnv)
+	if err != nil {
+		return err
+	}
 
 	report := DoctorReport{
 		ConfigPath: resolvedPath,
@@ -144,6 +149,8 @@ func (c *DoctorCommand) Run(ctx context.Context, args []string) error {
 	}
 	var (
 		fixes             []replicaFix
+		replicasFixes     []replicasFix
+		nameFixes         []replicaNameFix
 		hasUnfixableError bool
 	)
 
@@ -239,7 +246,29 @@ func (c *DoctorCommand) Run(ctx context.Context, args []string) error {
 		}
 
 		repType := repCfg.ReplicaType()
+		if legacyIndex >= 0 {
+			findingIdx := len(report.Findings)
+			finding, repFix := diagnoseDeprecatedReplicas(dbPath, repType, resolvedPath, isStdin, findingIdx, dbIdx)
+			report.Findings = append(report.Findings, finding)
+			replicasFixes = append(replicasFixes, repFix)
+		}
+		if hasDeprecatedReplicaName(rawDoc, dbIdx, legacyIndex) {
+			findingIdx := len(report.Findings)
+			finding, nameFix := diagnoseDeprecatedReplicaName(dbPath, repType, resolvedPath, isStdin, findingIdx, dbIdx)
+			report.Findings = append(report.Findings, finding)
+			nameFixes = append(nameFixes, nameFix)
+		}
 		if repType != s3.ReplicaClientType {
+			if repType == file.ReplicaClientType {
+				findings := diagnoseFileReplica(dbCfg, dbPath, repCfg)
+				for _, f := range findings {
+					if f.Status == "error" {
+						hasUnfixableError = true
+					}
+				}
+				report.Findings = append(report.Findings, findings...)
+				continue
+			}
 			report.Findings = append(report.Findings, DoctorFinding{
 				DBPath:      dbPath,
 				ReplicaType: repType,
@@ -261,7 +290,7 @@ func (c *DoctorCommand) Run(ctx context.Context, args []string) error {
 
 	report.Findings = append(report.Findings, diagnoseLegacyCredentialEnv(rawBytes, expandEnv, c.copiedLegacyEnv)...)
 
-	if *fix && len(fixes) > 0 {
+	if *fix && (len(fixes) > 0 || len(replicasFixes) > 0 || len(nameFixes) > 0) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -298,13 +327,13 @@ func (c *DoctorCommand) Run(ctx context.Context, args []string) error {
 			return fmt.Errorf("snapshot config before fix: %w", err)
 		}
 
-		updated, err := applyYAMLRegionFixes(rawBytes, fixes)
+		updated, err := applyYAMLFixes(rawBytes, fixes, replicasFixes, nameFixes)
 		if err != nil {
 			_ = writeDoctorOutput(stdout, report, *jsonOutput)
 			return fmt.Errorf("apply config fixes: %w", err)
 		}
 
-		if err := verifyFixedConfig(rawBytes, updated, expandEnv, beforeSnapshots, fixes); err != nil {
+		if err := verifyFixedConfig(rawBytes, updated, expandEnv, beforeSnapshots, fixes, replicasFixes, nameFixes); err != nil {
 			_ = writeDoctorOutput(stdout, report, *jsonOutput)
 			return fmt.Errorf("verify updated config: %w", err)
 		}
@@ -327,6 +356,20 @@ func (c *DoctorCommand) Run(ctx context.Context, args []string) error {
 			f.Message = fmt.Sprintf("pinned region: %s in %s", fx.targetRegion, resolvedPath)
 			f.Suggestion = ""
 		}
+		for _, fx := range replicasFixes {
+			f := &report.Findings[fx.findingIndex]
+			f.Fixed = true
+			f.Status = "ok"
+			f.Message = fmt.Sprintf("migrated deprecated 'replicas' list to singular 'replica' in %s", resolvedPath)
+			f.Suggestion = ""
+		}
+		for _, fx := range nameFixes {
+			f := &report.Findings[fx.findingIndex]
+			f.Fixed = true
+			f.Status = "ok"
+			f.Message = fmt.Sprintf("removed deprecated replica 'name' field in %s", resolvedPath)
+			f.Suggestion = ""
+		}
 	}
 
 	if err := writeDoctorOutput(stdout, report, *jsonOutput); err != nil {
@@ -335,7 +378,7 @@ func (c *DoctorCommand) Run(ctx context.Context, args []string) error {
 
 	for _, f := range report.Findings {
 		if f.Status == "error" {
-			return fmt.Errorf("doctor found S3 region configuration errors")
+			return fmt.Errorf("doctor found configuration errors")
 		}
 	}
 	return nil
@@ -753,13 +796,127 @@ func unmarshalRawConfigV2(raw []byte, expandEnv bool) (Config, error) {
 	return rawCfg, nil
 }
 
-// applyYAMLRegionFixes updates only the targeted region entries in the raw YAML
-// bytes using yaml.v3 AST positions so all untouched bytes (comments,
-// formatting, escaped literal dollar signs like "\x24VAR", and unrelated
-// $ENV_VAR placeholders) remain byte-for-byte identical. Multi-document YAML
-// files, YAML aliases/merges, anchored nodes, duplicate keys, and templated
-// region values are rejected rather than corrupted.
-func applyYAMLRegionFixes(raw []byte, fixes []replicaFix) ([]byte, error) {
+// applyYAMLFixes updates only the targeted region, deprecated replicas:, and
+// deprecated replica.name entries in the raw YAML bytes using yaml.v3 AST
+// positions so all untouched bytes (comments, formatting, escaped literal
+// dollar signs like "\x24VAR", and unrelated $ENV_VAR placeholders) remain
+// byte-for-byte identical.
+// Multi-document YAML files, YAML aliases/merges, anchored nodes, duplicate
+// keys, and templated region values are rejected rather than corrupted.
+func applyYAMLFixes(raw []byte, fixes []replicaFix, replicasFixes []replicasFix, nameFixes []replicaNameFix) ([]byte, error) {
+	current := raw
+
+	// Stage 1: Migrate deprecated single-element `replicas:` lists to `replica:`.
+	// Any error aborts atomically, so all later stages only edit singular `replica:`.
+	if len(replicasFixes) > 0 {
+		dbsNode, err := decodeSingleYAMLDBsNode(current)
+		if err != nil {
+			return nil, err
+		}
+		lineStarts := computeLineStarts(current)
+		edits := make([]byteSpanEdit, 0, len(replicasFixes)*3)
+		for _, fx := range replicasFixes {
+			repEdits, err := planReplicasRewriteEdits(current, lineStarts, dbsNode, fx)
+			if err != nil {
+				return nil, err
+			}
+			edits = append(edits, repEdits...)
+		}
+		current, err = applyByteSpanEdits(current, edits)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// Stage 2: Remove deprecated replica `name:` keys.
+	if len(nameFixes) > 0 {
+		dbsNode, err := decodeSingleYAMLDBsNode(current)
+		if err != nil {
+			return nil, err
+		}
+		lineStarts := computeLineStarts(current)
+		edits := make([]byteSpanEdit, 0, len(nameFixes)*2)
+		for _, fx := range nameFixes {
+			nameEdits, err := planReplicaNameDeleteEdits(current, lineStarts, dbsNode, fx)
+			if err != nil {
+				return nil, err
+			}
+			edits = append(edits, nameEdits...)
+		}
+		current, err = applyByteSpanEdits(current, edits)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// Stage 3: Pin S3 replica `region:` values.
+	if len(fixes) > 0 {
+		dbsNode, err := decodeSingleYAMLDBsNode(current)
+		if err != nil {
+			return nil, err
+		}
+		lineStarts := computeLineStarts(current)
+		eol := detectLineEnding(current)
+		edits := make([]byteSpanEdit, 0, len(fixes))
+		for _, fix := range fixes {
+			repNode, err := findEditableSingularReplicaNode(dbsNode, fix.dbIndex)
+			if err != nil {
+				return nil, err
+			}
+			edit, err := planMappingRegionEdit(current, lineStarts, eol, repNode, fix.targetRegion)
+			if err != nil {
+				return nil, fmt.Errorf("db entry %d: %w", fix.dbIndex, err)
+			}
+			edits = append(edits, edit)
+		}
+		current, err = applyByteSpanEdits(current, edits)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return current, nil
+}
+
+func validateEditableDBNode(dbsNode *yaml.Node, dbIndex int) (*yaml.Node, error) {
+	if dbIndex < 0 || dbIndex >= len(dbsNode.Content) {
+		return nil, fmt.Errorf("db index %d out of range in YAML document", dbIndex)
+	}
+	dbNode := dbsNode.Content[dbIndex]
+	if dbNode.Kind != yaml.MappingNode {
+		return nil, fmt.Errorf("refusing to rewrite non-mapping db entry %d (aliases and templates are not modified automatically)", dbIndex)
+	}
+	if dbNode.Anchor != "" {
+		return nil, fmt.Errorf("refusing to rewrite anchored db entry %d (&%s)", dbIndex, dbNode.Anchor)
+	}
+	if findMappingValue(dbNode, "<<") != nil {
+		return nil, fmt.Errorf("refusing to rewrite db entry %d using YAML merge key (<<)", dbIndex)
+	}
+	return dbNode, nil
+}
+
+func findEditableSingularReplicaNode(dbsNode *yaml.Node, dbIndex int) (*yaml.Node, error) {
+	dbNode, err := validateEditableDBNode(dbsNode, dbIndex)
+	if err != nil {
+		return nil, err
+	}
+	repNode, err := findUniqueMappingValue(dbNode, "replica")
+	if err != nil {
+		return nil, fmt.Errorf("db entry %d: %w", dbIndex, err)
+	}
+	if repNode == nil || repNode.Kind != yaml.MappingNode {
+		return nil, fmt.Errorf("refusing to rewrite non-mapping replica in db entry %d (aliases and templates are not modified automatically)", dbIndex)
+	}
+	if repNode.Anchor != "" {
+		return nil, fmt.Errorf("refusing to rewrite anchored replica mapping in db entry %d (&%s)", dbIndex, repNode.Anchor)
+	}
+	if findMappingValue(repNode, "<<") != nil {
+		return nil, fmt.Errorf("refusing to rewrite replica using YAML merge key (<<) in db entry %d", dbIndex)
+	}
+	return repNode, nil
+}
+
+func decodeSingleYAMLDBsNode(raw []byte) (*yaml.Node, error) {
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	var doc yaml.Node
 	if err := dec.Decode(&doc); err != nil {
@@ -779,6 +936,12 @@ func applyYAMLRegionFixes(raw []byte, fixes []replicaFix) ([]byte, error) {
 	if root.Kind != yaml.MappingNode {
 		return nil, fmt.Errorf("expected top-level YAML mapping")
 	}
+	if root.Anchor != "" {
+		return nil, fmt.Errorf("refusing to rewrite anchored root mapping (&%s)", root.Anchor)
+	}
+	if findMappingValue(root, "<<") != nil {
+		return nil, fmt.Errorf("refusing to rewrite root mapping using YAML merge key (<<)")
+	}
 	dbsNode, err := findUniqueMappingValue(root, "dbs")
 	if err != nil {
 		return nil, err
@@ -789,60 +952,7 @@ func applyYAMLRegionFixes(raw []byte, fixes []replicaFix) ([]byte, error) {
 	if dbsNode.Anchor != "" {
 		return nil, fmt.Errorf("refusing to rewrite anchored dbs sequence (&%s)", dbsNode.Anchor)
 	}
-
-	lineStarts := computeLineStarts(raw)
-	eol := detectLineEnding(raw)
-	edits := make([]byteSpanEdit, 0, len(fixes))
-
-	for _, fix := range fixes {
-		if fix.dbIndex < 0 || fix.dbIndex >= len(dbsNode.Content) {
-			return nil, fmt.Errorf("db index %d out of range in YAML document", fix.dbIndex)
-		}
-		dbNode := dbsNode.Content[fix.dbIndex]
-		if dbNode.Kind != yaml.MappingNode {
-			return nil, fmt.Errorf("refusing to rewrite non-mapping db entry %d (aliases and templates are not modified automatically)", fix.dbIndex)
-		}
-		if dbNode.Anchor != "" {
-			return nil, fmt.Errorf("refusing to rewrite anchored db entry %d (&%s)", fix.dbIndex, dbNode.Anchor)
-		}
-		if findMappingValue(dbNode, "<<") != nil {
-			return nil, fmt.Errorf("refusing to rewrite db entry %d using YAML merge key (<<)", fix.dbIndex)
-		}
-
-		var repNode *yaml.Node
-		if fix.legacyIndex < 0 {
-			repNode, err = findUniqueMappingValue(dbNode, "replica")
-			if err != nil {
-				return nil, fmt.Errorf("db entry %d: %w", fix.dbIndex, err)
-			}
-		} else {
-			repsNode, err := findUniqueMappingValue(dbNode, "replicas")
-			if err != nil {
-				return nil, fmt.Errorf("db entry %d: %w", fix.dbIndex, err)
-			}
-			if repsNode == nil || repsNode.Kind != yaml.SequenceNode || fix.legacyIndex >= len(repsNode.Content) {
-				return nil, fmt.Errorf("replicas[%d] not found in db entry %d", fix.legacyIndex, fix.dbIndex)
-			}
-			repNode = repsNode.Content[fix.legacyIndex]
-		}
-		if repNode == nil || repNode.Kind != yaml.MappingNode {
-			return nil, fmt.Errorf("refusing to rewrite non-mapping replica in db entry %d (aliases and templates are not modified automatically)", fix.dbIndex)
-		}
-		if repNode.Anchor != "" {
-			return nil, fmt.Errorf("refusing to rewrite anchored replica mapping in db entry %d", fix.dbIndex)
-		}
-		if findMappingValue(repNode, "<<") != nil {
-			return nil, fmt.Errorf("refusing to rewrite replica using YAML merge key (<<) in db entry %d", fix.dbIndex)
-		}
-
-		edit, err := planMappingRegionEdit(raw, lineStarts, eol, repNode, fix.targetRegion)
-		if err != nil {
-			return nil, fmt.Errorf("db entry %d: %w", fix.dbIndex, err)
-		}
-		edits = append(edits, edit)
-	}
-
-	return applyByteSpanEdits(raw, edits)
+	return dbsNode, nil
 }
 
 func findMappingValue(mapping *yaml.Node, key string) *yaml.Node {
@@ -858,19 +968,8 @@ func findMappingValue(mapping *yaml.Node, key string) *yaml.Node {
 }
 
 func findUniqueMappingValue(mapping *yaml.Node, key string) (*yaml.Node, error) {
-	if mapping == nil || mapping.Kind != yaml.MappingNode {
-		return nil, nil
-	}
-	var found *yaml.Node
-	for i := 0; i+1 < len(mapping.Content); i += 2 {
-		if mapping.Content[i].Value == key {
-			if found != nil {
-				return nil, fmt.Errorf("refusing to rewrite duplicate %q key", key)
-			}
-			found = mapping.Content[i+1]
-		}
-	}
-	return found, nil
+	_, _, val, err := findUniqueMappingEntry(mapping, key)
+	return val, err
 }
 
 func computeLineStarts(raw []byte) []int {
@@ -921,15 +1020,9 @@ func lineColOffset(raw []byte, lineStarts []int, line, col int) (int, error) {
 }
 
 func planMappingRegionEdit(raw []byte, lineStarts []int, eol string, mapping *yaml.Node, value string) (byteSpanEdit, error) {
-	var keyNode, valNode *yaml.Node
-	for i := 0; i+1 < len(mapping.Content); i += 2 {
-		if mapping.Content[i].Value == "region" {
-			if keyNode != nil {
-				return byteSpanEdit{}, fmt.Errorf("refusing to rewrite duplicate \"region\" key")
-			}
-			keyNode = mapping.Content[i]
-			valNode = mapping.Content[i+1]
-		}
+	_, keyNode, valNode, err := findUniqueMappingEntry(mapping, "region")
+	if err != nil {
+		return byteSpanEdit{}, err
 	}
 
 	if valNode != nil {
@@ -973,41 +1066,22 @@ func planScalarReplaceEdit(raw []byte, lineStarts []int, keyNode, valNode *yaml.
 	if err != nil {
 		return byteSpanEdit{}, err
 	}
+	start = skipYAMLTag(raw, start)
 
 	switch {
 	case valNode.Style&yaml.SingleQuotedStyle != 0:
-		if start >= len(raw) || raw[start] != '\'' {
-			return byteSpanEdit{}, fmt.Errorf("expected single-quoted region scalar")
+		end, err := findQuotedScalarEnd(raw, start, '\'')
+		if err != nil {
+			return byteSpanEdit{}, err
 		}
-		i := start + 1
-		for i < len(raw) {
-			if raw[i] == '\'' {
-				if i+1 < len(raw) && raw[i+1] == '\'' {
-					i += 2
-					continue
-				}
-				return byteSpanEdit{start: start, end: i + 1, replacement: "'" + value + "'"}, nil
-			}
-			i++
-		}
-		return byteSpanEdit{}, fmt.Errorf("unterminated single-quoted region scalar")
+		return byteSpanEdit{start: start, end: end, replacement: "'" + value + "'"}, nil
 
 	case valNode.Style&yaml.DoubleQuotedStyle != 0:
-		if start >= len(raw) || raw[start] != '"' {
-			return byteSpanEdit{}, fmt.Errorf("expected double-quoted region scalar")
+		end, err := findQuotedScalarEnd(raw, start, '"')
+		if err != nil {
+			return byteSpanEdit{}, err
 		}
-		i := start + 1
-		for i < len(raw) {
-			if raw[i] == '\\' {
-				i += 2
-				continue
-			}
-			if raw[i] == '"' {
-				return byteSpanEdit{start: start, end: i + 1, replacement: `"` + value + `"`}, nil
-			}
-			i++
-		}
-		return byteSpanEdit{}, fmt.Errorf("unterminated double-quoted region scalar")
+		return byteSpanEdit{start: start, end: end, replacement: `"` + value + `"`}, nil
 
 	default:
 		// Plain scalar: scan until line break, comment, or flow delimiter.
@@ -1070,32 +1144,62 @@ func planBlockMappingInsertEdit(raw []byte, lineStarts []int, eol string, mappin
 	return byteSpanEdit{start: firstKeyOff, end: firstKeyOff, replacement: insertion}, nil
 }
 
+func findQuotedScalarEnd(raw []byte, start int, quote byte) (int, error) {
+	if start < 0 || start >= len(raw) || raw[start] != quote {
+		return 0, fmt.Errorf("expected %q-quoted scalar", quote)
+	}
+	i := start + 1
+	for i < len(raw) {
+		if quote == '\'' {
+			if raw[i] == '\'' {
+				if i+1 < len(raw) && raw[i+1] == '\'' {
+					i += 2
+					continue
+				}
+				return i + 1, nil
+			}
+		} else {
+			if raw[i] == '\\' {
+				i += 2
+				continue
+			}
+			if raw[i] == '"' {
+				return i + 1, nil
+			}
+		}
+		i++
+	}
+	return 0, fmt.Errorf("unterminated %q-quoted scalar", quote)
+}
+
 func applyByteSpanEdits(raw []byte, edits []byteSpanEdit) ([]byte, error) {
 	sorted := append([]byteSpanEdit(nil), edits...)
 	sort.Slice(sorted, func(i, j int) bool {
 		if sorted[i].start != sorted[j].start {
-			return sorted[i].start > sorted[j].start
+			return sorted[i].start < sorted[j].start
 		}
-		return sorted[i].end > sorted[j].end
+		return sorted[i].end < sorted[j].end
 	})
 
-	for i := 1; i < len(sorted); i++ {
-		if sorted[i].end > sorted[i-1].start {
-			return nil, fmt.Errorf("overlapping YAML edits detected")
-		}
-	}
-
-	out := append([]byte(nil), raw...)
-	for _, e := range sorted {
-		if e.start < 0 || e.end < e.start || e.end > len(out) {
+	delta := 0
+	for i, e := range sorted {
+		if e.start < 0 || e.end < e.start || e.end > len(raw) {
 			return nil, fmt.Errorf("invalid YAML edit span [%d:%d]", e.start, e.end)
 		}
-		buf := make([]byte, 0, len(out)-(e.end-e.start)+len(e.replacement))
-		buf = append(buf, out[:e.start]...)
-		buf = append(buf, e.replacement...)
-		buf = append(buf, out[e.end:]...)
-		out = buf
+		if i > 0 && sorted[i-1].end > e.start {
+			return nil, fmt.Errorf("overlapping YAML edits detected")
+		}
+		delta += len(e.replacement) - (e.end - e.start)
 	}
+
+	out := make([]byte, 0, max(0, len(raw)+delta))
+	cursor := 0
+	for _, e := range sorted {
+		out = append(out, raw[cursor:e.start]...)
+		out = append(out, e.replacement...)
+		cursor = e.end
+	}
+	out = append(out, raw[cursor:]...)
 	return out, nil
 }
 
@@ -1139,10 +1243,13 @@ func snapshotS3Replicas(cfg Config) (map[[2]int]replicaSnapshot, error) {
 	return snaps, nil
 }
 
-func verifyFixedConfig(original, updated []byte, expandEnv bool, before map[[2]int]replicaSnapshot, fixes []replicaFix) error {
+func verifyFixedConfig(original, updated []byte, expandEnv bool, before map[[2]int]replicaSnapshot, fixes []replicaFix, replicasFixes []replicasFix, nameFixes []replicaNameFix) error {
 	afterCfg, err := ParseConfigNoLog(bytes.NewReader(updated), expandEnv)
 	if err != nil {
 		return fmt.Errorf("reparse updated config: %w", err)
+	}
+	if err := verifyMigratedReplicas(afterCfg, replicasFixes); err != nil {
+		return err
 	}
 	after, err := snapshotS3Replicas(afterCfg)
 	if err != nil {
@@ -1156,9 +1263,17 @@ func verifyFixedConfig(original, updated []byte, expandEnv bool, before map[[2]i
 	for _, fx := range fixes {
 		fixedTargets[[2]int{fx.dbIndex, fx.legacyIndex}] = fx.targetRegion
 	}
+	migratedDBs := make(map[int]bool, len(replicasFixes))
+	for _, fx := range replicasFixes {
+		migratedDBs[fx.dbIndex] = true
+	}
 
 	for key, prev := range before {
-		cur, ok := after[key]
+		afterKey := key
+		if prev.legacyIndex == 0 && migratedDBs[prev.dbIndex] {
+			afterKey = [2]int{prev.dbIndex, -1}
+		}
+		cur, ok := after[afterKey]
 		if !ok {
 			return fmt.Errorf("replica %v missing after update", key)
 		}
@@ -1177,24 +1292,24 @@ func verifyFixedConfig(original, updated []byte, expandEnv bool, before map[[2]i
 	// Verify full YAML semantic preservation across both literal (unexpanded)
 	// and synthetic alternate environment expansion so escaped literal dollar
 	// signs (such as \x24VAR or \u0024VAR) or unrelated fields can never drift.
-	if err := verifyRawYAMLSemanticsUnchanged(original, updated, false, nil, fixes); err != nil {
+	if err := verifyRawYAMLSemanticsUnchanged(original, updated, false, nil, fixes, replicasFixes, nameFixes); err != nil {
 		return err
 	}
 	if expandEnv {
-		if err := verifyRawYAMLSemanticsUnchanged(original, updated, true, os.Getenv, fixes); err != nil {
+		if err := verifyRawYAMLSemanticsUnchanged(original, updated, true, os.Getenv, fixes, replicasFixes, nameFixes); err != nil {
 			return err
 		}
 		probeGetenv := func(k string) string {
 			return "__LITESTREAM_DOCTOR_PROBE_" + k + "__"
 		}
-		if err := verifyRawYAMLSemanticsUnchanged(original, updated, true, probeGetenv, fixes); err != nil {
+		if err := verifyRawYAMLSemanticsUnchanged(original, updated, true, probeGetenv, fixes, replicasFixes, nameFixes); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func verifyRawYAMLSemanticsUnchanged(original, updated []byte, expandEnv bool, getenv func(string) string, fixes []replicaFix) error {
+func verifyRawYAMLSemanticsUnchanged(original, updated []byte, expandEnv bool, getenv func(string) string, fixes []replicaFix, replicasFixes []replicasFix, nameFixes []replicaNameFix) error {
 	origBytes, updBytes := original, updated
 	if expandEnv {
 		origBytes = []byte(expandConfigEnvWithLookup(string(original), getenv))
@@ -1209,10 +1324,25 @@ func verifyRawYAMLSemanticsUnchanged(original, updated []byte, expandEnv bool, g
 		return fmt.Errorf("decode updated YAML for verification: %w", err)
 	}
 
-	// Normalize only the expected fixed replica region fields before deep comparison.
+	// Normalize only the expected fixed replica region fields, migrated
+	// replicas: lists, and removed deprecated replica.name keys before deep
+	// comparison.
 	for _, fx := range fixes {
 		if err := setDecodedReplicaRegion(origDoc, fx.dbIndex, fx.legacyIndex, fx.targetRegion); err != nil {
 			return fmt.Errorf("normalize original YAML for verification: %w", err)
+		}
+	}
+	for _, fx := range replicasFixes {
+		if err := migrateDecodedReplicasToReplica(origDoc, fx.dbIndex); err != nil {
+			return fmt.Errorf("normalize original YAML for verification: %w", err)
+		}
+	}
+	for _, fx := range nameFixes {
+		if err := deleteDecodedReplicaName(origDoc, fx.dbIndex); err != nil {
+			return fmt.Errorf("normalize original YAML for verification: %w", err)
+		}
+		if hasDeprecatedReplicaName(updDoc, fx.dbIndex, -1) {
+			return fmt.Errorf("db entry %d still has deprecated replica 'name' key after fix", fx.dbIndex)
 		}
 	}
 	if !reflect.DeepEqual(origDoc, updDoc) {
@@ -1221,18 +1351,18 @@ func verifyRawYAMLSemanticsUnchanged(original, updated []byte, expandEnv bool, g
 	return nil
 }
 
-func setDecodedReplicaRegion(doc any, dbIndex, legacyIndex int, region string) error {
+func findDecodedReplicaMap(doc any, dbIndex, legacyIndex int) (map[any]any, error) {
 	root, ok := doc.(map[any]any)
 	if !ok {
-		return fmt.Errorf("unexpected root YAML type %T", doc)
+		return nil, fmt.Errorf("unexpected root YAML type %T", doc)
 	}
 	dbs, ok := root["dbs"].([]any)
 	if !ok || dbIndex < 0 || dbIndex >= len(dbs) {
-		return fmt.Errorf("db index %d not found in decoded YAML", dbIndex)
+		return nil, fmt.Errorf("db index %d not found in decoded YAML", dbIndex)
 	}
 	dbMap, ok := dbs[dbIndex].(map[any]any)
 	if !ok {
-		return fmt.Errorf("db entry %d is not a mapping", dbIndex)
+		return nil, fmt.Errorf("db entry %d is not a mapping", dbIndex)
 	}
 	var repMap map[any]any
 	if legacyIndex < 0 {
@@ -1240,12 +1370,20 @@ func setDecodedReplicaRegion(doc any, dbIndex, legacyIndex int, region string) e
 	} else {
 		reps, rok := dbMap["replicas"].([]any)
 		if !rok || legacyIndex >= len(reps) {
-			return fmt.Errorf("replicas[%d] not found in db entry %d", legacyIndex, dbIndex)
+			return nil, fmt.Errorf("replicas[%d] not found in db entry %d", legacyIndex, dbIndex)
 		}
 		repMap, ok = reps[legacyIndex].(map[any]any)
 	}
 	if !ok {
-		return fmt.Errorf("replica in db entry %d is not a mapping", dbIndex)
+		return nil, fmt.Errorf("replica in db entry %d is not a mapping", dbIndex)
+	}
+	return repMap, nil
+}
+
+func setDecodedReplicaRegion(doc any, dbIndex, legacyIndex int, region string) error {
+	repMap, err := findDecodedReplicaMap(doc, dbIndex, legacyIndex)
+	if err != nil {
+		return err
 	}
 	repMap["region"] = region
 	return nil
@@ -1432,9 +1570,10 @@ func doctorFindingScope(f DoctorFinding) string {
 // Usage prints the help screen to STDOUT.
 func (c *DoctorCommand) Usage() {
 	fmt.Printf(`
-The doctor command inspects a Litestream configuration for S3 region
-configuration issues (such as unpinned buckets relying on ambient AWS SDK
-settings or cross-region mismatches) and can optionally pin discovered
+The doctor command inspects a Litestream configuration for common issues
+(such as unpinned S3 buckets relying on ambient AWS SDK settings, cross-region
+mismatches, legacy file:// replica URL layouts, unrecognized YAML keys, and
+legacy credential environment variables) and can optionally pin discovered S3
 regions with -fix.
 
 Usage:
@@ -1452,10 +1591,12 @@ Arguments:
 	    actual bucket regions, credentials, and regional access.
 
 	-fix
-	    Pin discovered regions directly in the configuration file (implies
-	    -check-s3). Preserves existing YAML comments and unrelated environment
-	    variable placeholders; refuses multi-document files, symlinks, YAML
-	    aliases/merges, and templated region values.
+	    Apply safe in-place fixes directly in the configuration file (pin
+	    discovered S3 regions, migrate single-element deprecated replicas:
+	    lists to singular replica:, and remove deprecated replica.name fields;
+	    implies -check-s3). Preserves existing YAML comments and unrelated
+	    environment variable placeholders; refuses multi-document files,
+	    symlinks, YAML aliases/merges, and templated region values.
 
 	-json
 	    Output raw JSON instead of human-readable text.
