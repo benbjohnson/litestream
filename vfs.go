@@ -612,6 +612,7 @@ type VFSFile struct {
 	index               map[uint32]ltx.PageIndexElem
 	pending             map[uint32]ltx.PageIndexElem
 	pendingReplace      bool
+	pendingStale        bool // True when deferred pending updates advance beyond the pinned SHARED snapshot
 	pendingCommit       uint32
 	pendingShrinkCommit uint32
 	cache               *lru.Cache[uint32, []byte] // LRU cache for page data
@@ -1386,8 +1387,13 @@ func (h *Hydrator) WritePage(pgno uint32, data []byte) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
+	if err := h.invalidateMeta(); err != nil {
+		return err
+	}
+
 	off := int64(pgno-1) * int64(h.pageSize)
 	if _, err := h.file.WriteAt(data, off); err != nil {
+		h.tainted.Store(true)
 		return fmt.Errorf("write page %d to hydrated file: %w", pgno, err)
 	}
 	delete(h.snapshotPages, pgno)
@@ -1837,6 +1843,7 @@ func (f *VFSFile) rebuildIndex(ctx context.Context, infos []*ltx.FileInfo, targe
 	f.remoteCommit = commit
 	f.pending = make(map[uint32]ltx.PageIndexElem)
 	f.pendingReplace = false
+	f.pendingStale = false
 	f.pendingCommit = 0
 	f.pendingShrinkCommit = 0
 	f.pos = pos
@@ -2363,11 +2370,12 @@ func (f *VFSFile) Truncate(size int64) error {
 	f.commit = newCommit
 	f.logger.Debug("truncated", "newCommit", newCommit)
 
-	// Truncate hydrated file if hydration is complete
-	if f.hydrator != nil && f.hydrator.Complete() {
+	// Truncate hydrated file if hydration is complete or staged for activation.
+	if f.hydrator != nil && (f.hydrator.Complete() || f.hydrationReady) {
 		if err := f.hydrator.Truncate(size); err != nil {
-			f.logger.Error("failed to truncate hydration file", "error", err)
-			// Don't fail the operation - continue with degraded performance
+			f.hydrationReady = false
+			f.hydrator.fail(err)
+			return fmt.Errorf("truncate hydration file: %w", err)
 		}
 	}
 
@@ -2639,36 +2647,86 @@ func (f *VFSFile) syncToRemoteWithLock() error {
 		f.vfs.writeMu.Unlock()
 	}
 
+	// Keep remote pending updates deferred while SHARED is held so sync does
+	// not publish another handle's pages into a pinned read snapshot. When
+	// SHARED is held, overlay our locally synced pages onto f.pending so
+	// Unlock(LockNone) preserves them and clear stale pending commit state
+	// superseded by this sync.
+	var hadPendingTruncate bool
+	if f.lockType < sqlite3vfs.LockShared {
+		hadPendingTruncate = f.pendingReplace || f.pendingShrinkCommit > 0
+		if f.pendingReplace {
+			f.index = f.pending
+			f.cache.Purge()
+		} else if f.pendingShrinkCommit > 0 || len(f.pending) > 0 {
+			if f.pendingShrinkCommit > 0 {
+				prunePageIndexAndCache(f.index, f.cache, f.pendingShrinkCommit)
+			}
+			mergePageIndexes(f.index, nil, f.pending, nil)
+			for k := range f.pending {
+				f.cache.Remove(k)
+			}
+		}
+		f.pending = make(map[uint32]ltx.PageIndexElem)
+		f.pendingReplace = false
+		f.pendingStale = false
+		f.pendingCommit = 0
+		f.pendingShrinkCommit = 0
+	} else {
+		if f.pendingReplace || len(f.pending) > 0 {
+			mergePageIndexes(f.pending, nil, encoded.index, nil)
+		}
+		f.pendingCommit = 0
+		if f.pendingShrinkCommit > 0 && f.commit > f.pendingShrinkCommit {
+			f.pendingShrinkCommit = 0
+		}
+	}
+
 	mergePageIndexes(f.index, nil, encoded.index, nil)
 
-	// Update cache with synced pages
+	// Update cache with synced pages. If reading from the write buffer fails,
+	// evict dirty pages from cache and disable hydration, but still clear
+	// f.dirty so the already-committed remote upload is not retried.
+	var syncErr error
 	for pgno, bufferOff := range f.dirty {
 		cachedData := make([]byte, f.pageSize)
 		if _, err := f.bufferFile.ReadAt(cachedData, bufferOff); err != nil {
-			return fmt.Errorf("read page %d from buffer for cache: %w", pgno, err)
+			for dirtyPgno := range f.dirty {
+				f.cache.Remove(dirtyPgno)
+			}
+			syncErr = fmt.Errorf("read page %d from buffer for cache: %w", pgno, err)
+			break
 		}
 		f.cache.Add(pgno, cachedData)
 	}
 
-	// Apply synced pages to hydrated file if hydration is complete
-	// Must be done before clearing f.dirty since we need the page offsets
+	// Apply synced pages to hydrated file if hydration is complete or staged.
+	// Must be done before clearing f.dirty since we need the page offsets.
 	if f.hydrator != nil && (f.hydrator.Complete() || f.hydrationReady) {
-		if err := f.applySyncedPagesToHydratedFile(); err != nil {
-			f.logger.Error("failed to apply synced pages to hydrated file", "error", err)
-			// Don't fail the sync - hydration will catch up on next poll
+		if syncErr != nil {
+			f.hydrationReady = false
+			f.hydrator.fail(syncErr)
+		} else if err := f.applySyncedPagesToHydratedFile(); err != nil {
+			f.hydrationReady = false
+			f.hydrator.fail(err)
+			syncErr = fmt.Errorf("apply synced pages to hydrated file: %w", err)
+		} else if hadPendingTruncate && f.commit > 0 {
+			if err := f.hydrator.Truncate(int64(f.commit) * int64(f.pageSize)); err != nil {
+				f.hydrationReady = false
+				f.hydrator.fail(err)
+				syncErr = fmt.Errorf("truncate hydration file: %w", err)
+			}
 		}
 	}
 
-	// Clear dirty pages
+	// Clear dirty pages and write buffer even if local cache/hydration update
+	// failed, so the already-committed remote upload is never retried.
 	f.dirty = make(map[uint32]int64)
-
-	// Clear write buffer after successful sync
 	if err := f.clearWriteBuffer(); err != nil {
-		f.logger.Error("failed to clear write buffer", "error", err)
-		return fmt.Errorf("clear write buffer: %w", err)
+		syncErr = errors.Join(syncErr, fmt.Errorf("clear write buffer: %w", err))
 	}
 
-	return nil
+	return syncErr
 }
 
 // checkForConflict checks if the remote has newer transactions than expected.
@@ -2916,6 +2974,13 @@ func (f *VFSFile) Lock(elock sqlite3vfs.LockType) error {
 	}
 
 	if f.writeEnabled && elock >= sqlite3vfs.LockReserved && !f.inTransaction {
+		// Reject a write upgrade when a newer remote TXID is deferred behind a
+		// pinned SHARED snapshot so a writer cannot encode against a stale
+		// index or pre-shrink commit size. Same-TXID compaction repoints do not
+		// mark the logical snapshot stale and still permit RESERVED.
+		if f.pendingStale || f.pendingCommit > 0 || f.pendingShrinkCommit > 0 {
+			return sqlite3vfs.BusyError
+		}
 		if f.vfs != nil {
 			f.vfs.writeMu.Lock()
 			if f.vfs.writeFile != nil && f.vfs.writeFile != f {
@@ -3021,6 +3086,7 @@ func (f *VFSFile) Unlock(elock sqlite3vfs.LockType) error {
 	}
 	f.pending = make(map[uint32]ltx.PageIndexElem)
 	f.pendingReplace = false
+	f.pendingStale = false
 	f.pendingShrinkCommit = 0
 
 	if f.hydrationReady {
@@ -3405,6 +3471,7 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 		targetIsMain = false
 	} else {
 		f.pendingReplace = false
+		f.pendingStale = false
 		f.pendingCommit = 0
 		f.pendingShrinkCommit = 0
 	}
@@ -3415,6 +3482,7 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 			baseline = nil
 			targetIsMain = true
 			f.pendingReplace = false
+			f.pendingStale = false
 			f.pendingCommit = 0
 			f.pendingShrinkCommit = 0
 		} else {
@@ -3455,6 +3523,9 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 	}
 
 	f.pos.TXID = newTXID
+	if advanced && !targetIsMain {
+		f.pendingStale = true
+	}
 	if advanced && (replaceIndex || shrinkCommit > 0 || len(combined) > 0) {
 		if targetIsMain {
 			if len(f.dirty) == 0 && (replaceIndex || shrinkCommit > 0 || newCommit > f.commit) {
