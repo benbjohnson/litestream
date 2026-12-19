@@ -870,3 +870,129 @@ func startStallingServer(t *testing.T, c *ReplicaClient, stall byte) <-chan stru
 	}()
 	return stalled
 }
+
+func TestReplicaClient_Init_DialTimeout(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		accepted <- conn
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		select {
+		case conn := <-accepted:
+			_ = conn.Close()
+		default:
+		}
+	})
+
+	c := NewReplicaClient()
+	c.Host = ln.Addr().String()
+	c.User = "user"
+	c.DialTimeout = 100 * time.Millisecond
+
+	done := make(chan error, 1)
+	go func() {
+		done <- c.Init(t.Context())
+	}()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Init() err=%v, want %v", err, context.DeadlineExceeded)
+		}
+	case <-time.After(1 * time.Second):
+		// Unblock stalled goroutine so test can clean up cleanly.
+		select {
+		case conn := <-accepted:
+			_ = conn.Close()
+		default:
+		}
+		t.Fatal("Init() ignored DialTimeout and hung during SSH handshake")
+	}
+}
+
+func TestReplicaClient_Init_ContextCanceledDuringHandshake(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		accepted <- conn
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		select {
+		case conn := <-accepted:
+			_ = conn.Close()
+		default:
+		}
+	})
+
+	c := NewReplicaClient()
+	c.Host = ln.Addr().String()
+	c.User = "user"
+	c.DialTimeout = 10 * time.Second
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- c.Init(ctx)
+	}()
+
+	var serverConn net.Conn
+	select {
+	case serverConn = <-accepted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("client never connected to stalling TCP listener")
+	}
+	defer serverConn.Close()
+
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Init() err=%v, want %v", err, context.Canceled)
+		}
+	case <-time.After(1 * time.Second):
+		_ = serverConn.Close()
+		t.Fatal("Init() ignored context cancellation and hung during SSH handshake")
+	}
+}
+
+func TestReplicaClient_Init_CancelAfterConnectPreservesConn(t *testing.T) {
+	c := NewReplicaClient()
+	c.Path = t.TempDir()
+	t.Cleanup(func() { _ = c.Close() })
+	startStallingServer(t, c, 0)
+
+	initCtx, cancel := context.WithCancel(t.Context())
+	if err := c.Init(initCtx); err != nil {
+		cancel()
+		t.Fatalf("Init() failed: %v", err)
+	}
+	cancel()
+
+	itr, err := c.LTXFiles(t.Context(), 0, 0, false)
+	if err != nil {
+		t.Fatalf("LTXFiles() after Init context cancellation failed: %v", err)
+	}
+	if err := itr.Close(); err != nil {
+		t.Fatalf("Close() failed: %v", err)
+	}
+}
