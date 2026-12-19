@@ -3,6 +3,7 @@ package litestream
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"sync"
 	"time"
@@ -12,6 +13,8 @@ const (
 	DefaultHeartbeatInterval = 5 * time.Minute
 	DefaultHeartbeatTimeout  = 30 * time.Second
 	MinHeartbeatInterval     = 1 * time.Minute
+
+	maxHeartbeatResponseDrainBytes = 64 * 1024
 )
 
 type HeartbeatClient struct {
@@ -30,16 +33,21 @@ func NewHeartbeatClient(url string, interval time.Duration) *HeartbeatClient {
 		interval = MinHeartbeatInterval
 	}
 
-	timeout := DefaultHeartbeatTimeout
-
 	return &HeartbeatClient{
-		URL:      url,
-		Interval: interval,
-		Timeout:  timeout,
-		httpClient: &http.Client{
-			Timeout: timeout,
-		},
+		URL:        url,
+		Interval:   interval,
+		Timeout:    DefaultHeartbeatTimeout,
+		httpClient: &http.Client{},
 	}
+}
+
+func (c *HeartbeatClient) client() *http.Client {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.httpClient == nil {
+		c.httpClient = &http.Client{}
+	}
+	return c.httpClient
 }
 
 func (c *HeartbeatClient) Ping(ctx context.Context) error {
@@ -47,16 +55,26 @@ func (c *HeartbeatClient) Ping(ctx context.Context) error {
 		return nil
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.URL, nil)
+	timeout := c.Timeout
+	if timeout <= 0 {
+		timeout = DefaultHeartbeatTimeout
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, c.URL, nil)
 	if err != nil {
 		return fmt.Errorf("create request: %w", err)
 	}
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.client().Do(req)
 	if err != nil {
 		return fmt.Errorf("http request: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxHeartbeatResponseDrainBytes))
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("unexpected status code: %d", resp.StatusCode)

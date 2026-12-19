@@ -2,6 +2,8 @@ package litestream_test
 
 import (
 	"context"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -77,6 +79,68 @@ func TestHeartbeatClient_Ping(t *testing.T) {
 		err := client.Ping(ctx)
 		if err == nil {
 			t.Fatal("expected error for canceled context")
+		}
+	})
+
+	t.Run("ZeroValueClient", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer server.Close()
+
+		client := &litestream.HeartbeatClient{URL: server.URL}
+		if err := client.Ping(context.Background()); err != nil {
+			t.Fatalf("Ping() on zero-value client returned error: %v", err)
+		}
+	})
+
+	t.Run("HonorsUpdatedTimeout", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-time.After(500 * time.Millisecond):
+				w.WriteHeader(http.StatusOK)
+			case <-r.Context().Done():
+			}
+		}))
+		defer server.Close()
+
+		client := litestream.NewHeartbeatClient(server.URL, 5*time.Minute)
+		client.Timeout = 50 * time.Millisecond
+
+		start := time.Now()
+		err := client.Ping(context.Background())
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Ping() error = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed >= 300*time.Millisecond {
+			t.Fatalf("Ping() took %v, expected updated Timeout (50ms) to abort early", elapsed)
+		}
+	})
+
+	t.Run("ReusesConnectionByDrainingBody", func(t *testing.T) {
+		var newConns atomic.Int64
+		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("OK\n"))
+		}))
+		server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+			if state == http.StateNew {
+				newConns.Add(1)
+			}
+		}
+		server.Start()
+		defer server.Close()
+
+		client := litestream.NewHeartbeatClient(server.URL, 5*time.Minute)
+		if err := client.Ping(context.Background()); err != nil {
+			t.Fatalf("first Ping() failed: %v", err)
+		}
+		if err := client.Ping(context.Background()); err != nil {
+			t.Fatalf("second Ping() failed: %v", err)
+		}
+		if got := newConns.Load(); got != 1 {
+			t.Fatalf("new TCP connections = %d, want 1 (response body should be drained for keep-alive reuse)", got)
 		}
 	})
 }
