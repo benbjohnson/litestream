@@ -112,6 +112,9 @@ func (c *ReplicaClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, 
 	// ModTime contains the accurate timestamp set by Chtimes in WriteLTXFile.
 	infos := make([]*ltx.FileInfo, 0, len(fis))
 	for _, fi := range fis {
+		if fi.IsDir() {
+			continue
+		}
 		minTXID, maxTXID, err := ltx.ParseFilename(fi.Name())
 		if err != nil {
 			continue
@@ -142,6 +145,7 @@ func (c *ReplicaClient) OpenLTXFile(ctx context.Context, level int, minTXID, max
 
 	if offset > 0 {
 		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			_ = f.Close()
 			return nil, err
 		}
 	}
@@ -281,6 +285,9 @@ func (c *ReplicaClient) GenerationsV3(ctx context.Context) ([]string, error) {
 
 // SnapshotsV3 returns snapshots for a generation, sorted by index.
 func (c *ReplicaClient) SnapshotsV3(ctx context.Context, generation string) ([]litestream.SnapshotInfoV3, error) {
+	if !litestream.IsGenerationIDV3(generation) {
+		return nil, fmt.Errorf("invalid v0.3.x generation ID: %q", generation)
+	}
 	snapshotsPath := filepath.Join(c.path, litestream.GenerationsDirV3, generation, litestream.SnapshotsDirV3)
 	entries, err := os.ReadDir(snapshotsPath)
 	if os.IsNotExist(err) {
@@ -317,6 +324,9 @@ func (c *ReplicaClient) SnapshotsV3(ctx context.Context, generation string) ([]l
 
 // WALSegmentsV3 returns WAL segments for a generation, sorted by index then offset.
 func (c *ReplicaClient) WALSegmentsV3(ctx context.Context, generation string) ([]litestream.WALSegmentInfoV3, error) {
+	if !litestream.IsGenerationIDV3(generation) {
+		return nil, fmt.Errorf("invalid v0.3.x generation ID: %q", generation)
+	}
 	walPath := filepath.Join(c.path, litestream.GenerationsDirV3, generation, litestream.WALDirV3)
 	entries, err := os.ReadDir(walPath)
 	if os.IsNotExist(err) {
@@ -358,6 +368,9 @@ func (c *ReplicaClient) WALSegmentsV3(ctx context.Context, generation string) ([
 // OpenSnapshotV3 opens a v0.3.x snapshot file for reading.
 // The returned reader provides LZ4-decompressed data.
 func (c *ReplicaClient) OpenSnapshotV3(ctx context.Context, generation string, index int) (io.ReadCloser, error) {
+	if !litestream.IsGenerationIDV3(generation) {
+		return nil, fmt.Errorf("invalid v0.3.x generation ID: %q", generation)
+	}
 	path := filepath.Join(c.path, litestream.GenerationsDirV3, generation, litestream.SnapshotsDirV3, litestream.FormatSnapshotFilenameV3(index))
 	f, err := os.Open(path)
 	if err != nil {
@@ -369,6 +382,9 @@ func (c *ReplicaClient) OpenSnapshotV3(ctx context.Context, generation string, i
 // OpenWALSegmentV3 opens a v0.3.x WAL segment file for reading.
 // The returned reader provides LZ4-decompressed data.
 func (c *ReplicaClient) OpenWALSegmentV3(ctx context.Context, generation string, index int, offset int64) (io.ReadCloser, error) {
+	if !litestream.IsGenerationIDV3(generation) {
+		return nil, fmt.Errorf("invalid v0.3.x generation ID: %q", generation)
+	}
 	path := filepath.Join(c.path, litestream.GenerationsDirV3, generation, litestream.WALDirV3, litestream.FormatWALSegmentFilenameV3(index, offset))
 	f, err := os.Open(path)
 	if err != nil {

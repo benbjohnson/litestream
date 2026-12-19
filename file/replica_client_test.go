@@ -870,3 +870,90 @@ func TestReplicaClient_OpenLTXFile_OpenErrorReturnsLTXError(t *testing.T) {
 		}
 	})
 }
+
+func TestReplicaClient_V3RejectsInvalidGeneration(t *testing.T) {
+	baseDir := t.TempDir()
+	replicaDir := filepath.Join(baseDir, "replica")
+	outsideDir := filepath.Join(baseDir, "outside")
+
+	// Create valid v3 snapshot and WAL files outside the replica root.
+	outsideSnapshots := filepath.Join(outsideDir, "snapshots")
+	outsideWAL := filepath.Join(outsideDir, "wal")
+	if err := os.MkdirAll(outsideSnapshots, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outsideWAL, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var compressed bytes.Buffer
+	w := lz4.NewWriter(&compressed)
+	if _, err := w.Write([]byte("secret outside replica")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outsideSnapshots, "00000001.snapshot.lz4"), compressed.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outsideWAL, "00000001_00000000.wal.lz4"), compressed.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	c := file.NewReplicaClient(replicaDir)
+	invalidGens := []string{
+		"../../outside",
+		"../outside",
+		"",
+		"0123456789ABCDEF", // uppercase hex is not a valid v3 generation ID
+		"not-a-generation",
+	}
+
+	for _, gen := range invalidGens {
+		if _, err := c.SnapshotsV3(context.Background(), gen); err == nil {
+			t.Errorf("SnapshotsV3(%q) succeeded, want invalid generation error", gen)
+		}
+		if _, err := c.WALSegmentsV3(context.Background(), gen); err == nil {
+			t.Errorf("WALSegmentsV3(%q) succeeded, want invalid generation error", gen)
+		}
+		if rc, err := c.OpenSnapshotV3(context.Background(), gen, 1); err == nil {
+			_ = rc.Close()
+			t.Errorf("OpenSnapshotV3(%q) succeeded, want invalid generation error", gen)
+		}
+		if rc, err := c.OpenWALSegmentV3(context.Background(), gen, 1, 0); err == nil {
+			_ = rc.Close()
+			t.Errorf("OpenWALSegmentV3(%q) succeeded, want invalid generation error", gen)
+		}
+	}
+}
+
+func TestReplicaClient_LTXFiles_SkipsDirectories(t *testing.T) {
+	c := file.NewReplicaClient(t.TempDir())
+	levelDir := c.LTXLevelDir(0)
+	if err := os.MkdirAll(levelDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a subdirectory whose name matches a valid LTX filename.
+	if err := os.Mkdir(filepath.Join(levelDir, ltx.FormatFilename(1, 1)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Write a real LTX file.
+	if _, err := c.WriteLTXFile(context.Background(), 0, 2, 2, bytes.NewReader(createLTXData(2, 2, []byte("ok")))); err != nil {
+		t.Fatal(err)
+	}
+
+	itr, err := c.LTXFiles(context.Background(), 0, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer itr.Close()
+
+	infos, err := ltx.SliceFileIterator(itr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(infos) != 1 || infos[0].MinTXID != 2 || infos[0].MaxTXID != 2 {
+		t.Fatalf("LTXFiles returned %+v, want single file for TXID 2-2", infos)
+	}
+}
