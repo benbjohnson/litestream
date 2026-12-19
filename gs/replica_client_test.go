@@ -361,3 +361,86 @@ func TestReplicaClient_InitUsesJSONReadsAgainstEmulator(t *testing.T) {
 		}
 	})
 }
+
+func TestReplicaClient_DeleteAll_EmptyAndTrailingSlashPath(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		path      string
+		unrelated string
+	}{
+		{name: "EmptyPath", path: "", unrelated: "unrelated/keep.txt"},
+		{name: "TrailingSlash", path: "integration/", unrelated: "other/keep.txt"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rc, server := setupTestClient(t)
+			defer server.Stop()
+			rc.Path = tt.path
+
+			ctx := t.Context()
+			data := ltxTestData(t, 1, 1, []byte("payload"))
+			if _, err := rc.WriteLTXFile(ctx, 0, 1, 1, bytes.NewReader(data)); err != nil {
+				t.Fatalf("WriteLTXFile: %v", err)
+			}
+
+			// Create an unrelated object that must not be removed.
+			w := rc.bkt.Object(tt.unrelated).NewWriter(ctx)
+			if _, err := w.Write([]byte("keep")); err != nil {
+				t.Fatalf("write unrelated: %v", err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatalf("close unrelated: %v", err)
+			}
+
+			if err := rc.DeleteAll(ctx); err != nil {
+				t.Fatalf("DeleteAll: %v", err)
+			}
+
+			key := litestream.LTXFilePath(rc.Path, 0, 1, 1)
+			if _, err := rc.bkt.Object(key).Attrs(ctx); !errors.Is(err, storage.ErrObjectNotExist) {
+				t.Fatalf("LTX object %q still exists or unexpected error: %v", key, err)
+			}
+			if _, err := rc.bkt.Object(tt.unrelated).Attrs(ctx); err != nil {
+				t.Fatalf("unrelated object %q should be preserved: %v", tt.unrelated, err)
+			}
+		})
+	}
+}
+
+func TestReplicaClient_LTXFiles_SkipsNestedObjects(t *testing.T) {
+	rc, server := setupTestClient(t)
+	defer server.Stop()
+
+	ctx := t.Context()
+	for _, txID := range []ltx.TXID{1, 3} {
+		data := ltxTestData(t, txID, txID, nil)
+		if _, err := rc.WriteLTXFile(ctx, 0, txID, txID, bytes.NewReader(data)); err != nil {
+			t.Fatalf("WriteLTXFile(%d): %v", txID, err)
+		}
+	}
+
+	nestedKey := litestream.LTXLevelDir(rc.Path, 0) + "/nested/" + ltx.FormatFilename(2, 2)
+	w := rc.bkt.Object(nestedKey).NewWriter(ctx)
+	if _, err := w.Write(ltxTestData(t, 2, 2, nil)); err != nil {
+		t.Fatalf("write nested object: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("close nested object: %v", err)
+	}
+
+	itr, err := rc.LTXFiles(ctx, 0, 0, false)
+	if err != nil {
+		t.Fatalf("LTXFiles: %v", err)
+	}
+	defer itr.Close()
+
+	var got []ltx.TXID
+	for itr.Next() {
+		got = append(got, itr.Item().MinTXID)
+	}
+	if err := itr.Err(); err != nil {
+		t.Fatalf("Err: %v", err)
+	}
+	if want := []ltx.TXID{1, 3}; !slices.Equal(got, want) {
+		t.Fatalf("MinTXIDs=%v, want %v", got, want)
+	}
+}

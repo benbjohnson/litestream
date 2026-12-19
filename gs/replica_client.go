@@ -9,7 +9,7 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
-	"path"
+	"strings"
 	"sync"
 	"time"
 
@@ -117,9 +117,15 @@ func (c *ReplicaClient) DeleteAll(ctx context.Context) error {
 		return err
 	}
 
-	// Iterate over every object and delete it.
+	// Iterate over every object under the configured path prefix and delete it.
+	// When Path is empty, scope deletion to "ltx/" so root-level LTX files are
+	// removed without deleting unrelated objects in the bucket.
+	prefix := litestream.LTXDir("") + "/"
+	if c.Path != "" {
+		prefix = strings.TrimRight(c.Path, "/") + "/"
+	}
 	internal.OperationTotalCounterVec.WithLabelValues(ReplicaClientType, "LIST").Inc()
-	for it := c.bkt.Objects(ctx, &storage.Query{Prefix: c.Path + "/"}); ; {
+	for it := c.bkt.Objects(ctx, &storage.Query{Prefix: prefix}); ; {
 		attrs, err := it.Next()
 		if errors.Is(err, iterator.Done) {
 			break
@@ -154,7 +160,7 @@ func (c *ReplicaClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, 
 		query.StartOffset = query.Prefix + seek.String()
 	}
 
-	return newLTXFileIterator(c.bkt.Objects(ctx, query), c, level), nil
+	return newLTXFileIterator(c.bkt.Objects(ctx, query), c, level, query.Prefix), nil
 }
 
 // WriteLTXFile writes an LTX file from rd to a remote path.
@@ -262,15 +268,17 @@ type ltxFileIterator struct {
 	it     *storage.ObjectIterator
 	client *ReplicaClient
 	level  int
+	prefix string
 	info   *ltx.FileInfo
 	err    error
 }
 
-func newLTXFileIterator(it *storage.ObjectIterator, client *ReplicaClient, level int) *ltxFileIterator {
+func newLTXFileIterator(it *storage.ObjectIterator, client *ReplicaClient, level int, prefix string) *ltxFileIterator {
 	return &ltxFileIterator{
 		it:     it,
 		client: client,
 		level:  level,
+		prefix: prefix,
 	}
 }
 
@@ -294,8 +302,14 @@ func (itr *ltxFileIterator) Next() bool {
 			return false
 		}
 
+		// Only accept direct children under the level prefix, otherwise skip nested objects.
+		rel, ok := strings.CutPrefix(attrs.Name, itr.prefix)
+		if !ok || strings.Contains(rel, "/") {
+			continue
+		}
+
 		// Parse index & offset, otherwise skip to the next object.
-		minTXID, maxTXID, err := ltx.ParseFilename(path.Base(attrs.Name))
+		minTXID, maxTXID, err := ltx.ParseFilename(rel)
 		if err != nil {
 			continue
 		}
