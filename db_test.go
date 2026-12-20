@@ -1079,6 +1079,425 @@ func TestDB_ResumeFromSnapshotHeadAfterRestore(t *testing.T) {
 	}
 }
 
+type compactedHeadCase struct {
+	name          string
+	writes        int
+	compactLevels []int
+	expired       func() []*ltx.FileInfo
+}
+
+func compactedHeadCases() []compactedHeadCase {
+	l0 := func(minTXID, maxTXID ltx.TXID) []*ltx.FileInfo {
+		var a []*ltx.FileInfo
+		for txID := minTXID; txID <= maxTXID; txID++ {
+			a = append(a, &ltx.FileInfo{Level: 0, MinTXID: txID, MaxTXID: txID})
+		}
+		return a
+	}
+	return []compactedHeadCase{
+		{
+			name:          "EmptyL0_L1Head",
+			writes:        3,
+			compactLevels: []int{1},
+			expired:       func() []*ltx.FileInfo { return l0(2, 4) },
+		},
+		{
+			name:          "StaleL0_L2Head",
+			writes:        9,
+			compactLevels: []int{1, 2},
+			expired: func() []*ltx.FileInfo {
+				return append(l0(3, 10), &ltx.FileInfo{Level: 1, MinTXID: 2, MaxTXID: 10})
+			},
+		},
+		{
+			name:          "EmptyL0_L3Head",
+			writes:        5,
+			compactLevels: []int{1, 2, 3},
+			expired: func() []*ltx.FileInfo {
+				return append(l0(2, 6),
+					&ltx.FileInfo{Level: 1, MinTXID: 2, MaxTXID: 6},
+					&ltx.FileInfo{Level: 2, MinTXID: 2, MaxTXID: 6})
+			},
+		},
+	}
+}
+
+func (tc compactedHeadCase) headTXID() ltx.TXID { return ltx.TXID(tc.writes + 1) }
+
+func (tc compactedHeadCase) build(t *testing.T) (client litestream.ReplicaClient, restoredPath string) {
+	t.Helper()
+	ctx := t.Context()
+	db0, sqldb0 := testingutil.MustOpenDBs(t)
+	defer testingutil.MustCloseDBs(t, db0, sqldb0)
+
+	if _, err := sqldb0.ExecContext(ctx, `CREATE TABLE t (id INT);`); err != nil {
+		t.Fatal(err)
+	} else if err := db0.SyncAndWait(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for id := 1; id <= tc.writes; id++ {
+		if _, err := sqldb0.ExecContext(ctx, `INSERT INTO t (id) VALUES (?);`, id); err != nil {
+			t.Fatal(err)
+		} else if err := db0.SyncAndWait(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, level := range tc.compactLevels {
+		if _, err := db0.Compact(ctx, level); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	client = db0.Replica.Client
+	if err := client.DeleteLTXFiles(ctx, tc.expired()); err != nil {
+		t.Fatal(err)
+	}
+
+	restoredPath = filepath.Join(t.TempDir(), "restored", "db")
+	if err := db0.Replica.Restore(ctx, litestream.RestoreOptions{
+		OutputPath:     restoredPath,
+		IntegrityCheck: litestream.IntegrityCheckQuick,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return client, restoredPath
+}
+
+func openCompactedHeadPublisher(t *testing.T, path string, client litestream.ReplicaClient) *litestream.DB {
+	t.Helper()
+	db := testingutil.NewDB(t, path)
+	db.MonitorInterval = 0
+	db.ShutdownSyncTimeout = 0
+	db.Replica = litestream.NewReplica(db)
+	db.Replica.Client = client
+	db.Replica.MonitorEnabled = false
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+func mustRemoteLTXRanges(t *testing.T, client litestream.ReplicaClient, level int) [][2]ltx.TXID {
+	t.Helper()
+	itr, err := client.LTXFiles(t.Context(), level, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var a [][2]ltx.TXID
+	for itr.Next() {
+		a = append(a, [2]ltx.TXID{itr.Item().MinTXID, itr.Item().MaxTXID})
+	}
+	if err := errors.Join(itr.Err(), itr.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+func mustRestoredRowCount(t *testing.T, r *litestream.Replica) int {
+	t.Helper()
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "verify", "db")
+	if err := r.Restore(ctx, litestream.RestoreOptions{
+		OutputPath:     path,
+		IntegrityCheck: litestream.IntegrityCheckFull,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sqldb := testingutil.MustOpenSQLDB(t, path)
+	defer testingutil.MustCloseSQLDB(t, sqldb)
+	var n int
+	if err := sqldb.QueryRowContext(ctx, `SELECT COUNT(*) FROM t;`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+type levelRecordingClient struct {
+	litestream.ReplicaClient
+	mu        sync.Mutex
+	lists     map[int]int
+	writes    []ltx.FileInfo
+	failWrite int
+}
+
+func (c *levelRecordingClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+	c.mu.Lock()
+	if c.lists == nil {
+		c.lists = make(map[int]int)
+	}
+	c.lists[level]++
+	c.mu.Unlock()
+	return c.ReplicaClient.LTXFiles(ctx, level, seek, useMetadata)
+}
+
+func (c *levelRecordingClient) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+	c.mu.Lock()
+	fail := c.failWrite > 0
+	if fail {
+		c.failWrite--
+	}
+	c.mu.Unlock()
+	if fail {
+		return nil, errors.New("injected write failure")
+	}
+	info, err := c.ReplicaClient.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
+	if err == nil {
+		c.mu.Lock()
+		c.writes = append(c.writes, ltx.FileInfo{Level: level, MinTXID: minTXID, MaxTXID: maxTXID, Size: info.Size})
+		c.mu.Unlock()
+	}
+	return info, err
+}
+
+func (c *levelRecordingClient) take() (lists map[int]int, writes []ltx.FileInfo) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	lists, writes = c.lists, c.writes
+	c.lists, c.writes = nil, nil
+	return lists, writes
+}
+
+func TestDB_ResumeFromCompactedHead(t *testing.T) {
+	for _, tc := range compactedHeadCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			baseClient, restoredPath := tc.build(t)
+			client := &levelRecordingClient{ReplicaClient: baseClient}
+			head := tc.headTXID()
+
+			db1 := openCompactedHeadPublisher(t, restoredPath, client)
+			sqldb1 := testingutil.MustOpenSQLDB(t, restoredPath)
+			defer testingutil.MustCloseSQLDB(t, sqldb1)
+
+			rows := tc.writes
+			insert := func() {
+				t.Helper()
+				rows++
+				if _, err := sqldb1.ExecContext(ctx, `INSERT INTO t (id) VALUES (?);`, rows); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			insert()
+			if err := db1.SyncAndWait(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			lists, writes := client.take()
+			if len(writes) != 1 || writes[0].Level != litestream.SnapshotLevel || writes[0].MinTXID != 1 || writes[0].MaxTXID != head+1 {
+				t.Fatalf("adoption uploads=%+v, want one L9 [1,%d]", writes, head+1)
+			}
+			for level := 1; level < litestream.SnapshotLevel; level++ {
+				if lists[level] > 1 {
+					t.Fatalf("L%d listed %d times during adoption, want at most 1", level, lists[level])
+				}
+			}
+			for _, r := range mustRemoteLTXRanges(t, client, 0) {
+				if r[1] > head {
+					t.Fatalf("unexpected remote L0 file [%d,%d] above adopted head %d", r[0], r[1], head)
+				}
+			}
+			if st, err := db1.SyncStatus(ctx); err != nil {
+				t.Fatal(err)
+			} else if !st.InSync || st.LocalTXID != head+1 || st.RemoteTXID != head+1 {
+				t.Fatalf("SyncStatus=%+v, want in sync at %d", st, head+1)
+			}
+			if got := mustRestoredRowCount(t, db1.Replica); got != rows {
+				t.Fatalf("restored rows=%d, want %d", got, rows)
+			}
+
+			for range 3 {
+				insert()
+				if err := db1.SyncAndWait(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for level := 1; level <= 2; level++ {
+				for range 2 {
+					if _, err := db1.Compact(ctx, level); err != nil && !errors.Is(err, litestream.ErrNoCompaction) {
+						t.Fatalf("compact L%d: %v", level, err)
+					}
+				}
+				if got := mustRestoredRowCount(t, db1.Replica); got != rows {
+					t.Fatalf("restored rows after L%d compaction=%d, want %d", level, got, rows)
+				}
+			}
+			for level := 1; level <= 2; level++ {
+				ranges := mustRemoteLTXRanges(t, client, level)
+				if len(ranges) == 0 || ranges[len(ranges)-1] != [2]ltx.TXID{head + 2, head + 4} {
+					t.Fatalf("L%d ranges=%v, want last [%d,%d]", level, ranges, head+2, head+4)
+				}
+			}
+
+			if err := db1.Close(ctx); err != nil {
+				t.Fatal(err)
+			}
+			client.take()
+			db1 = openCompactedHeadPublisher(t, restoredPath, client)
+			defer testingutil.MustCloseDB(t, db1)
+			if err := db1.SyncAndWait(ctx); err != nil {
+				t.Fatal(err)
+			}
+			lists, writes = client.take()
+			if len(writes) != 0 {
+				t.Fatalf("healthy restart uploads=%+v, want none", writes)
+			}
+			for level := 2; level < litestream.SnapshotLevel; level++ {
+				if lists[level] != 0 {
+					t.Fatalf("L%d listed %d times on healthy restart, want 0", level, lists[level])
+				}
+			}
+
+			insert()
+			if err := db1.SyncAndWait(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if _, writes = client.take(); len(writes) != 1 || writes[0].Level != 0 || writes[0].MinTXID != head+5 {
+				t.Fatalf("post-restart uploads=%+v, want one L0 [%d,%d]", writes, head+5, head+5)
+			}
+			if got := mustRestoredRowCount(t, db1.Replica); got != rows {
+				t.Fatalf("restored rows after restart=%d, want %d", got, rows)
+			}
+		})
+	}
+}
+
+func TestDB_ResumeFromCompactedHead_UploadFailure(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		for _, tc := range compactedHeadCases() {
+			name := tc.name + "/Retry"
+			if restart {
+				name = tc.name + "/Restart"
+			}
+			t.Run(name, func(t *testing.T) {
+				ctx := t.Context()
+				baseClient, restoredPath := tc.build(t)
+				client := &levelRecordingClient{ReplicaClient: baseClient, failWrite: 1}
+				head := tc.headTXID()
+
+				db1 := openCompactedHeadPublisher(t, restoredPath, client)
+				sqldb1 := testingutil.MustOpenSQLDB(t, restoredPath)
+				defer testingutil.MustCloseSQLDB(t, sqldb1)
+
+				if _, err := sqldb1.ExecContext(ctx, `INSERT INTO t (id) VALUES (?);`, tc.writes+1); err != nil {
+					t.Fatal(err)
+				}
+				if err := db1.SyncAndWait(ctx); err == nil {
+					t.Fatal("expected injected upload failure")
+				}
+				if st, err := db1.SyncStatus(ctx); err != nil {
+					t.Fatal(err)
+				} else if st.InSync {
+					t.Fatalf("SyncStatus=%+v, want not in sync after failed upload", st)
+				}
+
+				if restart {
+					client.mu.Lock()
+					client.failWrite = 1
+					client.mu.Unlock()
+					if err := db1.Close(ctx); err != nil {
+						t.Logf("close after failed upload: %v", err)
+					}
+					client.mu.Lock()
+					client.failWrite = 0
+					client.mu.Unlock()
+					db1 = openCompactedHeadPublisher(t, restoredPath, client)
+				}
+				defer func() { testingutil.MustCloseDB(t, db1) }()
+
+				if _, err := sqldb1.ExecContext(ctx, `INSERT INTO t (id) VALUES (?);`, tc.writes+2); err != nil {
+					t.Fatal(err)
+				}
+				if err := db1.SyncAndWait(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if st, err := db1.SyncStatus(ctx); err != nil {
+					t.Fatal(err)
+				} else if !st.InSync || st.LocalTXID != head+2 {
+					t.Fatalf("SyncStatus=%+v, want in sync at %d", st, head+2)
+				}
+				if got, want := mustRestoredRowCount(t, db1.Replica), tc.writes+2; got != want {
+					t.Fatalf("restored rows=%d, want %d", got, want)
+				}
+
+				pinnedPath := filepath.Join(t.TempDir(), "pinned", "db")
+				if err := db1.Replica.Restore(ctx, litestream.RestoreOptions{
+					OutputPath:     pinnedPath,
+					TXID:           head + 1,
+					IntegrityCheck: litestream.IntegrityCheckFull,
+				}); err != nil {
+					t.Fatalf("pinned restore at %d: %v", head+1, err)
+				}
+			})
+		}
+	}
+}
+
+func TestDB_ResumeFromCompactedHead_Follow(t *testing.T) {
+	for _, tc := range compactedHeadCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			client, restoredPath := tc.build(t)
+
+			followerPath := filepath.Join(t.TempDir(), "follower", "db")
+			followCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			follower := litestream.NewReplicaWithClient(nil, client)
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- follower.Restore(followCtx, litestream.RestoreOptions{
+					OutputPath:     followerPath,
+					Follow:         true,
+					FollowInterval: 20 * time.Millisecond,
+				})
+			}()
+
+			followerRows := func() (n int) {
+				if _, err := os.Stat(followerPath); err != nil {
+					return -1
+				}
+				sqldb := testingutil.MustOpenSQLDB(t, followerPath)
+				defer testingutil.MustCloseSQLDB(t, sqldb)
+				if err := sqldb.QueryRowContext(ctx, `SELECT COUNT(*) FROM t;`).Scan(&n); err != nil {
+					return -1
+				}
+				return n
+			}
+			waitForRows := func(want int) {
+				t.Helper()
+				deadline := time.Now().Add(10 * time.Second)
+				for time.Now().Before(deadline) {
+					if followerRows() == want {
+						return
+					}
+					select {
+					case err := <-errCh:
+						t.Fatalf("follower exited: %v", err)
+					case <-time.After(20 * time.Millisecond):
+					}
+				}
+				t.Fatalf("follower rows=%d, want %d", followerRows(), want)
+			}
+			waitForRows(tc.writes)
+
+			db1 := openCompactedHeadPublisher(t, restoredPath, client)
+			defer testingutil.MustCloseDB(t, db1)
+			sqldb1 := testingutil.MustOpenSQLDB(t, restoredPath)
+			defer testingutil.MustCloseSQLDB(t, sqldb1)
+
+			for id := tc.writes + 1; id <= tc.writes+3; id++ {
+				if _, err := sqldb1.ExecContext(ctx, `INSERT INTO t (id) VALUES (?);`, id); err != nil {
+					t.Fatal(err)
+				}
+				if err := db1.SyncAndWait(ctx); err != nil {
+					t.Fatal(err)
+				}
+				waitForRows(id)
+			}
+		})
+	}
+}
+
 func TestDB_SnapshotAlwaysWrites(t *testing.T) {
 	db, sqldb := testingutil.MustOpenDBs(t)
 	defer testingutil.MustCloseDBs(t, db, sqldb)
