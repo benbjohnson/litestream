@@ -56,6 +56,7 @@ var (
 	ErrInvalidSyncInterval             = errors.New("sync interval must be greater than 0")
 	ErrInvalidL0Retention              = errors.New("l0 retention must not be negative")
 	ErrInvalidL0RetentionCheckInterval = errors.New("l0 retention check interval must be greater than 0")
+	ErrInvalidShutdownTimeout          = errors.New("shutdown-timeout must be >= 0")
 	ErrInvalidShutdownSyncTimeout      = errors.New("shutdown-sync-timeout must be >= 0")
 	ErrInvalidShutdownSyncInterval     = errors.New("shutdown sync interval must be greater than 0")
 	ErrInvalidHeartbeatURL             = errors.New("heartbeat URL must be a valid HTTP or HTTPS URL")
@@ -299,7 +300,7 @@ type Config struct {
 	MCPAllowDaemonMutations       bool   `yaml:"mcp-allow-daemon-mutations"`
 
 	// Shutdown sync retry settings
-	ShutdownTimeout      time.Duration  `yaml:"-"`
+	ShutdownTimeout      time.Duration  `yaml:"shutdown-timeout"`
 	ShutdownSyncTimeout  *time.Duration `yaml:"shutdown-sync-timeout"`
 	ShutdownSyncInterval *time.Duration `yaml:"shutdown-sync-interval"`
 
@@ -429,6 +430,13 @@ func (c *Config) Validate() error {
 			Err:   ErrInvalidL0RetentionCheckInterval,
 			Field: "l0-retention-check-interval",
 			Value: *c.L0RetentionCheckInterval,
+		}
+	}
+	if c.ShutdownTimeout < 0 {
+		return &ConfigValidationError{
+			Err:   ErrInvalidShutdownTimeout,
+			Field: "shutdown-timeout",
+			Value: c.ShutdownTimeout,
 		}
 	}
 	if c.ShutdownSyncTimeout != nil && *c.ShutdownSyncTimeout < 0 {
@@ -727,8 +735,7 @@ func parseConfig(r io.Reader, expandEnv, initLogging bool) (_ Config, err error)
 	}
 
 	var raw struct {
-		Snapshot        *SnapshotConfig `yaml:"snapshot"`
-		ShutdownTimeout any             `yaml:"shutdown-timeout"`
+		Snapshot *SnapshotConfig `yaml:"snapshot"`
 	}
 	if err := yaml.Unmarshal(buf, &raw); err != nil {
 		return config, err
@@ -746,6 +753,7 @@ func parseConfig(r io.Reader, expandEnv, initLogging bool) (_ Config, err error)
 	defaultSnapshotRetention := config.Snapshot.Retention
 	defaultL0Retention := config.L0Retention
 	defaultL0RetentionCheckInterval := config.L0RetentionCheckInterval
+	defaultShutdownTimeout := config.ShutdownTimeout
 
 	if err := yaml.Unmarshal(buf, &config); err != nil {
 		return config, err
@@ -763,6 +771,9 @@ func parseConfig(r io.Reader, expandEnv, initLogging bool) (_ Config, err error)
 	}
 	if config.L0RetentionCheckInterval == nil {
 		config.L0RetentionCheckInterval = defaultL0RetentionCheckInterval
+	}
+	if config.ShutdownTimeout == 0 {
+		config.ShutdownTimeout = defaultShutdownTimeout
 	}
 	if err := config.applyDBSnapshotConfig(globalSnapshotIntervalSet, globalSnapshotRetentionSet); err != nil {
 		return config, err
@@ -789,18 +800,6 @@ func parseConfig(r io.Reader, expandEnv, initLogging bool) (_ Config, err error)
 	}
 	if err := config.Validate(); err != nil {
 		return config, err
-	}
-
-	if raw.ShutdownTimeout != nil {
-		value, ok := raw.ShutdownTimeout.(string)
-		timeout, err := time.ParseDuration(value)
-		if !ok || err != nil || timeout <= 0 {
-			if initLogging {
-				slog.Warn("invalid shutdown-timeout; using default", "value", raw.ShutdownTimeout, "default", config.ShutdownTimeout)
-			}
-		} else {
-			config.ShutdownTimeout = timeout
-		}
 	}
 
 	if initLogging {
