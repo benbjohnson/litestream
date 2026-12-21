@@ -246,6 +246,11 @@ func (c *ReplicaClient) Close() error {
 	return nil
 }
 
+// ltxPrefix returns the normalized object name prefix for LTX files managed by this client.
+func (c *ReplicaClient) ltxPrefix() string {
+	return litestream.LTXDir(c.Path) + "/"
+}
+
 // ltxPath returns the object path for an LTX file.
 func (c *ReplicaClient) ltxPath(level int, minTXID, maxTXID ltx.TXID) string {
 	return litestream.LTXFilePath(c.Path, level, minTXID, maxTXID)
@@ -253,30 +258,39 @@ func (c *ReplicaClient) ltxPath(level int, minTXID, maxTXID ltx.TXID) string {
 
 // parseLTXPath parses an LTX object path and returns level, minTXID, and maxTXID.
 func (c *ReplicaClient) parseLTXPath(objPath string) (level int, minTXID, maxTXID ltx.TXID, err error) {
-	// Remove the base path prefix if present
-	if c.Path != "" && strings.HasPrefix(objPath, c.Path+"/") {
-		objPath = strings.TrimPrefix(objPath, c.Path+"/")
-	}
-
-	// Expected format: "ltx/<level>/<minTXID>-<maxTXID>.ltx"
-	parts := strings.Split(objPath, "/")
-	if len(parts) < 3 || parts[0] != "ltx" {
+	rel, ok := strings.CutPrefix(objPath, c.ltxPrefix())
+	if !ok {
 		return 0, 0, 0, fmt.Errorf("invalid ltx path: %s", objPath)
 	}
+	return parseRelativeLTXPath(rel)
+}
 
-	// Parse level
-	if level, err = strconv.Atoi(parts[1]); err != nil {
-		return 0, 0, 0, fmt.Errorf("invalid level in path %s: %w", objPath, err)
+// parseRelativeLTXPath parses "<level>/<minTXID>-<maxTXID>.ltx" relative to ltxPrefix.
+func parseRelativeLTXPath(rel string) (level int, minTXID, maxTXID ltx.TXID, err error) {
+	levelStr, filename, ok := strings.Cut(rel, "/")
+	if !ok {
+		return 0, 0, 0, fmt.Errorf("invalid ltx path: %s", rel)
 	}
 
-	// Parse filename (minTXID-maxTXID.ltx)
-	filename := parts[2]
-	minTXIDVal, maxTXIDVal, err := ltx.ParseFilename(filename)
+	level, err = strconv.Atoi(levelStr)
+	if err != nil || level < 0 || strconv.Itoa(level) != levelStr {
+		return 0, 0, 0, fmt.Errorf("invalid level in path %s", rel)
+	}
+
+	minTXID, maxTXID, err = parseLTXFilename(filename)
 	if err != nil {
-		return 0, 0, 0, fmt.Errorf("invalid filename in path %s: %w", objPath, err)
+		return 0, 0, 0, fmt.Errorf("invalid filename in path %s: %w", rel, err)
 	}
 
-	return level, minTXIDVal, maxTXIDVal, nil
+	return level, minTXID, maxTXID, nil
+}
+
+// parseLTXFilename parses a bare "<minTXID>-<maxTXID>.ltx" filename (without path separators).
+func parseLTXFilename(filename string) (minTXID, maxTXID ltx.TXID, err error) {
+	if strings.Contains(filename, "/") {
+		return 0, 0, fmt.Errorf("invalid ltx filename: %s", filename)
+	}
+	return ltx.ParseFilename(filename)
 }
 
 // LTXFiles returns an iterator of all LTX files on the replica for a given level.
@@ -299,22 +313,19 @@ func (c *ReplicaClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, 
 		}
 	}
 
-	prefix := litestream.LTXLevelDir(c.Path, level) + "/"
+	levelPrefix := c.ltxPrefix() + strconv.Itoa(level) + "/"
 	fileInfos := make([]*ltx.FileInfo, 0, len(objectList))
 
 	for _, objInfo := range objectList {
-		// Filter by level prefix
-		if !strings.HasPrefix(objInfo.Name, prefix) {
+		// Filter by level prefix and parse the remaining bare filename
+		filename, ok := strings.CutPrefix(objInfo.Name, levelPrefix)
+		if !ok {
 			continue
 		}
 
-		fileLevel, minTXID, maxTXID, err := c.parseLTXPath(objInfo.Name)
+		minTXID, maxTXID, err := parseLTXFilename(filename)
 		if err != nil {
 			continue // Skip invalid paths
-		}
-
-		if fileLevel != level {
-			continue
 		}
 
 		// Apply seek filter
@@ -334,7 +345,7 @@ func (c *ReplicaClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, 
 		}
 
 		fileInfos = append(fileInfos, &ltx.FileInfo{
-			Level:     fileLevel,
+			Level:     level,
 			MinTXID:   minTXID,
 			MaxTXID:   maxTXID,
 			Size:      int64(objInfo.Size),
@@ -454,7 +465,7 @@ func (c *ReplicaClient) DeleteLTXFiles(ctx context.Context, a []*ltx.FileInfo) e
 	return nil
 }
 
-// DeleteAll deletes all files in the object store.
+// DeleteAll deletes all LTX files for this replica's path in the object store.
 func (c *ReplicaClient) DeleteAll(ctx context.Context) error {
 	if err := c.Init(ctx); err != nil {
 		return err
@@ -471,7 +482,15 @@ func (c *ReplicaClient) DeleteAll(ctx context.Context) error {
 		}
 	}
 
+	prefix := c.ltxPrefix()
 	for _, objInfo := range objectList {
+		rel, ok := strings.CutPrefix(objInfo.Name, prefix)
+		if !ok {
+			continue
+		}
+		if _, _, _, err := parseRelativeLTXPath(rel); err != nil {
+			continue
+		}
 		if err := c.objectStore.Delete(ctx, objInfo.Name); err != nil {
 			if !isNotFoundError(err) {
 				return fmt.Errorf("failed to delete object %s: %w", objInfo.Name, err)
