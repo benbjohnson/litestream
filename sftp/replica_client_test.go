@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -849,8 +850,12 @@ func startStallingServer(t *testing.T, c *ReplicaClient, stall byte) <-chan stru
 						return
 					}
 					go func() { _ = server.Serve() }()
-					go func() { _, _ = io.Copy(ch, proxyConn) }()
 					go func() {
+						defer ch.Close()
+						_, _ = io.Copy(ch, proxyConn)
+					}()
+					go func() {
+						defer proxyConn.Close()
 						for {
 							pkt, err := readPacket(ch)
 							if err != nil {
@@ -869,4 +874,649 @@ func startStallingServer(t *testing.T, c *ReplicaClient, stall byte) <-chan stru
 		}
 	}()
 	return stalled
+}
+
+// startSilentTCPListener accepts TCP connections and never sends an SSH banner,
+// closing accepted connections on test cleanup. The returned channel is closed
+// once the first connection is accepted.
+func startSilentTCPListener(t *testing.T) (string, <-chan struct{}) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted, done := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		close(done)
+		_ = ln.Close()
+		wg.Wait()
+	})
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			once.Do(func() { close(accepted) })
+			wg.Add(1)
+			go func(nc net.Conn) {
+				defer wg.Done()
+				<-done
+				_ = nc.Close()
+			}(conn)
+		}
+	}()
+	return ln.Addr().String(), accepted
+}
+
+func TestReplicaClient_Init_DialTimeout(t *testing.T) {
+	addr, accepted := startSilentTCPListener(t)
+
+	c := NewReplicaClient()
+	c.Host = addr
+	c.User = "user"
+	c.DialTimeout = 100 * time.Millisecond
+
+	start := time.Now()
+	err := c.Init(t.Context())
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Init() err=%v, want context.DeadlineExceeded", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("Init() took %v, want prompt return near DialTimeout", elapsed)
+	}
+	select {
+	case <-accepted:
+	default:
+		t.Fatal("listener never accepted TCP connection")
+	}
+}
+
+func TestReplicaClient_Init_ContextCancel(t *testing.T) {
+	addr, accepted := startSilentTCPListener(t)
+
+	c := NewReplicaClient()
+	c.Host = addr
+	c.User = "user"
+	c.DialTimeout = 30 * time.Second
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	errc := make(chan error, 1)
+	go func() {
+		errc <- c.Init(ctx)
+	}()
+
+	select {
+	case <-accepted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("listener never accepted TCP connection")
+	}
+
+	cancel()
+	select {
+	case err := <-errc:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Init() err=%v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Init() remained blocked after context cancellation")
+	}
+}
+
+func TestReplicaClient_Init_CloseDoesNotDeadlock(t *testing.T) {
+	addr, accepted := startSilentTCPListener(t)
+
+	c := NewReplicaClient()
+	c.Host = addr
+	c.User = "user"
+	c.DialTimeout = 30 * time.Second
+
+	errc := make(chan error, 1)
+	go func() {
+		errc <- c.Init(t.Context())
+	}()
+
+	select {
+	case <-accepted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("listener never accepted TCP connection")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- c.Close()
+	}()
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close() err=%v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close() deadlocked while Init() was connecting")
+	}
+
+	select {
+	case err := <-errc:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("Init() err=%v, want net.ErrClosed", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Init() remained blocked after Close()")
+	}
+}
+
+func TestReplicaClient_Init_StalledSFTPInit(t *testing.T) {
+	// stall=1 is SSH_FXP_INIT: SSH handshake completes, "sftp" subsystem is
+	// accepted, and the server never sends SSH_FXP_VERSION.
+	t.Run("DialTimeout", func(t *testing.T) {
+		c := NewReplicaClient()
+		c.Path = t.TempDir()
+		c.DialTimeout = 150 * time.Millisecond
+		stalled := startStallingServer(t, c, 1)
+
+		start := time.Now()
+		err := c.Init(t.Context())
+		elapsed := time.Since(start)
+
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Init() err=%v, want context.DeadlineExceeded", err)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("Init() took %v, want prompt return near DialTimeout", elapsed)
+		}
+		select {
+		case <-stalled:
+		default:
+			t.Fatal("server never stalled on SSH_FXP_INIT")
+		}
+	})
+
+	t.Run("ContextCancel", func(t *testing.T) {
+		c := NewReplicaClient()
+		c.Path = t.TempDir()
+		c.DialTimeout = 30 * time.Second
+		stalled := startStallingServer(t, c, 1)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		errc := make(chan error, 1)
+		go func() {
+			errc <- c.Init(ctx)
+		}()
+
+		select {
+		case <-stalled:
+		case <-time.After(5 * time.Second):
+			t.Fatal("server never stalled on SSH_FXP_INIT")
+		}
+
+		cancel()
+		select {
+		case err := <-errc:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("Init() err=%v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Init() remained blocked on SFTP init after context cancellation")
+		}
+	})
+}
+
+func TestReplicaClient_Init_ClearsDeadlineAfterConnect(t *testing.T) {
+	c := NewReplicaClient()
+	c.Path = t.TempDir()
+	c.DialTimeout = 150 * time.Millisecond
+	startStallingServer(t, c, 0)
+
+	if err := c.Init(t.Context()); err != nil {
+		t.Fatalf("Init() err=%v", err)
+	}
+	defer func() { _ = c.Close() }()
+
+	// Wait past DialTimeout to ensure the connection deadline was cleared.
+	time.Sleep(200 * time.Millisecond)
+
+	itr, err := c.LTXFiles(t.Context(), 0, 0, false)
+	if err != nil {
+		t.Fatalf("LTXFiles() after DialTimeout elapsed: %v", err)
+	}
+	_ = itr.Close()
+}
+
+// TestReplicaClient_Close_PeerWithholdsEOFAfterVersion verifies that closing a
+// connection whose peer sends SSH_FXP_VERSION and then never sends channel EOF
+// returns promptly and closes the underlying SSH transport before test cleanup.
+func TestReplicaClient_Close_PeerWithholdsEOFAfterVersion(t *testing.T) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverCfg := &ssh.ServerConfig{NoClientAuth: true}
+	serverCfg.AddHostKey(signer)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	disconnected := make(chan struct{})
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		close(done)
+		_ = ln.Close()
+		wg.Wait()
+	})
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		go func() {
+			<-done
+			_ = conn.Close()
+		}()
+
+		sshConn, chans, reqs, err := ssh.NewServerConn(conn, serverCfg)
+		if err != nil {
+			return
+		}
+		go ssh.DiscardRequests(reqs)
+		go func() {
+			for newCh := range chans {
+				ch, chReqs, err := newCh.Accept()
+				if err != nil {
+					return
+				}
+				go func() {
+					for req := range chReqs {
+						_ = req.Reply(req.Type == "subsystem", nil)
+					}
+				}()
+				go func() {
+					// Read SSH_FXP_INIT and reply with SSH_FXP_VERSION, then intentionally
+					// withhold EOF on ch even after the client half-closes its side.
+					if _, err := readPacket(ch); err != nil {
+						return
+					}
+					if _, err := ch.Write([]byte{0, 0, 0, 5, 2, 0, 0, 0, 3}); err != nil {
+						return
+					}
+					_, _ = io.Copy(io.Discard, ch)
+					<-done
+				}()
+			}
+		}()
+
+		_ = sshConn.Wait()
+		close(disconnected)
+	}()
+
+	c := NewReplicaClient()
+	c.Host = ln.Addr().String()
+	c.User = "user"
+	c.HostKey = string(ssh.MarshalAuthorizedKey(signer.PublicKey()))
+
+	if err := c.Init(t.Context()); err != nil {
+		t.Fatalf("Init() err=%v", err)
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- c.Close()
+	}()
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close() err=%v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close() hung waiting for peer that withholds EOF after VERSION")
+	}
+
+	// Verify the peer observed the transport disconnect BEFORE fixture cleanup.
+	select {
+	case <-disconnected:
+	case <-time.After(2 * time.Second):
+		t.Fatal("peer did not observe disconnect after Close()")
+	}
+}
+
+type blockingLogHandler struct {
+	slog.Handler
+	match   string
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (h *blockingLogHandler) Handle(ctx context.Context, r slog.Record) error {
+	if r.Message == h.match {
+		h.once.Do(func() {
+			close(h.entered)
+			<-h.release
+		})
+	}
+	return h.Handler.Handle(ctx, r)
+}
+
+// TestReplicaClient_Init_CloseDuringPrep verifies that Close() invalidates a
+// caller already preparing to connect (before TCP dial) so it returns
+// net.ErrClosed with zero TCP accepts, while still allowing a subsequent Init.
+func TestReplicaClient_Init_CloseDuringPrep(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var accepts atomic.Int32
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepts.Add(1)
+			_ = conn.Close()
+		}
+	}()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	prev := slog.Default()
+	slog.SetDefault(slog.New(&blockingLogHandler{
+		Handler: slog.NewTextHandler(io.Discard, nil),
+		match:   "sftp host key not verified",
+		entered: entered,
+		release: release,
+	}))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	c := NewReplicaClient()
+	c.Host = ln.Addr().String()
+	c.User = "user"
+	c.HostKey = "" // triggers host-key warning during prep
+
+	errc := make(chan error, 1)
+	go func() {
+		errc <- c.Init(t.Context())
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Init() did not reach prep warning handler")
+	}
+
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close() err=%v", err)
+	}
+	close(release)
+
+	select {
+	case err := <-errc:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("Init() err=%v, want net.ErrClosed", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Init() did not return after prep release")
+	}
+
+	if got := accepts.Load(); got != 0 {
+		t.Fatalf("TCP accepts=%d, want 0 after Close() during prep", got)
+	}
+
+	// Verify intentional reuse after Close() still succeeds.
+	c.Path = t.TempDir()
+	startStallingServer(t, c, 0)
+	if err := c.Init(t.Context()); err != nil {
+		t.Fatalf("Init() after Close() err=%v", err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("second Close() err=%v", err)
+	}
+}
+
+func TestReplicaClient_Init_ConcurrentCallers(t *testing.T) {
+	t.Run("LiveWaiterRetriesWhenOwnerCancels", func(t *testing.T) {
+		_, key, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		signer, err := ssh.NewSignerFromKey(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		serverCfg := &ssh.ServerConfig{NoClientAuth: true}
+		serverCfg.AddHostKey(signer)
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		firstAccepted := make(chan struct{})
+		done := make(chan struct{})
+		var accepts atomic.Int32
+		var wg sync.WaitGroup
+		t.Cleanup(func() {
+			close(done)
+			_ = ln.Close()
+			wg.Wait()
+		})
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				n := accepts.Add(1)
+				wg.Add(1)
+				go func(nc net.Conn, attempt int32) {
+					defer wg.Done()
+					defer nc.Close()
+					go func() {
+						<-done
+						_ = nc.Close()
+					}()
+					if attempt == 1 {
+						// First attempt stalls silently before SSH banner.
+						close(firstAccepted)
+						<-done
+						return
+					}
+					// Second attempt completes SSH + SFTP cleanly.
+					sshConn, chans, reqs, err := ssh.NewServerConn(nc, serverCfg)
+					if err != nil {
+						return
+					}
+					defer sshConn.Close()
+					go ssh.DiscardRequests(reqs)
+					for newCh := range chans {
+						ch, chReqs, err := newCh.Accept()
+						if err != nil {
+							return
+						}
+						go func() {
+							for req := range chReqs {
+								_ = req.Reply(req.Type == "subsystem", nil)
+							}
+						}()
+						srv, err := sftp.NewServer(ch)
+						if err != nil {
+							return
+						}
+						go func() { _ = srv.Serve() }()
+					}
+				}(conn, n)
+			}
+		}()
+
+		c := NewReplicaClient()
+		c.Host = ln.Addr().String()
+		c.User = "user"
+		c.HostKey = string(ssh.MarshalAuthorizedKey(signer.PublicKey()))
+		c.DialTimeout = 30 * time.Second
+		t.Cleanup(func() { _ = c.Close() })
+
+		ownerCtx, cancelOwner := context.WithCancel(t.Context())
+		defer cancelOwner()
+
+		ownerErr := make(chan error, 1)
+		go func() {
+			ownerErr <- c.Init(ownerCtx)
+		}()
+
+		select {
+		case <-firstAccepted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("first connection never accepted")
+		}
+
+		// Launch waiter while owner is blocked on attempt 1 and wait until it
+		// deterministically enters the select on p.done / ctx.Done().
+		waitCtx := &signalingContext{Context: t.Context(), entered: make(chan struct{})}
+		waiterErr := make(chan error, 1)
+		go func() {
+			waiterErr <- c.Init(waitCtx)
+		}()
+
+		select {
+		case <-waitCtx.entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("waiter did not attach to pending connect")
+		}
+		cancelOwner()
+
+		select {
+		case err := <-ownerErr:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("owner Init() err=%v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("owner Init() did not return after cancel")
+		}
+
+		select {
+		case err := <-waiterErr:
+			if err != nil {
+				t.Fatalf("waiter Init() err=%v, want nil after retry", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("waiter Init() did not retry and succeed")
+		}
+
+		if got := accepts.Load(); got != 2 {
+			t.Fatalf("TCP accepts=%d, want 2 (1 canceled + 1 waiter retry)", got)
+		}
+	})
+}
+
+// signalingContext closes entered the first time Done() is called, providing a
+// deterministic barrier when a waiter enters the select in getConn.
+type signalingContext struct {
+	context.Context
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (c *signalingContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.entered) })
+	return c.Context.Done()
+}
+
+// TestReplicaClient_Init_WaiterDoesNotReopenAfterClose verifies that a waiter
+// paused on an in-flight connect does not reopen a connection if Close() runs
+// after the owner finishes (either succeeding or canceling) and before the
+// waiter re-enters the loop.
+func TestReplicaClient_Init_WaiterDoesNotReopenAfterClose(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		ownerCanceled bool
+	}{
+		{name: "OwnerSucceeds", ownerCanceled: false},
+		{name: "OwnerCancels", ownerCanceled: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := NewReplicaClient()
+			c.Host = "127.0.0.1:1"
+			c.User = "user"
+
+			p := &pendingConn{
+				done:   make(chan struct{}),
+				cancel: func() {},
+			}
+			c.mu.Lock()
+			c.pending = p
+			c.mu.Unlock()
+
+			waitCtx := &signalingContext{Context: t.Context(), entered: make(chan struct{})}
+			waiterErr := make(chan error, 1)
+			go func() {
+				waiterErr <- c.Init(waitCtx)
+			}()
+
+			select {
+			case <-waitCtx.entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("waiter did not attach to pending connect")
+			}
+
+			// Simulate owner completing before Close() runs.
+			c.mu.Lock()
+			c.pending = nil
+			if tt.ownerCanceled {
+				p.err = context.Canceled
+				p.ownerCanceled = true
+			} else {
+				c.conn = &replicaConn{}
+			}
+			c.mu.Unlock()
+
+			// Close() detaches the connection (or sees empty cache) and advances closeGen.
+			if err := c.Close(); err != nil {
+				t.Fatalf("Close() err=%v", err)
+			}
+
+			// Release the waiter after Close() has already returned.
+			close(p.done)
+
+			select {
+			case err := <-waiterErr:
+				if !errors.Is(err, net.ErrClosed) {
+					t.Fatalf("waiter Init() err=%v, want net.ErrClosed", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("waiter Init() did not return after p.done closed")
+			}
+
+			c.mu.Lock()
+			gotConn, gotPending := c.conn, c.pending
+			c.mu.Unlock()
+			if gotConn != nil || gotPending != nil {
+				t.Fatalf("expected empty cache after Close(), got conn=%v pending=%v", gotConn, gotPending)
+			}
+		})
+	}
 }
