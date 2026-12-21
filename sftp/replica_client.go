@@ -40,9 +40,11 @@ var _ litestream.ReplicaClient = (*ReplicaClient)(nil)
 
 // ReplicaClient stores and retrieves LTX files over SFTP.
 type ReplicaClient struct {
-	mu     sync.Mutex
-	conn   *replicaConn
-	logger *slog.Logger
+	mu       sync.Mutex
+	conn     *replicaConn
+	pending  *pendingConn
+	closeGen uint64
+	logger   *slog.Logger
 
 	// SFTP connection info
 	Host        string
@@ -61,6 +63,39 @@ type ReplicaClient struct {
 type replicaConn struct {
 	sftp *sftp.Client
 	ssh  *ssh.Client
+}
+
+// close shuts down the underlying SSH transport before closing the SFTP client
+// so a peer that withholds channel EOF cannot block cleanup indefinitely.
+func (rc *replicaConn) close() error {
+	if rc.ssh == nil {
+		if rc.sftp != nil {
+			return rc.sftp.Close()
+		}
+		return nil
+	}
+
+	var err error
+	if sshErr := rc.ssh.Close(); sshErr != nil && !errors.Is(sshErr, net.ErrClosed) && !errors.Is(sshErr, io.EOF) {
+		err = errors.Join(err, sshErr)
+	}
+	if rc.sftp != nil {
+		if sftpErr := rc.sftp.Close(); sftpErr != nil &&
+			!errors.Is(sftpErr, net.ErrClosed) &&
+			!errors.Is(sftpErr, io.EOF) &&
+			!errors.Is(sftpErr, sftp.ErrSSHFxConnectionLost) {
+			err = errors.Join(err, sftpErr)
+		}
+	}
+	return err
+}
+
+type pendingConn struct {
+	done          chan struct{}
+	cancel        context.CancelFunc
+	closed        bool
+	ownerCanceled bool
+	err           error
 }
 
 // NewReplicaClient returns a new instance of ReplicaClient.
@@ -112,42 +147,175 @@ func (c *ReplicaClient) Init(ctx context.Context) error {
 	return err
 }
 
+type connectConfig struct {
+	user             string
+	host             string
+	hostKey          string
+	password         string
+	keyPath          string
+	addr             string
+	concurrentWrites bool
+}
+
 // getConn returns the cached connection or opens one.
 func (c *ReplicaClient) getConn(ctx context.Context) (*replicaConn, error) {
+	var (
+		gen    uint64
+		hasGen bool
+	)
+	for {
+		c.mu.Lock()
+		if !hasGen {
+			gen = c.closeGen
+			hasGen = true
+		} else if c.closeGen != gen {
+			c.mu.Unlock()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, fmt.Errorf("sftp: client closed: %w", net.ErrClosed)
+		}
+		if c.conn != nil {
+			conn := c.conn
+			c.mu.Unlock()
+			return conn, nil
+		}
+		if p := c.pending; p != nil {
+			c.mu.Unlock()
+			select {
+			case <-p.done:
+				if p.err != nil {
+					if p.ownerCanceled && ctx.Err() == nil {
+						continue
+					}
+					return nil, p.err
+				}
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+
+		cfg := connectConfig{
+			user:             c.User,
+			host:             c.Host,
+			hostKey:          c.HostKey,
+			password:         c.Password,
+			keyPath:          c.KeyPath,
+			addr:             c.sshAddr(),
+			concurrentWrites: c.ConcurrentWrites,
+		}
+		timeout := c.DialTimeout
+
+		if cfg.user == "" {
+			c.mu.Unlock()
+			return nil, fmt.Errorf("sftp user required")
+		}
+		if err := ctx.Err(); err != nil {
+			c.mu.Unlock()
+			return nil, err
+		}
+
+		if timeout <= 0 {
+			timeout = DefaultDialTimeout
+		}
+		dialCtx, cancel := context.WithTimeout(ctx, timeout)
+		p := &pendingConn{
+			done:   make(chan struct{}),
+			cancel: cancel,
+		}
+		c.pending = p
+		c.mu.Unlock()
+
+		return c.finishConnect(ctx, dialCtx, p, cfg)
+	}
+}
+
+func (c *ReplicaClient) finishConnect(ctx, dialCtx context.Context, p *pendingConn, cfg connectConfig) (conn *replicaConn, err error) {
+	defer func() {
+		p.cancel()
+		c.mu.Lock()
+		if c.pending == p {
+			c.pending = nil
+		}
+		closed := p.closed
+		c.mu.Unlock()
+		p.err = err
+		p.ownerCanceled = !closed && err != nil && ctx.Err() != nil
+		close(p.done)
+	}()
+
+	sshConfig, err := buildSSHConfig(cfg)
+	if err != nil {
+		c.mu.Lock()
+		closed := p.closed
+		c.mu.Unlock()
+		if closed && ctx.Err() == nil {
+			return nil, fmt.Errorf("sftp: client closed: %w", net.ErrClosed)
+		}
+		return nil, err
+	}
+
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.conn != nil {
-		return c.conn, nil
+	closed := p.closed
+	c.mu.Unlock()
+	if closed {
+		if ctx.Err() == nil {
+			return nil, fmt.Errorf("sftp: client closed: %w", net.ErrClosed)
+		}
+		return nil, ctx.Err()
 	}
 
-	if c.User == "" {
-		return nil, fmt.Errorf("sftp user required")
+	newConn, err := dialConn(dialCtx, cfg.addr, sshConfig, cfg.concurrentWrites)
+	if err != nil {
+		c.mu.Lock()
+		closed := p.closed
+		c.mu.Unlock()
+		if closed && ctx.Err() == nil {
+			return nil, fmt.Errorf("sftp: client closed: %w", net.ErrClosed)
+		}
+		return nil, err
 	}
 
-	// Build SSH configuration & auth methods
+	c.mu.Lock()
+	if p.closed || c.pending != p {
+		c.mu.Unlock()
+		_ = newConn.close()
+		if ctx.Err() == nil {
+			return nil, fmt.Errorf("sftp: client closed: %w", net.ErrClosed)
+		}
+		return nil, ctx.Err()
+	}
+	c.conn = newConn
+	c.pending = nil
+	c.mu.Unlock()
+
+	return newConn, nil
+}
+
+func buildSSHConfig(cfg connectConfig) (*ssh.ClientConfig, error) {
 	var hostkey ssh.HostKeyCallback
-	if c.HostKey != "" {
-		pubkey, _, _, _, err := ssh.ParseAuthorizedKey([]byte(c.HostKey))
+	if cfg.hostKey != "" {
+		pubkey, _, _, _, err := ssh.ParseAuthorizedKey([]byte(cfg.hostKey))
 		if err != nil {
 			return nil, fmt.Errorf("cannot parse sftp host key: %w", err)
 		}
 		hostkey = ssh.FixedHostKey(pubkey)
 	} else {
-		slog.Warn("sftp host key not verified", "host", c.Host)
+		slog.Warn("sftp host key not verified", "host", cfg.host)
 		hostkey = ssh.InsecureIgnoreHostKey()
 	}
 	config := &ssh.ClientConfig{
-		User:            c.User,
+		User:            cfg.user,
 		HostKeyCallback: hostkey,
 		BannerCallback:  ssh.BannerDisplayStderr(),
 	}
-	if c.Password != "" {
-		config.Auth = append(config.Auth, ssh.Password(c.Password))
+	if cfg.password != "" {
+		config.Auth = append(config.Auth, ssh.Password(cfg.password))
 	}
 
-	if c.KeyPath != "" {
-		buf, err := os.ReadFile(c.KeyPath)
+	if cfg.keyPath != "" {
+		buf, err := os.ReadFile(cfg.keyPath)
 		if err != nil {
 			return nil, fmt.Errorf("sftp: cannot read sftp key path: %w", err)
 		}
@@ -158,47 +326,76 @@ func (c *ReplicaClient) getConn(ctx context.Context) (*replicaConn, error) {
 		}
 		config.Auth = append(config.Auth, ssh.PublicKeys(signer))
 	}
+	return config, nil
+}
 
-	// Connect via SSH.
-	sshClient, err := ssh.Dial("tcp", c.sshAddr(), config)
+// dialConn establishes an SSH and SFTP connection bounded by ctx across TCP dial,
+// SSH handshake, and SFTP client initialization.
+func dialConn(ctx context.Context, addr string, config *ssh.ClientConfig, concurrentWrites bool) (*replicaConn, error) {
+	var dialer net.Dialer
+	rawConn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
 	}
 
-	// Wrap connection with an SFTP client.
-	// Configure options based on client settings
-	opts := []sftp.ClientOption{}
-	if c.ConcurrentWrites {
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = rawConn.Close()
+	})
+	defer stopCancel()
+
+	sshConn, chans, reqs, err := ssh.NewClientConn(rawConn, addr, config)
+	if err != nil {
+		_ = rawConn.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("sftp: ssh handshake: %w", ctxErr)
+		}
+		return nil, err
+	}
+	sshClient := ssh.NewClient(sshConn, chans, reqs)
+
+	var opts []sftp.ClientOption
+	if concurrentWrites {
 		opts = append(opts, sftp.UseConcurrentWrites(true))
 	}
 
 	sftpClient, err := sftp.NewClient(sshClient, opts...)
 	if err != nil {
-		sshClient.Close()
+		_ = sshClient.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("sftp: client init: %w", ctxErr)
+		}
 		return nil, err
 	}
 
-	c.conn = &replicaConn{sftp: sftpClient, ssh: sshClient}
-	return c.conn, nil
+	if !stopCancel() {
+		_ = (&replicaConn{sftp: sftpClient, ssh: sshClient}).close()
+		return nil, fmt.Errorf("sftp: client init: %w", ctx.Err())
+	}
+
+	return &replicaConn{sftp: sftpClient, ssh: sshClient}, nil
 }
 
 // Close closes the underlying SFTP and SSH connections.
 func (c *ReplicaClient) Close() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.closeGen++
+	p := c.pending
+	if p != nil {
+		p.closed = true
+		c.pending = nil
+	}
+	conn := c.conn
+	c.conn = nil
+	c.mu.Unlock()
 
-	if c.conn == nil {
+	if p != nil {
+		p.cancel()
+	}
+
+	if conn == nil {
 		return nil
 	}
-	var err error
-	if c.conn.sftp != nil {
-		err = errors.Join(err, c.conn.sftp.Close())
-	}
-	if c.conn.ssh != nil {
-		err = errors.Join(err, c.conn.ssh.Close())
-	}
-	c.conn = nil
-	return err
+	return conn.close()
 }
 
 // sshAddr returns the SSH address, adding the standard port when omitted.
@@ -513,10 +710,7 @@ func (c *ReplicaClient) discardConn(conn *replicaConn) {
 	c.conn = nil
 	c.mu.Unlock()
 
-	if conn.ssh != nil {
-		_ = conn.ssh.Close()
-	}
-	_ = conn.sftp.Close()
+	_ = conn.close()
 }
 
 type ltxFile struct {
