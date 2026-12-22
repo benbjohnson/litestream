@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/benbjohnson/litestream"
+	"github.com/benbjohnson/litestream/internal/testingutil"
 )
 
 func TestResetCommand_RunDryRun(t *testing.T) {
@@ -81,7 +82,7 @@ func TestResetCommand_RunWithConfigEnv(t *testing.T) {
 		"  - path: " + dbPath + "\n" +
 		"    meta-path: " + metaPath + "\n" +
 		"    replicas:\n" +
-		"      - url: file://" + replicaPath + "\n"
+		"      - url: " + testingutil.FileURL(replicaPath) + "\n"
 	if err := os.WriteFile(configPath, []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}

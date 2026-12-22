@@ -14,11 +14,12 @@ import (
 	"github.com/superfly/ltx"
 
 	"github.com/benbjohnson/litestream"
+	"github.com/benbjohnson/litestream/internal/testingutil"
 )
 
 func TestLTXCommand_Run_JSONOutput(t *testing.T) {
 	replicaDir := filepath.Join(t.TempDir(), "replica")
-	replicaURL := "file://" + replicaDir
+	replicaURL := testingutil.FileURL(replicaDir)
 	r, err := NewReplicaFromConfig(&ReplicaConfig{URL: replicaURL}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -63,7 +64,7 @@ func TestLTXCommand_Run_JSONOutput(t *testing.T) {
 }
 
 func TestLTXCommand_Run_EmptyJSONOutput(t *testing.T) {
-	replicaURL := "file://" + filepath.Join(t.TempDir(), "replica")
+	replicaURL := testingutil.FileURL(filepath.Join(t.TempDir(), "replica"))
 
 	output := captureLTXCommandStdout(t, func() {
 		cmd := &LTXCommand{}

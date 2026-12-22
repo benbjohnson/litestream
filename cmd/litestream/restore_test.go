@@ -145,7 +145,7 @@ func TestNewS3ReplicaClientFromConfig_SuggestedHintExample(t *testing.T) {
 
 func TestRestoreCommand_RunSuggestedOutputArgs(t *testing.T) {
 	cmd := &RestoreCommand{}
-	err := cmd.Run(context.Background(), []string{"-o", filepath.Join(t.TempDir(), "db.sqlite"), "file://" + t.TempDir()})
+	err := cmd.Run(context.Background(), []string{"-o", filepath.Join(t.TempDir(), "db.sqlite"), testingutil.FileURL(t.TempDir())})
 	if err == nil {
 		t.Fatal("expected error for empty replica")
 	}
@@ -160,7 +160,7 @@ func TestRestoreCommand_RunJSONOutput(t *testing.T) {
 
 	output := captureLTXCommandStdout(t, func() {
 		cmd := &RestoreCommand{}
-		if err := cmd.Run(ctx, []string{"-json", "-o", restorePath, "file://" + replicaPath}); err != nil {
+		if err := cmd.Run(ctx, []string{"-json", "-o", restorePath, testingutil.FileURL(replicaPath)}); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	})
@@ -195,7 +195,7 @@ func TestRestoreCommand_RunDryRunJSONOutput(t *testing.T) {
 
 	output := captureLTXCommandStdout(t, func() {
 		cmd := &RestoreCommand{}
-		if err := cmd.Run(ctx, []string{"-dry-run", "-json", "-o", restorePath, "file://" + replicaPath}); err != nil {
+		if err := cmd.Run(ctx, []string{"-dry-run", "-json", "-o", restorePath, testingutil.FileURL(replicaPath)}); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	})
@@ -204,7 +204,7 @@ func TestRestoreCommand_RunDryRunJSONOutput(t *testing.T) {
 	if err := json.Unmarshal([]byte(output), &got); err != nil {
 		t.Fatalf("failed to parse output: %v\n%s", err, output)
 	}
-	if got.Source != "file://"+replicaPath {
+	if got.Source != testingutil.FileURL(replicaPath) {
 		t.Fatalf("unexpected source: %s", got.Source)
 	}
 	if got.TargetPath != restorePath {
@@ -241,7 +241,7 @@ func TestRestoreCommand_RunRequiresForceForExistingOutput(t *testing.T) {
 	}
 
 	cmd := &RestoreCommand{}
-	err := cmd.Run(ctx, []string{"-o", restorePath, "file://" + replicaPath})
+	err := cmd.Run(ctx, []string{"-o", restorePath, testingutil.FileURL(replicaPath)})
 	if err == nil {
 		t.Fatal("expected error")
 	}
@@ -269,7 +269,7 @@ func TestRestoreCommand_RunForceOverwritesExistingOutput(t *testing.T) {
 	}
 
 	cmd := &RestoreCommand{}
-	if err := cmd.Run(ctx, []string{"-force", "-o", restorePath, "file://" + replicaPath}); err != nil {
+	if err := cmd.Run(ctx, []string{"-force", "-o", restorePath, testingutil.FileURL(replicaPath)}); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	assertRestoreCommandDB(t, restorePath)
@@ -288,7 +288,7 @@ func TestRestoreCommand_RunRequiresForceForExistingJournal(t *testing.T) {
 	}
 
 	cmd := &RestoreCommand{}
-	err := cmd.Run(ctx, []string{"-o", restorePath, "file://" + replicaPath})
+	err := cmd.Run(ctx, []string{"-o", restorePath, testingutil.FileURL(replicaPath)})
 	if err == nil {
 		t.Fatal("expected error")
 	}
@@ -309,7 +309,7 @@ func TestRestoreCommand_RunOrphanedSidecars(t *testing.T) {
 			}
 
 			cmd := &RestoreCommand{}
-			err := cmd.Run(ctx, []string{"-o", restorePath, "file://" + replicaPath})
+			err := cmd.Run(ctx, []string{"-o", restorePath, testingutil.FileURL(replicaPath)})
 			want := "cannot restore, SQLite sidecar path already exists: " + sidecarPath + ". Use -force to overwrite"
 			if err == nil || err.Error() != want {
 				t.Fatalf("restore without -force: got %v, want %q", err, want)
@@ -321,7 +321,7 @@ func TestRestoreCommand_RunOrphanedSidecars(t *testing.T) {
 				t.Fatalf("sidecar was changed: content=%q, err=%v", buf, err)
 			}
 
-			if err := cmd.Run(ctx, []string{"-force", "-o", restorePath, "file://" + replicaPath}); err != nil {
+			if err := cmd.Run(ctx, []string{"-force", "-o", restorePath, testingutil.FileURL(replicaPath)}); err != nil {
 				t.Fatalf("restore with -force: %v", err)
 			}
 			if _, err := os.Stat(sidecarPath); !os.IsNotExist(err) {
@@ -340,7 +340,7 @@ func TestRestoreCommand_RunAllowsEmptyOutput(t *testing.T) {
 	}
 
 	cmd := &RestoreCommand{}
-	if err := cmd.Run(ctx, []string{"-o", restorePath, "file://" + replicaPath}); err != nil {
+	if err := cmd.Run(ctx, []string{"-o", restorePath, testingutil.FileURL(replicaPath)}); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	assertRestoreCommandDB(t, restorePath)
@@ -438,7 +438,7 @@ func TestRestoreCommand_ParallelismDeprecated(t *testing.T) {
 					if jsonOutput {
 						args = append(args, "-json")
 					}
-					args = append(args, "-o", restorePath, "file://"+replicaPath)
+					args = append(args, "-o", restorePath, testingutil.FileURL(replicaPath))
 					if err := (&RestoreCommand{}).Run(ctx, args); err != nil {
 						t.Fatal(err)
 					}
@@ -502,7 +502,7 @@ func TestRestoreCommand_RunUnavailableTarget(t *testing.T) {
 			if dryRun {
 				args = append(args, "-dry-run")
 			}
-			args = append(args, "file://"+path)
+			args = append(args, testingutil.FileURL(path))
 			err = (&RestoreCommand{}).Run(ctx, args)
 			if !errors.Is(err, litestream.ErrTxNotAvailable) {
 				t.Fatalf("error=%v, want unavailable target", err)
@@ -517,7 +517,7 @@ func TestRestoreCommand_RunUnavailableTarget(t *testing.T) {
 }
 
 func TestRestoreCommand_RunIfReplicaExists(t *testing.T) {
-	err := (&RestoreCommand{}).Run(context.Background(), []string{"-if-replica-exists", "-o", filepath.Join(t.TempDir(), "restore.db"), "file://" + t.TempDir()})
+	err := (&RestoreCommand{}).Run(context.Background(), []string{"-if-replica-exists", "-o", filepath.Join(t.TempDir(), "restore.db"), testingutil.FileURL(t.TempDir())})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -558,7 +558,7 @@ func TestRestoreCommand_RunIfReplicaExists(t *testing.T) {
 				args = append(args, "-dry-run")
 			}
 			args = append(args, tt.extraArgs...)
-			err := (&RestoreCommand{}).Run(t.Context(), append(args, "file://"+replicaPath))
+			err := (&RestoreCommand{}).Run(t.Context(), append(args, testingutil.FileURL(replicaPath)))
 			if tt.wantErr == "" {
 				if err != nil {
 					t.Errorf("restore: %v", err)
@@ -870,7 +870,7 @@ func TestRestoreCommand_Exec_NotStartedOnSkip(t *testing.T) {
 
 	t.Run("IfReplicaExistsSkip", func(t *testing.T) {
 		replicaDir := t.TempDir()
-		replicaURL := "file://" + replicaDir
+		replicaURL := testingutil.FileURL(replicaDir)
 		workDir := t.TempDir()
 		outputPath := filepath.Join(workDir, "follower.db")
 		markerPath := filepath.Join(workDir, "started")
@@ -1430,5 +1430,5 @@ func createRestoreExecFixture(t *testing.T) (replicaURL, workDir string) {
 		t.Fatal(err)
 	}
 
-	return "file://" + replicaDir, t.TempDir()
+	return testingutil.FileURL(replicaDir), t.TempDir()
 }
