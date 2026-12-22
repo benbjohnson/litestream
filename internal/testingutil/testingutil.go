@@ -148,6 +148,17 @@ func ReplicaClientTypes() []string {
 	return strings.Split(*replicaClientTypes, ",")
 }
 
+// FileURL returns a file replica URL for the local path p. On Unix it is
+// "file://" + p; on Windows it is file:///C:/dir, the form url.Parse accepts
+// ("file://C:\dir" is not a valid URL).
+func FileURL(p string) string {
+	p = filepath.ToSlash(p)
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return "file://" + p
+}
+
 func NewDB(tb testing.TB, path string) *litestream.DB {
 	tb.Helper()
 	tb.Logf("db=%s", path)

@@ -23,6 +23,7 @@ import (
 	main "github.com/benbjohnson/litestream/cmd/litestream"
 	"github.com/benbjohnson/litestream/file"
 	"github.com/benbjohnson/litestream/gs"
+	"github.com/benbjohnson/litestream/internal/testingutil"
 	"github.com/benbjohnson/litestream/nats"
 	"github.com/benbjohnson/litestream/s3"
 	"github.com/benbjohnson/litestream/sftp"
@@ -576,7 +577,7 @@ func TestNewFileReplicaFromConfig_LegacyEscapedURLPath(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	r, err := main.NewReplicaFromConfig(&main.ReplicaConfig{URL: "file://" + decoded}, nil)
+	r, err := main.NewReplicaFromConfig(&main.ReplicaConfig{URL: testingutil.FileURL(decoded)}, nil)
 	if err != nil {
 		t.Fatal(err)
 	} else if got := r.Client.(*file.ReplicaClient).Path(); got != legacy {
@@ -586,7 +587,7 @@ func TestNewFileReplicaFromConfig_LegacyEscapedURLPath(t *testing.T) {
 	if err := os.Rename(legacy, decoded); err != nil {
 		t.Fatal(err)
 	}
-	r, err = main.NewReplicaFromConfig(&main.ReplicaConfig{URL: "file://" + decoded}, nil)
+	r, err = main.NewReplicaFromConfig(&main.ReplicaConfig{URL: testingutil.FileURL(decoded)}, nil)
 	if err != nil {
 		t.Fatal(err)
 	} else if got := r.Client.(*file.ReplicaClient).Path(); got != decoded {
@@ -4557,7 +4558,7 @@ func TestReadConfigFile_SQLiteConnectionString(t *testing.T) {
 dbs:
   - path: sqlite3://`+dbPath+`
     replicas:
-      - url: file://`+filepath.Join(dir, "replica")+`
+      - url: `+testingutil.FileURL(filepath.Join(dir, "replica"))+`
 `[1:]), 0666); err != nil {
 			t.Fatal(err)
 		}
@@ -4585,7 +4586,7 @@ dbs:
 dbs:
   - path: sqlite://`+dbPath+`
     replicas:
-      - url: file://`+filepath.Join(dir, "replica")+`
+      - url: `+testingutil.FileURL(filepath.Join(dir, "replica"))+`
 `[1:]), 0666); err != nil {
 			t.Fatal(err)
 		}
