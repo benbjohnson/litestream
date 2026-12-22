@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/benbjohnson/litestream/internal/testingutil"
 )
 
 func TestDoctorCommand_DeprecatedReplicas_DetectOnly(t *testing.T) {
@@ -40,7 +42,7 @@ func TestDoctorCommand_DeprecatedReplicas_DetectOnly(t *testing.T) {
 		}
 		var foundWarn bool
 		for _, f := range report.Findings {
-			if f.DBPath == "/tmp/app.db" && f.Status == "warn" && strings.Contains(f.Message, "replicas") {
+			if f.DBPath == testingutil.AbsPath(t, "/tmp/app.db") && f.Status == "warn" && strings.Contains(f.Message, "replicas") {
 				foundWarn = true
 				if !strings.Contains(f.Suggestion, "-fix") {
 					t.Errorf("suggestion = %q, want -fix guidance", f.Suggestion)
@@ -58,7 +60,7 @@ func TestDoctorCommand_DeprecatedReplicas_DetectOnly(t *testing.T) {
 			t.Fatalf("Run(table): %v", err)
 		}
 		tableOut := stdout.String()
-		if !strings.Contains(tableOut, "WARN") || !strings.Contains(tableOut, "/tmp/app.db") || !strings.Contains(tableOut, "replicas") {
+		if !strings.Contains(tableOut, "WARN") || !strings.Contains(tableOut, testingutil.AbsPath(t, "/tmp/app.db")) || !strings.Contains(tableOut, "replicas") {
 			t.Errorf("table output missing expected deprecated replicas warning:\n%s", tableOut)
 		}
 

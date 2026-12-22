@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/benbjohnson/litestream/internal/testingutil"
 )
 
 // skipWithoutSymlinks skips the test where symlinks can't be created, as on
@@ -683,8 +685,8 @@ func TestDoctorCommand_FixPreservesEscapedDollarPaths(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ParseConfigNoLog(reload): %v", err)
 			}
-			if reloadCfg.DBs[0].Path != "/a-$SUFFIX.db" {
-				t.Errorf("reload db[0].Path = %q, want /a-$SUFFIX.db", reloadCfg.DBs[0].Path)
+			if want := testingutil.AbsPath(t, "/a-$SUFFIX.db"); reloadCfg.DBs[0].Path != want {
+				t.Errorf("reload db[0].Path = %q, want %q", reloadCfg.DBs[0].Path, want)
 			}
 			c0, err := NewS3ReplicaClientFromConfig(reloadCfg.DBs[0].Replica, nil)
 			if err != nil {
