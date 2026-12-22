@@ -3457,6 +3457,9 @@ func TestNewDBsFromDirectoryConfig_EmptyDirectoryWithWatch(t *testing.T) {
 }
 
 func TestDirectoryMonitor_DetectsDatabaseLifecycle(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("removes a database the store holds open, which Windows does not allow")
+	}
 	ctx := context.Background()
 
 	rootDir := t.TempDir()
@@ -3512,6 +3515,9 @@ func TestDirectoryMonitor_DetectsDatabaseLifecycle(t *testing.T) {
 }
 
 func TestDirectoryMonitor_DetectsRecreatedDatabase(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("removes a database the store holds open, which Windows does not allow")
+	}
 	ctx := context.Background()
 	rootDir := t.TempDir()
 	replicaDir := filepath.Join(t.TempDir(), "replicas")
@@ -3595,6 +3601,9 @@ func TestDirectoryMonitor_DetectsRecreatedDatabase(t *testing.T) {
 }
 
 func TestDirectoryMonitor_RecursiveDetectsReplacedDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("moves a directory holding databases the store has open, which Windows does not allow")
+	}
 	ctx := context.Background()
 	rootDir := t.TempDir()
 	replicaDir := filepath.Join(t.TempDir(), "replicas")
