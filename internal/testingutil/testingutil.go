@@ -148,6 +148,18 @@ func ReplicaClientTypes() []string {
 	return strings.Split(*replicaClientTypes, ",")
 }
 
+// AbsPath returns what config loading makes of the path p: filepath.Abs. For
+// an absolute Unix path such as /tmp/x.db that is p itself on Unix and
+// C:\tmp\x.db (the current drive) on Windows.
+func AbsPath(tb testing.TB, p string) string {
+	tb.Helper()
+	abs, err := filepath.Abs(filepath.FromSlash(p))
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return abs
+}
+
 // FileURL returns a file replica URL for the local path p. On Unix it is
 // "file://" + p; on Windows it is file:///C:/dir, the form url.Parse accepts
 // ("file://C:\dir" is not a valid URL).
