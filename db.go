@@ -90,6 +90,7 @@ type DB struct {
 
 	lastLTXPage                *verifiedLTXPage
 	replicaInitialized         bool
+	localStateReset            bool // true until the replica head is re-staged after ResetLocalState()
 	startupVerified            bool
 	afterPassiveBarrierRelease func()
 
@@ -641,10 +642,17 @@ func (db *DB) LTXDir() string {
 	return filepath.Join(db.metaPath, "ltx")
 }
 
-// ResetLocalState removes local LTX files, forcing a fresh snapshot on next sync.
+// ResetLocalState removes local LTX files. The next sync continues from the
+// replica's latest TXID or, if the replica is empty, starts with a snapshot.
 // This is useful for recovering from corrupted or missing LTX files.
 // The database file itself is not modified.
 func (db *DB) ResetLocalState(ctx context.Context) error {
+	// Exclude in-flight syncs, which would otherwise write back stale state.
+	if err := db.lockExec(ctx); err != nil {
+		return err
+	}
+	defer db.execSem.Release(1)
+
 	if err := db.l0Retention.sem.Acquire(ctx, 1); err != nil {
 		return err
 	}
@@ -654,6 +662,14 @@ func (db *DB) ResetLocalState(ctx context.Context) error {
 	db.Logger.Info("resetting local litestream state",
 		"meta_path", db.metaPath,
 		"ltx_dir", db.LTXDir())
+
+	// In-memory state describes the files being removed. Clear it first so that
+	// a partial removal still re-checks the replica on the next sync.
+	db.mu.Lock()
+	db.localStateReset = true
+	db.startupVerified = false
+	db.syncState = syncState{}
+	db.mu.Unlock()
 
 	// Remove all LTX files
 	if err := os.RemoveAll(db.LTXDir()); err != nil && !os.IsNotExist(err) {
@@ -667,7 +683,7 @@ func (db *DB) ResetLocalState(ctx context.Context) error {
 
 	db.invalidatePosCache()
 
-	db.Logger.Info("local state reset complete, next sync will create fresh snapshot")
+	db.Logger.Info("local state reset complete, next sync will resume from replica position")
 	return nil
 }
 
@@ -1559,7 +1575,7 @@ func sqliteFileURI(path string) string {
 func (db *DB) init(ctx context.Context) error {
 	if err := db.initLocal(ctx); err != nil {
 		return err
-	} else if db.db == nil || db.replicaInitialized {
+	} else if db.db == nil || (db.replicaInitialized && !db.localStateReset) {
 		return nil
 	}
 
@@ -1567,6 +1583,12 @@ func (db *DB) init(ctx context.Context) error {
 		if err := db.checkDatabaseBehindReplica(ctx); err != nil {
 			return fmt.Errorf("check database behind replica: %w", err)
 		}
+	}
+	db.localStateReset = false
+
+	// The replica monitor is already running if this follows a local state reset.
+	if db.replicaInitialized {
+		return nil
 	}
 
 	if db.Replica != nil {

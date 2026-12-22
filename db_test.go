@@ -8,6 +8,7 @@ import (
 	"hash/crc64"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -2471,6 +2472,161 @@ func TestDB_ResetLocalState(t *testing.T) {
 	if posAfter.TXID != 0 {
 		t.Fatalf("expected zero TXID after reset, got %d", posAfter.TXID)
 	}
+}
+
+// TestDB_ResetLocalState_ResumesFromReplica verifies that writes made after a
+// running database is reset reach the replica on the next sync, instead of being
+// skipped until the local TXID passes the TXID the replica already had.
+// See issue #1757.
+func TestDB_ResetLocalState_ResumesFromReplica(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		checkpoint bool
+		snapshot   bool
+	}{
+		{name: "WALIntact"},
+		{name: "WALTruncated", checkpoint: true},
+		{name: "SnapshotHead", snapshot: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, sqldb := testingutil.MustOpenDBs(t)
+			defer testingutil.MustCloseDBs(t, db, sqldb)
+			db.Replica.MonitorEnabled = false
+
+			mustExec := func(query string, args ...any) {
+				t.Helper()
+				if _, err := sqldb.ExecContext(ctx, query, args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mustExec(`CREATE TABLE t (id INTEGER PRIMARY KEY, x BLOB)`)
+			for i := range 5 {
+				mustExec(`INSERT INTO t (id, x) VALUES (?, randomblob(8000))`, i)
+				if err := db.SyncAndWait(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tt.snapshot {
+				if _, err := db.Snapshot(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			head := db.Replica.Pos()
+
+			// Commit pages that only exist in local files the replica never received.
+			for i := range 2 {
+				mustExec(`UPDATE t SET x = randomblob(8000) WHERE id = ?`, i)
+				if err := db.Sync(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tt.checkpoint {
+				if err := db.Checkpoint(ctx, litestream.CheckpointModeTruncate); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Remove(db.LTXPath(0, head.TXID+1, head.TXID+1)); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Replica.Sync(ctx); err == nil {
+				t.Fatal("expected replica sync to fail on missing LTX file")
+			}
+
+			if err := db.ResetLocalState(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			for i := range 3 {
+				mustExec(`INSERT INTO t (id, x) VALUES (?, randomblob(8000))`, 100+i)
+				if err := db.SyncAndWait(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if pos := db.Replica.Pos(); pos.TXID <= head.TXID {
+					t.Fatalf("write %d: replica position %s did not advance past %s", i, pos.TXID, head.TXID)
+				}
+
+				opt := litestream.NewRestoreOptions()
+				opt.OutputPath = filepath.Join(t.TempDir(), "restored")
+				if err := db.Replica.Restore(ctx, opt); err != nil {
+					t.Fatal(err)
+				}
+				if got, want := dumpBlobs(t, opt.OutputPath), dumpBlobs(t, db.Path()); !maps.Equal(got, want) {
+					t.Fatalf("write %d: restored database differs from source: rows=%d, want %d", i, len(got), len(want))
+				}
+			}
+		})
+	}
+}
+
+// TestDB_ResetLocalState_ReplicaUnavailable verifies that a sync after a reset
+// fails, rather than reporting success, until the replica position is known.
+func TestDB_ResetLocalState_ReplicaUnavailable(t *testing.T) {
+	ctx := t.Context()
+	db, sqldb := testingutil.MustOpenDBs(t)
+	defer testingutil.MustCloseDBs(t, db, sqldb)
+	db.Replica.MonitorEnabled = false
+
+	if _, err := sqldb.ExecContext(ctx, `CREATE TABLE t (id INTEGER PRIMARY KEY, x BLOB)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SyncAndWait(ctx); err != nil {
+		t.Fatal(err)
+	}
+	head := db.Replica.Pos()
+	if err := db.ResetLocalState(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	client := db.Replica.Client
+	errUnavailable := errors.New("replica unavailable")
+	db.Replica.Client = &mock.ReplicaClient{
+		LTXFilesFunc: func(context.Context, int, ltx.TXID, bool) (ltx.FileIterator, error) {
+			return nil, errUnavailable
+		},
+	}
+	for range 2 {
+		if err := db.SyncAndWait(ctx); !errors.Is(err, errUnavailable) {
+			t.Fatalf("SyncAndWait()=%v, want %v", err, errUnavailable)
+		}
+	}
+
+	db.Replica.Client = client
+	if _, err := sqldb.ExecContext(ctx, `INSERT INTO t (id) VALUES (1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SyncAndWait(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if pos := db.Replica.Pos(); pos.TXID <= head.TXID {
+		t.Fatalf("replica position %s did not advance past %s", pos.TXID, head.TXID)
+	}
+}
+
+func dumpBlobs(t *testing.T, path string) map[int]string {
+	t.Helper()
+	sqldb := testingutil.MustOpenSQLDB(t, path)
+	defer testingutil.MustCloseSQLDB(t, sqldb)
+
+	rows, err := sqldb.QueryContext(t.Context(), `SELECT id, hex(x) FROM t`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+
+	m := make(map[int]string)
+	for rows.Next() {
+		var id int
+		var x string
+		if err := rows.Scan(&id, &x); err != nil {
+			t.Fatal(err)
+		}
+		m[id] = x
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return m
 }
 
 // lockedBuffer is a bytes.Buffer that is safe for concurrent log writes.
