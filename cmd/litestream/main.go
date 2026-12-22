@@ -817,6 +817,7 @@ func parseConfig(r io.Reader, expandEnv, initLogging bool) (_ Config, err error)
 		if logOutput != os.Stderr {
 			internal.InitLog(logOutput, config.Logging.Level, config.Logging.Type, config.Logging.Source)
 		}
+		applyServiceLog(config.Logging)
 
 		// The lenient decode above silently drops keys that do not map to a Config
 		// field, so a misspelled or nonexistent setting looks like it took effect.

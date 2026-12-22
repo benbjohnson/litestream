@@ -33,29 +33,32 @@ type LoggingConfig struct {
 	Source bool   `yaml:"source"`
 }
 
-func InitLog(w io.Writer, level, typ string, addSource bool) {
-	logOptions := slog.HandlerOptions{
-		Level:       slog.LevelInfo,
-		AddSource:   addSource,
-		ReplaceAttr: ReplaceAttr,
-	}
-
-	// Read log level from environment, if available.
+// ParseLevel returns the slog level for a logging.level value, or for the
+// LOG_LEVEL environment variable when it is set. Unknown values mean info.
+func ParseLevel(level string) slog.Level {
 	if v := os.Getenv("LOG_LEVEL"); v != "" {
 		level = v
 	}
 
 	switch strings.ToUpper(level) {
 	case "TRACE":
-		logOptions.Level = LevelTrace
+		return LevelTrace
 	case "DEBUG":
-		logOptions.Level = slog.LevelDebug
-	case "INFO":
-		logOptions.Level = slog.LevelInfo
+		return slog.LevelDebug
 	case "WARN", "WARNING":
-		logOptions.Level = slog.LevelWarn
+		return slog.LevelWarn
 	case "ERROR":
-		logOptions.Level = slog.LevelError
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
+	}
+}
+
+func InitLog(w io.Writer, level, typ string, addSource bool) {
+	logOptions := slog.HandlerOptions{
+		Level:       ParseLevel(level),
+		AddSource:   addSource,
+		ReplaceAttr: ReplaceAttr,
 	}
 
 	var logHandler slog.Handler
