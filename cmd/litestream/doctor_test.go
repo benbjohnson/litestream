@@ -12,6 +12,16 @@ import (
 	"testing"
 )
 
+// skipWithoutSymlinks skips the test where symlinks can't be created, as on
+// Windows without Administrator rights or Developer Mode.
+func skipWithoutSymlinks(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Symlink(filepath.Join(dir, "target"), filepath.Join(dir, "link")); err != nil {
+		t.Skipf("cannot create symlinks here: %v", err)
+	}
+}
+
 func isolateAWSEnv(t *testing.T) string {
 	t.Helper()
 	for _, env := range os.Environ() {
@@ -395,6 +405,7 @@ dbs:
 	}
 
 	t.Run("SymlinkConfigRejected", func(t *testing.T) {
+		skipWithoutSymlinks(t)
 		dir := isolateAWSEnv(t)
 		t.Setenv("AWS_REGION", "us-east-1")
 		targetPath := filepath.Join(dir, "real.yml")
@@ -448,6 +459,7 @@ dbs:
 	})
 
 	t.Run("ConcurrentSymlinkSwapAbortsFix", func(t *testing.T) {
+		skipWithoutSymlinks(t)
 		dir := isolateAWSEnv(t)
 		t.Setenv("AWS_REGION", "us-east-1")
 		cfgPath := filepath.Join(dir, "litestream.yml")
