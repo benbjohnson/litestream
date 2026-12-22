@@ -44,6 +44,10 @@ const (
 // ErrConflict is returned when the remote replica has newer transactions than expected.
 var ErrConflict = errors.New("remote has newer transactions than expected")
 
+// errPageNotFound indicates the page has no entry in the page index, i.e. it has never
+// been written and starts as zeros.
+var errPageNotFound = errors.New("page not found")
+
 var (
 	//go:linkname sqlite3vfsFileMap github.com/psanford/sqlite3vfs.fileMap
 	sqlite3vfsFileMap map[uint64]sqlite3vfs.File
@@ -2274,9 +2278,16 @@ func (f *VFSFile) WriteAt(b []byte, off int64) (n int, err error) {
 			return 0, fmt.Errorf("read dirty page from buffer: %w", err)
 		}
 	} else {
-		// Page is not dirty - read from cache/remote
+		// Page is not dirty - read from cache/remote.
 		if err := f.readPageForWrite(pgno, page); err != nil {
-			// If page doesn't exist, use zero-filled page
+			// A page with no index entry has never been written, so it starts as zeros.
+			// Any other failure, such as a replica read error or a page size mismatch,
+			// means the page's current contents are unknown; zero-filling it would
+			// silently discard them and write the result back to the replica.
+			if !errors.Is(err, errPageNotFound) {
+				return 0, fmt.Errorf("read page %d for write: %w", pgno, err)
+			}
+
 			f.logger.Debug("page not found, using empty page", "pgno", pgno)
 		}
 	}
@@ -2313,7 +2324,7 @@ func (f *VFSFile) readPageForWrite(pgno uint32, buf []byte) error {
 	// Get page index element
 	elem, ok := f.index[pgno]
 	if !ok {
-		return fmt.Errorf("page not found: %d", pgno)
+		return fmt.Errorf("%w: %d", errPageNotFound, pgno)
 	}
 
 	// Fetch from remote
