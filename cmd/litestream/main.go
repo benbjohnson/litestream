@@ -123,15 +123,17 @@ func NewMain() *Main {
 
 // Run executes the program.
 func (m *Main) Run(ctx context.Context, args []string) (err error) {
+	// Copy "LITESTREAM" environment credentials. This comes before the Windows
+	// service check: the service replicates too, and without the copy its S3
+	// client found no credentials.
+	copiedLegacyEnv := applyLitestreamEnv()
+
 	// Execute replication command if running as a Windows service.
 	if isService, err := isWindowsService(); err != nil {
 		return err
 	} else if isService {
 		return runWindowsService(ctx)
 	}
-
-	// Copy "LITESTREAM" environment credentials.
-	copiedLegacyEnv := applyLitestreamEnv()
 
 	// Extract command name.
 	var cmd string
