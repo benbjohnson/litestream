@@ -184,10 +184,14 @@ func MustOpenDBs(tb testing.TB) (*litestream.DB, *sql.DB) {
 }
 
 // MustCloseDBs closes db & sqldb and removes the parent directory.
+// The directory goes last: Windows cannot remove a file sqldb still has open.
 func MustCloseDBs(tb testing.TB, db *litestream.DB, sqldb *sql.DB) {
 	tb.Helper()
-	MustCloseDB(tb, db)
+	mustCloseDBOnly(tb, db)
 	MustCloseSQLDB(tb, sqldb)
+	if err := os.RemoveAll(filepath.Dir(db.Path())); err != nil {
+		tb.Fatal(err)
+	}
 }
 
 // MustOpenDB returns a new instance of a DB.
@@ -215,9 +219,16 @@ func MustOpenDBAt(tb testing.TB, path string) *litestream.DB {
 // MustCloseDB closes db and removes its parent directory.
 func MustCloseDB(tb testing.TB, db *litestream.DB) {
 	tb.Helper()
-	if err := db.Close(context.Background()); err != nil && !strings.Contains(err.Error(), `database is closed`) && !strings.Contains(err.Error(), `file already closed`) {
+	mustCloseDBOnly(tb, db)
+	if err := os.RemoveAll(filepath.Dir(db.Path())); err != nil {
 		tb.Fatal(err)
-	} else if err := os.RemoveAll(filepath.Dir(db.Path())); err != nil {
+	}
+}
+
+// mustCloseDBOnly closes db without removing anything.
+func mustCloseDBOnly(tb testing.TB, db *litestream.DB) {
+	tb.Helper()
+	if err := db.Close(context.Background()); err != nil && !strings.Contains(err.Error(), `database is closed`) && !strings.Contains(err.Error(), `file already closed`) {
 		tb.Fatal(err)
 	}
 }
