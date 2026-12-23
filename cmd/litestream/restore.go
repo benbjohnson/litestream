@@ -447,6 +447,22 @@ func (c *RestoreCommand) restore(ctx context.Context, r *litestream.Replica, opt
 	return result, nil
 }
 
+// findSQLiteSidecars returns any existing SQLite sidecar paths (-wal, -shm,
+// -journal) for path without modifying the filesystem. os.Lstat is used so
+// dangling symlinks are also detected.
+func findSQLiteSidecars(path string) ([]string, error) {
+	var found []string
+	for _, sidecarPath := range []string{path + "-wal", path + "-shm", path + "-journal"} {
+		if _, err := os.Lstat(sidecarPath); os.IsNotExist(err) {
+			continue
+		} else if err != nil {
+			return nil, fmt.Errorf("cannot access SQLite sidecar path: %w", err)
+		}
+		found = append(found, sidecarPath)
+	}
+	return found, nil
+}
+
 func (c *RestoreCommand) prepareOutputPath(path string, force bool) error {
 	var removePaths []string
 	info, err := os.Stat(path)
@@ -463,16 +479,14 @@ func (c *RestoreCommand) prepareOutputPath(path string, force bool) error {
 		removePaths = append(removePaths, path)
 	}
 
-	for _, sidecarPath := range []string{path + "-wal", path + "-shm", path + "-journal"} {
-		if _, err := os.Lstat(sidecarPath); os.IsNotExist(err) {
-			continue
-		} else if err != nil {
-			return fmt.Errorf("cannot access SQLite sidecar path: %w", err)
-		} else if !force {
-			return fmt.Errorf("cannot restore, SQLite sidecar path already exists: %s. Use -force to overwrite", sidecarPath)
-		}
-		removePaths = append(removePaths, sidecarPath)
+	sidecars, err := findSQLiteSidecars(path)
+	if err != nil {
+		return err
 	}
+	if len(sidecars) > 0 && !force {
+		return fmt.Errorf("cannot restore, SQLite sidecar path already exists: %s. Use -force to overwrite", sidecars[0])
+	}
+	removePaths = append(removePaths, sidecars...)
 
 	for _, removePath := range removePaths {
 		if err := os.Remove(removePath); err != nil && !os.IsNotExist(err) {
