@@ -5984,3 +5984,154 @@ func TestVFSFile_ZeroPageLTXDeletionRejected(t *testing.T) {
 		assertHydrationMeta(t, path, "1")
 	})
 }
+
+func TestVFSFile_CachePageExactCapacity(t *testing.T) {
+	t.Run("decode_page_data_oversized_backing_array", func(t *testing.T) {
+		client := newMockReplicaClient()
+		fx := buildLTXFixtureWithCommitAndPages(t, 0, 1, 1, 4096, 2, []uint32{1, 2}, 'a')
+		client.addFixture(t, fx)
+
+		idx, err := FetchPageIndex(t.Context(), client, fx.info)
+		if err != nil {
+			t.Fatalf("fetch page index: %v", err)
+		}
+		elem := idx[2]
+		_, raw, err := FetchPage(t.Context(), client, elem.Level, elem.MinTXID, elem.MaxTXID, elem.Offset, elem.Size)
+		if err != nil {
+			t.Fatalf("fetch page: %v", err)
+		}
+		if len(raw) != 4096 {
+			t.Fatalf("len(raw) = %d, want 4096", len(raw))
+		}
+		// Reproduce issue #1764: ltx.DecodePageData allocates a 64 KiB buffer
+		// for LZ4 block decompression and returns data[:n].
+		if cap(raw) != 65536 {
+			t.Fatalf("cap(raw) = %d, want 65536 (reproducing ltx.DecodePageData backing array)", cap(raw))
+		}
+	})
+
+	t.Run("read_at_caches_exact_capacity", func(t *testing.T) {
+		for _, pageSize := range []uint32{512, 1024, 4096, 8192, 16384, 65536} {
+			t.Run(fmt.Sprintf("page_%d", pageSize), func(t *testing.T) {
+				client := newMockReplicaClient()
+				client.addFixture(t, buildLTXFixtureWithCommitAndPages(t, 0, 1, 1, pageSize, 2, []uint32{1, 2}, 'x'))
+
+				f := NewVFSFile(client, fmt.Sprintf("cache-cap-%d.db", pageSize), slog.Default())
+				f.PollInterval = time.Hour
+				if err := f.Open(); err != nil {
+					t.Fatalf("open: %v", err)
+				}
+				defer f.Close()
+
+				buf := make([]byte, pageSize)
+				if _, err := f.ReadAt(buf, int64(pageSize)); err != nil {
+					t.Fatalf("read page 2: %v", err)
+				}
+
+				cached, ok := f.cache.Get(2)
+				if !ok {
+					t.Fatal("expected page 2 in cache")
+				}
+				if len(cached) != int(pageSize) {
+					t.Fatalf("len(cached) = %d, want %d", len(cached), pageSize)
+				}
+				if cap(cached) != len(cached) {
+					t.Fatalf("cap(cached) = %d, want %d (len=%d)", cap(cached), len(cached), len(cached))
+				}
+				if !bytes.Equal(cached, buf) {
+					t.Fatal("cached page data does not match read data")
+				}
+			})
+		}
+	})
+
+	t.Run("read_page_for_write_caches_exact_capacity", func(t *testing.T) {
+		client := newMockReplicaClient()
+		client.addFixture(t, buildLTXFixtureWithCommitAndPages(t, SnapshotLevel, 1, 1, 4096, 2, []uint32{1, 2}, 'b'))
+
+		f := NewVFSFile(client, "write-cache-cap.db", slog.Default())
+		f.PollInterval = time.Hour
+		f.writeEnabled = true
+		f.dirty = make(map[uint32]int64)
+		f.bufferPath = filepath.Join(t.TempDir(), "write-buffer")
+		if err := f.Open(); err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer f.Close()
+
+		// Write to uncached page 2; WriteAt calls readPageForWrite -> FetchPage -> cachePage.
+		if _, err := f.WriteAt([]byte("hello"), 4096); err != nil {
+			t.Fatalf("write page 2: %v", err)
+		}
+
+		cached, ok := f.cache.Get(2)
+		if !ok {
+			t.Fatal("expected page 2 in cache after readPageForWrite")
+		}
+		if len(cached) != 4096 {
+			t.Fatalf("len(cached) = %d, want 4096", len(cached))
+		}
+		if cap(cached) != len(cached) {
+			t.Fatalf("cap(cached) = %d, want %d", cap(cached), len(cached))
+		}
+		if cached[0] != 'b' {
+			t.Fatalf("cached pre-write page was mutated: got %q, want 'b'", cached[0])
+		}
+	})
+
+	t.Run("compact_page_data_zero_copy_when_exact", func(t *testing.T) {
+		if got := compactPageData(nil); got != nil {
+			t.Fatalf("compactPageData(nil) = %v, want nil", got)
+		}
+
+		exact := bytes.Repeat([]byte{'e'}, 4096)
+		if cap(exact) != len(exact) {
+			t.Fatalf("test setup: cap(exact)=%d != len(exact)=%d", cap(exact), len(exact))
+		}
+		got := compactPageData(exact)
+		if &got[0] != &exact[0] {
+			t.Fatal("expected zero-copy return when cap(data) == len(data)")
+		}
+
+		oversized := make([]byte, 4096, 65536)
+		for i := range oversized {
+			oversized[i] = byte(i)
+		}
+		shrunk := compactPageData(oversized)
+		if len(shrunk) != 4096 || cap(shrunk) != 4096 {
+			t.Fatalf("shrunk len=%d cap=%d, want 4096/4096", len(shrunk), cap(shrunk))
+		}
+		if &shrunk[0] == &oversized[0] {
+			t.Fatal("expected distinct backing array when cap(data) > len(data)")
+		}
+		if !bytes.Equal(shrunk, oversized) {
+			t.Fatal("shrunk slice contents differ from input")
+		}
+
+		emptyOversized := make([]byte, 0, 65536)
+		shrunkEmpty := compactPageData(emptyOversized)
+		if len(shrunkEmpty) != 0 || cap(shrunkEmpty) != 0 {
+			t.Fatalf("shrunkEmpty len=%d cap=%d, want 0/0", len(shrunkEmpty), cap(shrunkEmpty))
+		}
+	})
+}
+
+func BenchmarkCompactPageData(b *testing.B) {
+	b.Run("exact_capacity", func(b *testing.B) {
+		page := make([]byte, 4096)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			_ = compactPageData(page)
+		}
+	})
+
+	b.Run("oversized_64k_to_4k", func(b *testing.B) {
+		page := make([]byte, 4096, 65536)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			_ = compactPageData(page)
+		}
+	})
+}
