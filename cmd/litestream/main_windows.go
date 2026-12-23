@@ -39,8 +39,8 @@ func runWindowsService(ctx context.Context) error {
 
 	// Set eventlog as log writer while running, also after the config is read
 	// (see newServiceLogHandler).
-	newServiceLogHandler = func(level slog.Leveler) slog.Handler { return newEventlogHandler(elog, level) }
-	slog.SetDefault(slog.New(newEventlogHandler(elog, slog.LevelInfo)))
+	newServiceLogHandler = func(cfg internal.LoggingConfig) slog.Handler { return newEventlogHandler(elog, cfg) }
+	slog.SetDefault(slog.New(newEventlogHandler(elog, internal.LoggingConfig{Level: "INFO"})))
 	defer func() {
 		newServiceLogHandler = nil
 		slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
@@ -105,16 +105,14 @@ func (s *windowsService) Execute(args []string, r <-chan svc.ChangeRequest, stat
 }
 
 // Ensure implementation implements io.Writer interface.
-var _ io.Writer = eventlogWriter{}
+var _ io.Writer = eventlogWriter(nil)
 
 // eventlogWriter is an adapter for using eventlog.Log as an io.Writer: each
-// write becomes one event of the type its write func records.
-type eventlogWriter struct {
-	write func(eid uint32, msg string) error
-}
+// write becomes one event of the type its func records.
+type eventlogWriter func(eid uint32, msg string) error
 
 func (w eventlogWriter) Write(p []byte) (n int, err error) {
-	if err := w.write(1, string(p)); err != nil {
+	if err := w(1, string(p)); err != nil {
 		return 0, err
 	}
 	return len(p), nil
@@ -122,12 +120,11 @@ func (w eventlogWriter) Write(p []byte) (n int, err error) {
 
 // newEventlogHandler logs to elog, filing warnings and errors as Warning and
 // Error events rather than as Information.
-func newEventlogHandler(elog *eventlog.Log, level slog.Leveler) slog.Handler {
-	opts := &slog.HandlerOptions{Level: level, ReplaceAttr: internal.ReplaceAttr}
+func newEventlogHandler(elog *eventlog.Log, cfg internal.LoggingConfig) slog.Handler {
 	return levelRouter{
-		info:  slog.NewTextHandler(eventlogWriter{elog.Info}, opts),
-		warn:  slog.NewTextHandler(eventlogWriter{elog.Warning}, opts),
-		error: slog.NewTextHandler(eventlogWriter{elog.Error}, opts),
+		info:  internal.NewLogHandler(eventlogWriter(elog.Info), cfg.Level, cfg.Type, cfg.Source),
+		warn:  internal.NewLogHandler(eventlogWriter(elog.Warning), cfg.Level, cfg.Type, cfg.Source),
+		error: internal.NewLogHandler(eventlogWriter(elog.Error), cfg.Level, cfg.Type, cfg.Source),
 	}
 }
 
