@@ -7992,3 +7992,127 @@ func TestDB_CloseUnderConcurrentWrites(t *testing.T) {
 		t.Fatalf("restored rows=%d, want >= %d", count, minExpected)
 	}
 }
+
+type blockingLTXListClient struct {
+	ReplicaClient
+	gateOnce sync.Once
+	entered  chan struct{}
+	release  chan struct{}
+}
+
+func (c *blockingLTXListClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+	if level == 0 {
+		c.gateOnce.Do(func() {
+			close(c.entered)
+			<-c.release
+		})
+	}
+	return c.ReplicaClient.LTXFiles(ctx, level, seek, useMetadata)
+}
+
+// TestDB_CloseSync_ConcurrentResetAndSnapshot verifies that DB.Close acquires
+// syncSem before execSem, preventing lock-order inversion deadlocks when a
+// direct ResetLocalState or Snapshot runs concurrently with shutdown sync
+// (even with ShutdownSyncTimeout == 0 and an uncancelled caller context).
+func TestDB_CloseSync_ConcurrentResetAndSnapshot(t *testing.T) {
+	for _, op := range []string{"ResetLocalState", "Snapshot"} {
+		t.Run(op, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			dbPath := filepath.Join(dir, "db")
+
+			baseClient := &testReplicaClient{dir: t.TempDir()}
+			db := NewDB(dbPath)
+			db.MonitorInterval = 0
+			db.CheckpointInterval = 0
+			db.ShutdownSyncTimeout = 0 // no timeout to mask a lock-order cycle
+			db.Replica = NewReplicaWithClient(db, baseClient)
+			db.Replica.MonitorEnabled = false
+
+			if err := db.Open(); err != nil {
+				t.Fatal(err)
+			}
+			sqldb, err := sql.Open("sqlite", dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sqldb.Close()
+
+			if _, err := sqldb.ExecContext(ctx, `PRAGMA journal_mode = wal;`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := sqldb.ExecContext(ctx, `CREATE TABLE t (id INTEGER PRIMARY KEY)`); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.SyncAndWait(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			// Trigger localStateReset so Close's final DB sync lists L0 in
+			// checkDatabaseBehindReplica while holding syncSem + execSem.
+			if err := db.ResetLocalState(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := sqldb.ExecContext(ctx, `INSERT INTO t (id) VALUES (1)`); err != nil {
+				t.Fatal(err)
+			}
+
+			gate := &blockingLTXListClient{
+				ReplicaClient: baseClient,
+				entered:       make(chan struct{}),
+				release:       make(chan struct{}),
+			}
+			db.Replica.Client = gate
+
+			closeErrCh := make(chan error, 1)
+			go func() {
+				closeErrCh <- db.Close(ctx)
+			}()
+			<-gate.entered
+
+			// Launch concurrent ResetLocalState or Snapshot while Close is
+			// paused inside final DB sync. Both must queue on syncSem behind
+			// Close rather than holding syncSem while waiting on execSem.
+			opErrCh := make(chan error, 1)
+			go func() {
+				if op == "ResetLocalState" {
+					opErrCh <- db.ResetLocalState(ctx)
+					return
+				}
+				_, err := db.Snapshot(ctx)
+				opErrCh <- err
+			}()
+
+			deadline := time.Now().Add(2 * time.Second)
+			for db.Replica.syncWaiters.Load() < 1 {
+				if time.Now().After(deadline) {
+					close(gate.release)
+					t.Fatalf("%s did not queue on syncSem while Close was paused", op)
+				}
+				time.Sleep(time.Millisecond)
+			}
+
+			close(gate.release)
+
+			select {
+			case err := <-closeErrCh:
+				if err != nil {
+					t.Fatalf("Close failed: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("Close deadlocked with concurrent %s", op)
+			}
+
+			select {
+			case err := <-opErrCh:
+				// ResetLocalState succeeds after Close; Snapshot may return
+				// DBNotReadyError since Close clears startupVerified/rtx.
+				if op == "ResetLocalState" && err != nil {
+					t.Fatalf("ResetLocalState after Close failed: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("concurrent %s hung after Close completed", op)
+			}
+		})
+	}
+}
