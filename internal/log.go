@@ -54,35 +54,38 @@ func ParseLevel(level string) slog.Level {
 	}
 }
 
-func InitLog(w io.Writer, level, typ string, addSource bool) {
+// NewLogHandler constructs a slog.Handler for w using the given level, format
+// type ("text", "json", or "pretty"), and source flag.
+func NewLogHandler(w io.Writer, level, typ string, addSource bool) slog.Handler {
 	logOptions := slog.HandlerOptions{
 		Level:       ParseLevel(level),
 		AddSource:   addSource,
 		ReplaceAttr: ReplaceAttr,
 	}
 
-	var logHandler slog.Handler
 	switch typ {
 	case "json":
-		logHandler = slog.NewJSONHandler(w, &logOptions)
+		return slog.NewJSONHandler(w, &logOptions)
 	case "pretty":
 		noColor := true
 		if f, ok := w.(*os.File); ok {
 			noColor = !isatty.IsTerminal(f.Fd()) && !isatty.IsCygwinTerminal(f.Fd())
 		}
-		logHandler = tint.NewHandler(w, &tint.Options{
+		return tint.NewHandler(w, &tint.Options{
 			Level:       logOptions.Level,
 			AddSource:   addSource,
 			TimeFormat:  time.TimeOnly,
 			NoColor:     noColor,
 			ReplaceAttr: ReplaceAttr,
 		})
-	case "text", "":
-		logHandler = slog.NewTextHandler(w, &logOptions)
+	default:
+		return slog.NewTextHandler(w, &logOptions)
 	}
+}
 
+func InitLog(w io.Writer, level, typ string, addSource bool) {
 	// Set global default logger.
-	slog.SetDefault(slog.New(logHandler))
+	slog.SetDefault(slog.New(NewLogHandler(w, level, typ, addSource)))
 }
 
 func CleanSourcePath(src *slog.Source) {

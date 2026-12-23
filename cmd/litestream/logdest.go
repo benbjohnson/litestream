@@ -10,16 +10,7 @@ import (
 // newServiceLogHandler is set while running as a Windows service. There stdout
 // and stderr lead nowhere, so once the config is read the log goes to the
 // handler it returns (the Windows Event Log) in place of the console.
-var newServiceLogHandler func(level slog.Leveler) slog.Handler
-
-// applyServiceLog points the default logger back at the service's log after
-// InitLog has pointed it at the console. It does nothing outside a service.
-func applyServiceLog(cfg internal.LoggingConfig) {
-	if newServiceLogHandler == nil {
-		return
-	}
-	slog.SetDefault(slog.New(newServiceLogHandler(internal.ParseLevel(cfg.Level))))
-}
+var newServiceLogHandler func(cfg internal.LoggingConfig) slog.Handler
 
 // levelRouter sends each record to one of three handlers by its level, so a
 // destination such as the Event Log can file warnings and errors as such.
