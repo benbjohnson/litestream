@@ -488,23 +488,31 @@ func (r *Replica) InvalidatePos() {
 	r.posInvalid.Store(true)
 }
 
-// remoteHead returns the highest-TXID LTX file present across remote L0 and
-// SnapshotLevel (L9), or a zero FileInfo when neither level has a file.
+// remoteHead returns the highest-TXID LTX file present across all remote
+// levels (L0 through SnapshotLevel/L9), its level, and the latest remote L9
+// snapshot info (if any), or zero FileInfos when the replica is empty.
 // Use this for durable replica position rather than sync resume position (calcPos).
-func (r *Replica) remoteHead(ctx context.Context) (info ltx.FileInfo, level int, err error) {
-	l0, err := r.MaxLTXFileInfo(ctx, 0)
-	if err != nil {
-		return info, 0, fmt.Errorf("max l0 ltx file: %w", err)
+func (r *Replica) remoteHead(ctx context.Context) (info ltx.FileInfo, level int, snap ltx.FileInfo, err error) {
+	for lvl := 0; lvl <= SnapshotLevel; lvl++ {
+		maxInfo, err := r.MaxLTXFileInfo(ctx, lvl)
+		if err != nil {
+			return info, 0, snap, fmt.Errorf("max l%d ltx file: %w", lvl, err)
+		}
+		if lvl == 1 && r.db != nil && r.db.Replica == r {
+			r.db.recordMaxLTXFile(1, &maxInfo)
+		}
+		if lvl == SnapshotLevel {
+			snap = maxInfo
+		}
+		// Prefer a higher MaxTXID. On a tie, prefer L0 over L9 (so reset
+		// stages a small incremental L0 [n,n] rather than downloading an
+		// entire L9 snapshot) and L9 over compacted levels L1-L8.
+		if maxInfo.MaxTXID > info.MaxTXID ||
+			(maxInfo.MaxTXID > 0 && maxInfo.MaxTXID == info.MaxTXID && lvl == SnapshotLevel && level != 0) {
+			info, level = maxInfo, lvl
+		}
 	}
-	snap, err := r.MaxLTXFileInfo(ctx, SnapshotLevel)
-	if err != nil {
-		return info, 0, fmt.Errorf("max snapshot ltx file: %w", err)
-	}
-	info, level = l0, 0
-	if snap.MaxTXID > info.MaxTXID {
-		info, level = snap, SnapshotLevel
-	}
-	return info, level, nil
+	return info, level, snap, nil
 }
 
 // MaxLTXFileInfo returns metadata about the last LTX file for a given level.
