@@ -805,17 +805,22 @@ func parseConfig(r io.Reader, expandEnv, initLogging bool) (_ Config, err error)
 
 	if initLogging {
 		// Configure logging.
-		logOutput := os.Stdout
-		if config.Logging.Stderr {
-			logOutput = os.Stderr
-		}
 		if v := os.Getenv("LOG_LEVEL"); v != "" {
 			config.Logging.Level = v
 		}
-		internal.InitLog(os.Stderr, config.Logging.Level, config.Logging.Type, config.Logging.Source)
-		config.warnSnapshotRetention()
-		if logOutput != os.Stderr {
-			internal.InitLog(logOutput, config.Logging.Level, config.Logging.Type, config.Logging.Source)
+		if newServiceLogHandler != nil {
+			slog.SetDefault(slog.New(newServiceLogHandler(config.Logging)))
+			config.warnSnapshotRetention()
+		} else {
+			logOutput := os.Stdout
+			if config.Logging.Stderr {
+				logOutput = os.Stderr
+			}
+			internal.InitLog(os.Stderr, config.Logging.Level, config.Logging.Type, config.Logging.Source)
+			config.warnSnapshotRetention()
+			if logOutput != os.Stderr {
+				internal.InitLog(logOutput, config.Logging.Level, config.Logging.Type, config.Logging.Source)
+			}
 		}
 
 		// The lenient decode above silently drops keys that do not map to a Config

@@ -12,6 +12,8 @@ import (
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/eventlog"
+
+	"github.com/benbjohnson/litestream/internal"
 )
 
 const defaultConfigPath = `C:\Litestream\litestream.yml`
@@ -35,9 +37,14 @@ func runWindowsService(ctx context.Context) error {
 	}
 	defer elog.Close()
 
-	// Set eventlog as log writer while running.
-	slog.SetDefault(slog.New(slog.NewTextHandler((*eventlogWriter)(elog), nil)))
-	defer slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	// Set eventlog as log writer while running, also after the config is read
+	// (see newServiceLogHandler).
+	newServiceLogHandler = func(cfg internal.LoggingConfig) slog.Handler { return newEventlogHandler(elog, cfg) }
+	slog.SetDefault(slog.New(newEventlogHandler(elog, internal.LoggingConfig{Level: "INFO"})))
+	defer func() {
+		newServiceLogHandler = nil
+		slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	}()
 
 	slog.Info("Litestream service starting")
 
@@ -98,14 +105,27 @@ func (s *windowsService) Execute(args []string, r <-chan svc.ChangeRequest, stat
 }
 
 // Ensure implementation implements io.Writer interface.
-var _ io.Writer = (*eventlogWriter)(nil)
+var _ io.Writer = eventlogWriter(nil)
 
-// eventlogWriter is an adapter for using eventlog.Log as an io.Writer.
-type eventlogWriter eventlog.Log
+// eventlogWriter is an adapter for using eventlog.Log as an io.Writer: each
+// write becomes one event of the type its func records.
+type eventlogWriter func(eid uint32, msg string) error
 
-func (w *eventlogWriter) Write(p []byte) (n int, err error) {
-	elog := (*eventlog.Log)(w)
-	return 0, elog.Info(1, string(p))
+func (w eventlogWriter) Write(p []byte) (n int, err error) {
+	if err := w(1, string(p)); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// newEventlogHandler logs to elog, filing warnings and errors as Warning and
+// Error events rather than as Information.
+func newEventlogHandler(elog *eventlog.Log, cfg internal.LoggingConfig) slog.Handler {
+	return levelRouter{
+		info:  internal.NewLogHandler(eventlogWriter(elog.Info), cfg.Level, cfg.Type, cfg.Source),
+		warn:  internal.NewLogHandler(eventlogWriter(elog.Warning), cfg.Level, cfg.Type, cfg.Source),
+		error: internal.NewLogHandler(eventlogWriter(elog.Error), cfg.Level, cfg.Type, cfg.Source),
+	}
 }
 
 func signalChan() chan os.Signal {

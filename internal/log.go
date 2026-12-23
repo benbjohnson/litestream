@@ -33,53 +33,59 @@ type LoggingConfig struct {
 	Source bool   `yaml:"source"`
 }
 
-func InitLog(w io.Writer, level, typ string, addSource bool) {
-	logOptions := slog.HandlerOptions{
-		Level:       slog.LevelInfo,
-		AddSource:   addSource,
-		ReplaceAttr: ReplaceAttr,
-	}
-
-	// Read log level from environment, if available.
+// ParseLevel returns the slog level for a logging.level value, or for the
+// LOG_LEVEL environment variable when it is set. Unknown values mean info.
+func ParseLevel(level string) slog.Level {
 	if v := os.Getenv("LOG_LEVEL"); v != "" {
 		level = v
 	}
 
 	switch strings.ToUpper(level) {
 	case "TRACE":
-		logOptions.Level = LevelTrace
+		return LevelTrace
 	case "DEBUG":
-		logOptions.Level = slog.LevelDebug
-	case "INFO":
-		logOptions.Level = slog.LevelInfo
+		return slog.LevelDebug
 	case "WARN", "WARNING":
-		logOptions.Level = slog.LevelWarn
+		return slog.LevelWarn
 	case "ERROR":
-		logOptions.Level = slog.LevelError
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
+	}
+}
+
+// NewLogHandler constructs a slog.Handler for w using the given level, format
+// type ("text", "json", or "pretty"), and source flag.
+func NewLogHandler(w io.Writer, level, typ string, addSource bool) slog.Handler {
+	logOptions := slog.HandlerOptions{
+		Level:       ParseLevel(level),
+		AddSource:   addSource,
+		ReplaceAttr: ReplaceAttr,
 	}
 
-	var logHandler slog.Handler
 	switch typ {
 	case "json":
-		logHandler = slog.NewJSONHandler(w, &logOptions)
+		return slog.NewJSONHandler(w, &logOptions)
 	case "pretty":
 		noColor := true
 		if f, ok := w.(*os.File); ok {
 			noColor = !isatty.IsTerminal(f.Fd()) && !isatty.IsCygwinTerminal(f.Fd())
 		}
-		logHandler = tint.NewHandler(w, &tint.Options{
+		return tint.NewHandler(w, &tint.Options{
 			Level:       logOptions.Level,
 			AddSource:   addSource,
 			TimeFormat:  time.TimeOnly,
 			NoColor:     noColor,
 			ReplaceAttr: ReplaceAttr,
 		})
-	case "text", "":
-		logHandler = slog.NewTextHandler(w, &logOptions)
+	default:
+		return slog.NewTextHandler(w, &logOptions)
 	}
+}
 
+func InitLog(w io.Writer, level, typ string, addSource bool) {
 	// Set global default logger.
-	slog.SetDefault(slog.New(logHandler))
+	slog.SetDefault(slog.New(NewLogHandler(w, level, typ, addSource)))
 }
 
 func CleanSourcePath(src *slog.Source) {
