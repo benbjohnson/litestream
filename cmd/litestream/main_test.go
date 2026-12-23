@@ -577,7 +577,7 @@ func TestNewFileReplicaFromConfig_LegacyEscapedURLPath(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	r, err := main.NewReplicaFromConfig(&main.ReplicaConfig{URL: testingutil.FileURL(decoded)}, nil)
+	r, err := main.NewReplicaFromConfig(&main.ReplicaConfig{URL: "file://" + decoded}, nil)
 	if err != nil {
 		t.Fatal(err)
 	} else if got := r.Client.(*file.ReplicaClient).Path(); got != legacy {
@@ -587,7 +587,7 @@ func TestNewFileReplicaFromConfig_LegacyEscapedURLPath(t *testing.T) {
 	if err := os.Rename(legacy, decoded); err != nil {
 		t.Fatal(err)
 	}
-	r, err = main.NewReplicaFromConfig(&main.ReplicaConfig{URL: testingutil.FileURL(decoded)}, nil)
+	r, err = main.NewReplicaFromConfig(&main.ReplicaConfig{URL: "file://" + decoded}, nil)
 	if err != nil {
 		t.Fatal(err)
 	} else if got := r.Client.(*file.ReplicaClient).Path(); got != decoded {
@@ -3456,9 +3456,6 @@ func TestNewDBsFromDirectoryConfig_EmptyDirectoryWithWatch(t *testing.T) {
 }
 
 func TestDirectoryMonitor_DetectsDatabaseLifecycle(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("removes a database the store holds open, which Windows does not allow")
-	}
 	ctx := context.Background()
 
 	rootDir := t.TempDir()
@@ -3504,13 +3501,18 @@ func TestDirectoryMonitor_DetectsDatabaseLifecycle(t *testing.T) {
 		t.Fatalf("expected new database %s to be detected", newPath)
 	}
 
-	if err := os.Remove(newPath); err != nil {
-		t.Fatalf("failed to remove database: %v", err)
-	}
+	t.Run("Remove", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("removes a database the store holds open, which Windows does not allow")
+		}
+		if err := os.Remove(newPath); err != nil {
+			t.Fatalf("failed to remove database: %v", err)
+		}
 
-	if !waitForCondition(5*time.Second, func() bool { return !hasDBPath(store.DBs(), newPath) }) {
-		t.Fatalf("expected database %s to be removed", newPath)
-	}
+		if !waitForCondition(5*time.Second, func() bool { return !hasDBPath(store.DBs(), newPath) }) {
+			t.Fatalf("expected database %s to be removed", newPath)
+		}
+	})
 }
 
 func TestDirectoryMonitor_DetectsRecreatedDatabase(t *testing.T) {

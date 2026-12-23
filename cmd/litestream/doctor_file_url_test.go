@@ -264,7 +264,7 @@ func TestDoctorCommand_FileReplicaLegacyEscapedDir(t *testing.T) {
 			t.Fatalf("findings count = %d, want 1", len(report.Findings))
 		}
 		got := report.Findings[0]
-		if got.Status != "warn" || got.DBPath != testingutil.AbsPath(t, "/tmp/app.db") || got.ReplicaType != "file" {
+		if got.Status != "warn" || got.DBPath != "/tmp/app.db" || got.ReplicaType != "file" {
 			t.Fatalf("finding = %+v, want warn/file for /tmp/app.db", got)
 		}
 		if !strings.Contains(got.Message, legacy) || !strings.Contains(got.Message, decoded) {
@@ -291,7 +291,7 @@ func TestDoctorCommand_FileReplicaLegacyEscapedDir(t *testing.T) {
 			t.Fatalf("findings count = %d, want 1", len(report.Findings))
 		}
 		got := report.Findings[0]
-		if got.Status != "error" || got.DBPath != testingutil.AbsPath(t, "/tmp/app.db") || got.ReplicaType != "file" {
+		if got.Status != "error" || got.DBPath != "/tmp/app.db" || got.ReplicaType != "file" {
 			t.Fatalf("finding = %+v, want error/file for /tmp/app.db", got)
 		}
 		if !strings.Contains(got.Message, legacy) || !strings.Contains(got.Message, decoded) {

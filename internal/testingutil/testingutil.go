@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -160,15 +161,16 @@ func AbsPath(tb testing.TB, p string) string {
 	return abs
 }
 
-// FileURL returns a file replica URL for the local path p. On Unix it is
-// "file://" + p; on Windows it is file:///C:/dir, the form url.Parse accepts
-// ("file://C:\dir" is not a valid URL).
+// FileURL returns a file replica URL for the local path p, percent-encoding
+// characters such as '%' and spaces in the path. On Unix it produces
+// file:///dir; on Windows it produces file:///C:/dir, the form url.Parse
+// accepts ("file://C:\dir" is not a valid URL).
 func FileURL(p string) string {
 	p = filepath.ToSlash(p)
 	if !strings.HasPrefix(p, "/") {
 		p = "/" + p
 	}
-	return "file://" + p
+	return "file://" + (&url.URL{Path: p}).EscapedPath()
 }
 
 func NewDB(tb testing.TB, path string) *litestream.DB {
