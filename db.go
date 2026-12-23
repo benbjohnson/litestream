@@ -91,6 +91,7 @@ type DB struct {
 	lastLTXPage                *verifiedLTXPage
 	replicaInitialized         bool
 	localStateReset            bool // true until the replica head is re-staged after ResetLocalState()
+	localStateCleanupPending   bool // true if ResetLocalState() failed before finishing LTXDir() removal
 	startupVerified            bool
 	baselineTXID               ltx.TXID
 	afterPassiveBarrierRelease func()
@@ -648,6 +649,15 @@ func (db *DB) LTXDir() string {
 // This is useful for recovering from corrupted or missing LTX files.
 // The database file itself is not modified.
 func (db *DB) ResetLocalState(ctx context.Context) error {
+	// Drain outstanding replica uploads and snapshots before deleting local
+	// state. Acquire syncSem before execSem to match gap-repair lock order.
+	if db.Replica != nil {
+		if err := db.Replica.lockSync(ctx); err != nil {
+			return err
+		}
+		defer db.Replica.syncSem.Release(1)
+	}
+
 	// Exclude in-flight syncs, which would otherwise write back stale state.
 	if err := db.lockExec(ctx); err != nil {
 		return err
@@ -665,27 +675,51 @@ func (db *DB) ResetLocalState(ctx context.Context) error {
 		"ltx_dir", db.LTXDir())
 
 	// In-memory state describes the files being removed. Clear it first so that
-	// a partial removal still re-checks the replica on the next sync.
+	// a partial removal still retries cleanup and re-checks the replica on the
+	// next sync.
 	db.mu.Lock()
 	db.localStateReset = true
+	db.localStateCleanupPending = true
+	db.baselineTXID = 0
 	db.startupVerified = false
 	db.syncState = syncState{}
 	db.mu.Unlock()
+	db.lastLTXPage = nil
+
+	// Clear the replica upload cursor and pending gap list while holding
+	// syncSem so an empty remote cannot leave a stale cursor behind.
+	if db.Replica != nil {
+		db.Replica.resetSyncStateLocked()
+	}
+
+	// Always invalidate local caches on exit, including after partial removal,
+	// so surviving or deleted files cannot be masked by stale cached state.
+	defer db.invalidateLocalCaches()
 
 	// Remove all LTX files
 	if err := os.RemoveAll(db.LTXDir()); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove ltx directory: %w", err)
 	}
 
-	// Clear cached LTX file info
-	db.maxLTXFileInfos.Lock()
-	db.maxLTXFileInfos.m = make(map[int]*ltx.FileInfo)
-	db.maxLTXFileInfos.Unlock()
-
-	db.invalidatePosCache()
+	db.mu.Lock()
+	db.localStateCleanupPending = false
+	db.mu.Unlock()
 
 	db.Logger.Info("local state reset complete, next sync will resume from replica position")
 	return nil
+}
+
+func (db *DB) invalidateLocalCaches() {
+	db.maxLTXFileInfos.Lock()
+	db.maxLTXFileInfos.m = make(map[int]*ltx.FileInfo)
+	db.maxLTXFileInfos.Unlock()
+	db.invalidatePosCache()
+}
+
+func (db *DB) isLocalStateReset() bool {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	return db.localStateReset
 }
 
 // LTXLevelDir returns path of the given LTX compaction level.
@@ -1191,20 +1225,26 @@ func (db *DB) Close(ctx context.Context) (err error) {
 	db.cancel()
 	db.wg.Wait()
 
-	// Stop the replica monitor before acquiring execSem so an in-flight replica
-	// sync taking a fallback snapshot cannot deadlock waiting for execSem while
-	// Close waits for syncSem.
+	// Stop the replica monitor before acquiring syncSem/execSem so an in-flight
+	// replica sync taking a fallback snapshot cannot deadlock waiting for execSem.
 	if db.Replica != nil {
 		if e := db.Replica.Stop(false); e != nil && err == nil {
 			err = e
 		}
 	}
 
-	// Acquire without honoring caller cancellation: the cleanup below
-	// (read lock release, handle closes, state reset) must always run or
-	// the DB is left half-closed with its read lock held. Semaphore
-	// acquisition fails immediately on an already-done context even when
-	// the semaphore is free.
+	// Acquire syncSem before execSem to match the global lock order used by
+	// ResetLocalState, Snapshot, and Replica.syncOnce (gap repair). Acquire
+	// without honoring caller cancellation: the cleanup below (read lock
+	// release, handle closes, state reset) must always run or the DB is left
+	// half-closed with its read lock held. Semaphore acquisition fails
+	// immediately on an already-done context even when the semaphore is free.
+	if db.Replica != nil {
+		if err := db.Replica.syncSem.Acquire(context.WithoutCancel(ctx), 1); err != nil {
+			return err
+		}
+		defer db.Replica.syncSem.Release(1)
+	}
 	if err := db.execSem.Acquire(context.WithoutCancel(ctx), 1); err != nil {
 		return err
 	}
@@ -1226,7 +1266,7 @@ func (db *DB) Close(ctx context.Context) (err error) {
 	// Ensure replicas perform a final sync and stop replicating.
 	if db.Replica != nil {
 		if db.db != nil {
-			if e := db.syncReplicaWithRetry(withExecHeld(ctx)); e != nil && err == nil {
+			if e := db.syncReplicaWithRetry(withSyncHeld(withExecHeld(ctx))); e != nil && err == nil {
 				err = e
 			}
 		}
@@ -1249,6 +1289,9 @@ func (db *DB) Close(ctx context.Context) (err error) {
 	db.f = nil
 	db.opened = false
 	db.replicaInitialized = false
+	db.localStateReset = false
+	db.localStateCleanupPending = false
+	db.baselineTXID = 0
 	db.startupVerified = false
 	db.syncState = syncState{}
 	db.rtx = nil
@@ -1584,6 +1627,15 @@ func (db *DB) init(ctx context.Context) error {
 		return err
 	} else if db.db == nil || (db.replicaInitialized && !db.localStateReset) {
 		return nil
+	}
+
+	if db.localStateCleanupPending {
+		err := os.RemoveAll(db.LTXDir())
+		db.invalidateLocalCaches()
+		if err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove ltx directory: %w", err)
+		}
+		db.localStateCleanupPending = false
 	}
 
 	if db.Replica != nil {
@@ -2188,11 +2240,12 @@ func (db *DB) ensureWALExists(ctx context.Context) (err error) {
 }
 
 // checkDatabaseBehindReplica detects when local LTX state lags the replica's
-// durable head (e.g. after restoring to a fresh volume, issue #781). It stages
-// the remote head file (from L0 or L9) as the local L0 anchor and seeds the
-// replica position so the next sync continues the same lineage monotonically.
-// A head in L1-L8 cannot serve as an anchor, so the next sync instead publishes
-// a full snapshot one TXID past it, which supersedes every older remote file.
+// durable head (e.g. after restoring to a fresh volume, issue #781, or after
+// ResetLocalState). When the remote head is a contiguous L0 or L9 file it
+// stages that file as the local L0 anchor and seeds the replica position. When
+// the remote head is in a compacted level (L1-L8) or has a coverage gap, it
+// sets baselineTXID so the next sync publishes a full covering L9 snapshot one
+// TXID past the head.
 func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 	db.baselineTXID = 0
 
@@ -2204,11 +2257,18 @@ func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 
 	// Litestream-managed retention always keeps the newest L0 file, so L0 and L9
 	// identify the head for a database with local state. A database without local
-	// state, or a replica pruned by lifecycle rules, can have its head in L1-L8.
-	headInfo, headLevel, err := db.Replica.remoteHead(ctx, dbPos.TXID == 0 || !db.RetentionEnabled)
+	// state, after ResetLocalState, or a replica pruned by lifecycle rules can
+	// have its head in L1-L8 or a coverage gap requiring all-level verification.
+	headInfo, headLevel, covered, err := db.Replica.remoteHeadAndCoverage(ctx, dbPos.TXID, dbPos.TXID == 0 || !db.RetentionEnabled || db.localStateReset)
 	if err != nil {
 		return fmt.Errorf("get replica head: %w", err)
 	} else if headInfo.MaxTXID == 0 {
+		// Remote is confirmed empty: invalidate any stale upload cursor so a
+		// fresh local TXID 1 is not skipped on the next replica sync.
+		if !db.Replica.Pos().IsZero() {
+			db.Replica.SetPos(ltx.Pos{})
+			db.Replica.InvalidatePos()
+		}
 		return nil // No remote replica data yet
 	}
 
@@ -2217,10 +2277,16 @@ func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 		return nil // Database is ahead or equal
 	}
 
+	// Stage directly only when the remote head is an L0 or L9 file ([k,k] or
+	// [1,k]) with contiguous restore coverage from a base L9 snapshot through
+	// headInfo.MaxTXID. Otherwise schedule a covering L9 snapshot [1, head+1].
+	needsCoveringSnapshot := (headLevel != 0 && headLevel != SnapshotLevel) || !covered
+
 	db.Logger.Info("detected database behind replica",
 		"db_txid", dbPos.TXID,
 		"replica_txid", headInfo.MaxTXID,
-		"replica_level", headLevel)
+		"replica_level", headLevel,
+		"covering_snapshot", needsCoveringSnapshot)
 
 	// Clear local L0 files
 	l0Dir := db.LTXLevelDir(0)
@@ -2228,17 +2294,21 @@ func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 		return fmt.Errorf("remove L0 directory: %w", err)
 	}
 	db.invalidatePosCache()
-	if err := internal.MkdirAll(l0Dir, db.dirInfo); err != nil {
-		return fmt.Errorf("recreate L0 directory: %w", err)
-	}
 
-	if headLevel != 0 && headLevel != SnapshotLevel {
+	if needsCoveringSnapshot {
+		// Defer TXID allocation to the next sync, which will write a covering
+		// [1, headInfo.MaxTXID+1] snapshot to local L0 for upload to L9.
 		db.baselineTXID = headInfo.MaxTXID
 		db.Replica.SetPos(ltx.Pos{TXID: headInfo.MaxTXID})
-		db.Logger.Info("replica head is compacted, next sync publishes a new snapshot baseline",
+		db.Logger.Info("replica head requires new snapshot baseline",
 			"replica_txid", headInfo.MaxTXID,
-			"replica_level", headLevel)
+			"replica_level", headLevel,
+			"covered", covered)
 		return nil
+	}
+
+	if err := internal.MkdirAll(l0Dir, db.dirInfo); err != nil {
+		return fmt.Errorf("recreate L0 directory: %w", err)
 	}
 
 	minTXID, maxTXID := headInfo.MinTXID, headInfo.MaxTXID
@@ -3004,8 +3074,8 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 	}
 
 	result.synced = true
-	// The initial image goes directly to L9. All later files, including
-	// checkpoint-boundary images, advance the L0 compaction cache.
+	// Initial and covering snapshots ([1, k]) go directly to L9. All [k, k]
+	// files (k > 1), including checkpoint-boundary images, advance the L0 cache.
 	if minTXID > 1 {
 		result.l0FileInfo = &ltx.FileInfo{
 			Level:     0,
@@ -3526,6 +3596,17 @@ func isExecHeld(ctx context.Context) bool {
 	return held
 }
 
+type syncHeldContextKey struct{}
+
+func withSyncHeld(ctx context.Context) context.Context {
+	return context.WithValue(ctx, syncHeldContextKey{}, true)
+}
+
+func isSyncHeld(ctx context.Context) bool {
+	held, _ := ctx.Value(syncHeldContextKey{}).(bool)
+	return held
+}
+
 func (db *DB) snapshotPosition(ctx context.Context) (*snapshotReadPosition, error) {
 	if !isExecHeld(ctx) {
 		if err := db.lockExec(ctx); err != nil {
@@ -3788,6 +3869,13 @@ func (db *DB) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, error) 
 // position, so operators can force a re-upload (replicate -force-snapshot).
 // Callers that want to skip duplicates check first, as Store.CompactDB does.
 func (db *DB) Snapshot(ctx context.Context) (info *ltx.FileInfo, err error) {
+	if db.Replica != nil && !isSyncHeld(ctx) {
+		if err := db.Replica.lockSync(ctx); err != nil {
+			return nil, err
+		}
+		defer db.Replica.syncSem.Release(1)
+	}
+
 	pos, r, err := db.SnapshotReader(ctx)
 	if err != nil {
 		return nil, err
