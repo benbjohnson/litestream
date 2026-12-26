@@ -638,6 +638,11 @@ type VFSFile struct {
 	syncInterval  time.Duration    // Interval for periodic sync
 	syncStop      chan struct{}    // Signal to stop sync loop
 	inTransaction bool             // True during active write transaction
+	txnDirty      map[uint32]int64 // Uncommitted dirty pages for active transaction
+	txnCommit     uint32           // Tentative page count for active transaction
+	txnMinCommit  uint32           // Lowest truncated page count in active transaction
+	txnTruncated  bool             // True if Truncate was called in active transaction
+	txnFailed     bool             // True if a write or truncate failed in active transaction
 	disabling     bool             // True when write disable is in progress
 	cond          *sync.Cond       // Signals transaction state changes
 
@@ -2113,7 +2118,20 @@ func (f *VFSFile) ReadAt(p []byte, off int64) (n int, err error) {
 	// Check dirty pages first (takes priority over cache and remote)
 	f.mu.Lock()
 	if f.writeEnabled {
-		if bufferOff, ok := f.dirty[pgno]; ok {
+		var bufferOff int64
+		var ok bool
+		if f.inTransaction {
+			bufferOff, ok = f.txnDirty[pgno]
+			if !ok && f.txnTruncated && pgno > f.txnMinCommit {
+				f.mu.Unlock()
+				clear(p)
+				return len(p), nil
+			}
+		}
+		if !ok {
+			bufferOff, ok = f.dirty[pgno]
+		}
+		if ok {
 			// Read page from buffer file
 			data := make([]byte, pageSize)
 			if _, err := f.bufferFile.ReadAt(data, bufferOff); err != nil {
@@ -2253,27 +2271,41 @@ func (f *VFSFile) WriteAt(b []byte, off int64) (n int, err error) {
 	pgno := uint32(off/int64(pageSize)) + 1
 	pageOffset := int(off % int64(pageSize))
 
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	defer func() {
+		if err != nil && f.inTransaction {
+			f.txnFailed = true
+		}
+	}()
+
 	// Skip lock page
 	if pgno == ltx.LockPgno(pageSize) {
 		return 0, fmt.Errorf("cannot write to lock page")
 	}
-
-	f.mu.Lock()
-	defer f.mu.Unlock()
 
 	// If write support is not enabled, return read-only error
 	if !f.writeEnabled {
 		return 0, sqlite3vfs.ReadOnlyError
 	}
 
-	// Get page data - either from buffer file (if dirty) or from cache/remote
+	// Get page data - check active transaction dirty pages, then committed dirty pages, then cache/remote
 	page := make([]byte, pageSize)
-	if bufferOff, ok := f.dirty[pgno]; ok {
+	var bufferOff int64
+	var ok bool
+	truncated := f.inTransaction && f.txnTruncated && pgno > f.txnMinCommit
+	if f.inTransaction {
+		bufferOff, ok = f.txnDirty[pgno]
+	}
+	if !ok && !truncated {
+		bufferOff, ok = f.dirty[pgno]
+	}
+	if ok {
 		// Page is already dirty - read from buffer file
 		if _, err := f.bufferFile.ReadAt(page, bufferOff); err != nil {
 			return 0, fmt.Errorf("read dirty page from buffer: %w", err)
 		}
-	} else {
+	} else if !truncated {
 		// Page is not dirty - read from cache/remote
 		if err := f.readPageForWrite(pgno, page); err != nil {
 			// If page doesn't exist, use zero-filled page
@@ -2284,18 +2316,31 @@ func (f *VFSFile) WriteAt(b []byte, off int64) (n int, err error) {
 	// Apply write to page
 	n = copy(page[pageOffset:], b)
 
-	// Write to buffer for durability (this updates f.dirty with the offset)
-	if err := f.writeToBuffer(pgno, page); err != nil {
+	// Write to buffer for durability (stages into txnDirty during an active transaction)
+	targetDirty := f.dirty
+	if f.inTransaction {
+		if f.txnDirty == nil {
+			f.txnDirty = make(map[uint32]int64)
+		}
+		targetDirty = f.txnDirty
+	}
+	if err := f.writeToBuffer(targetDirty, pgno, page); err != nil {
 		f.logger.Error("failed to write to buffer", "error", err)
 		return 0, fmt.Errorf("write to buffer: %w", err)
 	}
 
 	// Update commit count only after buffer write succeeds
-	if pgno > f.commit {
-		f.commit = pgno
+	if f.inTransaction {
+		if pgno > f.txnCommit {
+			f.txnCommit = pgno
+		}
+		f.logger.Debug("wrote to dirty page", "pgno", pgno, "offset", pageOffset, "len", n, "commit", f.txnCommit)
+	} else {
+		if pgno > f.commit {
+			f.commit = pgno
+		}
+		f.logger.Debug("wrote to dirty page", "pgno", pgno, "offset", pageOffset, "len", n, "commit", f.commit)
 	}
-
-	f.logger.Debug("wrote to dirty page", "pgno", pgno, "offset", pageOffset, "len", n, "commit", f.commit)
 	return n, nil
 }
 
@@ -2343,7 +2388,7 @@ func compactPageData(data []byte) []byte {
 	return out
 }
 
-func (f *VFSFile) Truncate(size int64) error {
+func (f *VFSFile) Truncate(size int64) (err error) {
 	f.logger.Debug("truncating file", "size", size)
 
 	pageSize, err := f.pageSizeBytes()
@@ -2355,36 +2400,62 @@ func (f *VFSFile) Truncate(size int64) error {
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	defer func() {
+		if err != nil && f.inTransaction {
+			f.txnFailed = true
+		}
+	}()
 
 	// If write support is not enabled, return read-only error
 	if !f.writeEnabled {
 		return sqlite3vfs.ReadOnlyError
 	}
 
-	// Remove dirty pages beyond new size
+	if f.inTransaction {
+		for pgno := range f.txnDirty {
+			if pgno > newCommit {
+				delete(f.txnDirty, pgno)
+			}
+		}
+		if !f.txnTruncated || newCommit < f.txnMinCommit {
+			f.txnMinCommit = newCommit
+		}
+		f.txnTruncated = true
+		f.txnCommit = newCommit
+		f.logger.Debug("staged truncate", "newCommit", newCommit)
+		return nil
+	}
+
+	return f.applyTruncateWithLock(newCommit, newCommit)
+}
+
+// applyTruncateWithLock applies a truncation to committed dirty pages, index,
+// cache, and hydrated file. Caller must hold f.mu.
+func (f *VFSFile) applyTruncateWithLock(pruneCommit, finalCommit uint32) error {
+	// Remove dirty pages beyond truncated size
 	for pgno := range f.dirty {
-		if pgno > newCommit {
+		if pgno > pruneCommit {
 			delete(f.dirty, pgno)
 		}
 	}
-	if newCommit < f.commit {
-		prunePageIndexAndCache(f.index, f.cache, newCommit)
+	if pruneCommit < f.commit {
+		prunePageIndexAndCache(f.index, f.cache, pruneCommit)
 		for pgno, elem := range f.pending {
-			if pgno > newCommit && elem.MaxTXID <= f.expectedTXID {
+			if pgno > pruneCommit && elem.MaxTXID <= f.expectedTXID {
 				delete(f.pending, pgno)
 			}
 		}
-		if f.pos.TXID <= f.expectedTXID && f.pendingCommit > newCommit {
-			f.pendingCommit = newCommit
+		if f.pos.TXID <= f.expectedTXID && f.pendingCommit > pruneCommit {
+			f.pendingCommit = pruneCommit
 		}
 	}
 
-	f.commit = newCommit
-	f.logger.Debug("truncated", "newCommit", newCommit)
+	f.commit = finalCommit
+	f.logger.Debug("truncated", "newCommit", finalCommit)
 
 	// Truncate hydrated file if hydration is complete or staged for activation.
 	if f.hydrator != nil && (f.hydrator.Complete() || f.hydrationReady) {
-		if err := f.hydrator.Truncate(size); err != nil {
+		if err := f.hydrator.Truncate(int64(finalCommit) * int64(f.pageSize)); err != nil {
 			f.hydrationReady = false
 			f.hydrator.fail(err)
 			return fmt.Errorf("truncate hydration file: %w", err)
@@ -2902,11 +2973,11 @@ func (f *VFSFile) initWriteBufferWithLock() error {
 }
 
 // writeToBuffer writes a dirty page to the write buffer for durability.
-// If the page already exists in the buffer, it overwrites at the same offset.
+// If the page already exists in dirty, it overwrites at the same offset.
 // Otherwise, it appends to the end of the file.
 // Must be called with f.mu held.
-func (f *VFSFile) writeToBuffer(pgno uint32, data []byte) error {
-	writeOffset, exists := f.dirty[pgno]
+func (f *VFSFile) writeToBuffer(dirty map[uint32]int64, pgno uint32, data []byte) error {
+	writeOffset, exists := dirty[pgno]
 	if !exists {
 		writeOffset = f.bufferNextOff
 	}
@@ -2921,7 +2992,7 @@ func (f *VFSFile) writeToBuffer(pgno uint32, data []byte) error {
 	}
 
 	// Update dirty map with offset
-	f.dirty[pgno] = writeOffset
+	dirty[pgno] = writeOffset
 
 	return nil
 }
@@ -2946,11 +3017,27 @@ func (f *VFSFile) FileSize() (size int64, err error) {
 	}
 
 	f.mu.Lock()
-	size = int64(f.commit) * int64(pageSize)
-	// Include dirty pages in size calculation
-	for pgno := range f.dirty {
-		if v := int64(pgno) * int64(pageSize); v > size {
-			size = v
+	if f.inTransaction {
+		size = int64(f.txnCommit) * int64(pageSize)
+		for pgno := range f.txnDirty {
+			if v := int64(pgno) * int64(pageSize); v > size {
+				size = v
+			}
+		}
+		if !f.txnTruncated {
+			for pgno := range f.dirty {
+				if v := int64(pgno) * int64(pageSize); v > size {
+					size = v
+				}
+			}
+		}
+	} else {
+		size = int64(f.commit) * int64(pageSize)
+		// Include dirty pages in size calculation
+		for pgno := range f.dirty {
+			if v := int64(pgno) * int64(pageSize); v > size {
+				size = v
+			}
 		}
 	}
 	f.mu.Unlock()
@@ -3008,6 +3095,11 @@ func (f *VFSFile) Lock(elock sqlite3vfs.LockType) error {
 			f.vfs.writeMu.Unlock()
 		}
 		f.inTransaction = true
+		f.txnDirty = nil
+		f.txnCommit = f.commit
+		f.txnMinCommit = 0
+		f.txnTruncated = false
+		f.txnFailed = false
 		f.logger.Debug("transaction started", "expectedTXID", f.expectedTXID)
 	}
 
@@ -3033,8 +3125,29 @@ func (f *VFSFile) Unlock(elock sqlite3vfs.LockType) error {
 		return fmt.Errorf("invalid unlock target: %s", elock)
 	}
 
+	var txnErr error
 	if f.writeEnabled && f.inTransaction && elock < sqlite3vfs.LockReserved {
+		if f.txnFailed {
+			f.logger.Debug("discarding failed transaction dirty pages", "txnDirtyPages", len(f.txnDirty), "committedDirtyPages", len(f.dirty))
+		} else {
+			if f.txnTruncated {
+				txnErr = f.applyTruncateWithLock(f.txnMinCommit, f.txnCommit)
+			} else {
+				f.commit = f.txnCommit
+			}
+			if len(f.txnDirty) > 0 {
+				if f.dirty == nil {
+					f.dirty = make(map[uint32]int64, len(f.txnDirty))
+				}
+				maps.Copy(f.dirty, f.txnDirty)
+			}
+		}
 		f.inTransaction = false
+		f.txnDirty = nil
+		f.txnCommit = 0
+		f.txnMinCommit = 0
+		f.txnTruncated = false
+		f.txnFailed = false
 		if f.vfs != nil {
 			f.vfs.writeMu.Lock()
 			if f.vfs.writeFile == f {
@@ -3048,12 +3161,12 @@ func (f *VFSFile) Unlock(elock sqlite3vfs.LockType) error {
 
 	f.lockType = elock
 	if elock != sqlite3vfs.LockNone {
-		return nil
+		return txnErr
 	}
 
-	var hydrationErr error
+	hydrationErr := txnErr
 	if f.hydrator != nil {
-		hydrationErr = f.hydrator.endSnapshot()
+		hydrationErr = errors.Join(hydrationErr, f.hydrator.endSnapshot())
 	}
 
 	// Copy pending index to main index and invalidate affected pages in cache.
