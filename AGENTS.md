@@ -12,6 +12,17 @@ This file is the single source of project instructions for AI agents. `.cursorru
 4. For a manual PR, commit, or local review, ask your agent “Use litestream-review to review my changes.” If discovery is unavailable, open [.agents/skills/litestream-review/SKILL.md](.agents/skills/litestream-review/SKILL.md).
 5. For implementation, debugging, or test design, use [litestream](.agents/skills/litestream/SKILL.md). Its shared workflows cover WAL, compaction, storage backends, testing, runtime diagnostics, and performance. When delegating, pass the checkout and relevant skill paths to the worker explicitly.
 
+## Mandatory Proof Bar for AI-Assisted & Speculative PRs
+
+AI-assisted PRs are welcome, but PRs that fail any of these requirements will be closed without review:
+
+1. **Prove the bug is real and reachable locally**: Run Litestream/SQLite locally and show a runnable reproduction that fails on `main`. Do not submit speculative fixes based only on static code reading. Explicitly state whether a real user encountered the bug or it was found via code inspection.
+2. **Prove your fix resolves it**: Show the reproduction failing before your change and passing after, along with runnable `go test -race` commands (`-tags vfs` for VFS changes).
+3. **Prove no performance regression**: Do not add unnecessary allocations, `stat`/I/O calls, remote fetches, or lock contention on hot paths (`Sync`, `ReadAt`, `WriteAt`, monitor loops). When touching a hot path, include benchmark or measurement evidence.
+4. **No unrequested features or scope creep**: Fix one issue minimally. Do not add new flags, config keys, or abstractions without an accepted issue.
+5. **Keep the codebase simple and maintainable**: Reuse existing state and helpers; avoid single-use wrappers, extra variables, or defensive complexity that makes the code harder to read or maintain.
+6. **Human review and disclosure**: Disclose AI tool use in the PR description. A human must read the full diff and be able to explain every line during review.
+
 ## Critical Rules
 
 - **Lock page at 1GB**: SQLite reserves page at 0x40000000. Always skip it. See [docs/SQLITE_INTERNALS.md](docs/SQLITE_INTERNALS.md)
