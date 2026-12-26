@@ -15,6 +15,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -31,6 +32,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -247,6 +249,146 @@ func TestReplicaClient_UnsignedPayload_NoChunkedEncoding(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timeout waiting for PUT request")
+	}
+}
+
+// TestReplicaClient_UnsignedPayload_AWSEndpoint_SignatureMatchesHeader verifies
+// that when SignPayload=false with the default AWS S3 endpoint (Endpoint == "",
+// HTTPS), both single-part PutObject and multipart UploadPart requests sign
+// with UNSIGNED-PAYLOAD matching the X-Amz-Content-Sha256 header rather than
+// having AWS SDK v2's trailing checksum middleware overwrite the signing
+// payload hash to STREAMING-UNSIGNED-PAYLOAD-TRAILER.
+func TestReplicaClient_UnsignedPayload_AWSEndpoint_SignatureMatchesHeader(t *testing.T) {
+	tests := []struct {
+		name        string
+		payloadSize int
+	}{
+		{name: "SinglePut", payloadSize: 0},
+		{name: "Multipart", payloadSize: 5*1024*1024 + 1024},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var putCount atomic.Int32
+			var verifyErrMu sync.Mutex
+			var verifyErrs []string
+
+			recordErr := func(format string, args ...any) {
+				verifyErrMu.Lock()
+				verifyErrs = append(verifyErrs, fmt.Sprintf(format, args...))
+				verifyErrMu.Unlock()
+			}
+
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer r.Body.Close()
+				_, _ = io.Copy(io.Discard, r.Body)
+
+				query := r.URL.Query()
+				if r.Method == http.MethodPost && query.Has("uploads") {
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(http.StatusOK)
+					fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult><Bucket>test-bucket</Bucket><Key>test-key</Key><UploadId>test-upload-id</UploadId></InitiateMultipartUploadResult>`)
+					return
+				}
+				if r.Method == http.MethodPost && query.Get("uploadId") != "" {
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(http.StatusOK)
+					fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult><Location>https://test-bucket.s3.us-east-1.amazonaws.com/test-key</Location><Bucket>test-bucket</Bucket><Key>test-key</Key><ETag>"complete-etag"</ETag></CompleteMultipartUploadResult>`)
+					return
+				}
+
+				if r.Method == http.MethodPut {
+					putCount.Add(1)
+
+					if got := r.Header.Get("X-Amz-Content-Sha256"); got != "UNSIGNED-PAYLOAD" {
+						recordErr("X-Amz-Content-Sha256 = %q, want UNSIGNED-PAYLOAD", got)
+					}
+					if ce := r.Header.Get("Content-Encoding"); strings.Contains(ce, "aws-chunked") {
+						recordErr("Content-Encoding contains aws-chunked: %q", ce)
+					}
+					if decoded := r.Header.Get("X-Amz-Decoded-Content-Length"); decoded != "" {
+						recordErr("X-Amz-Decoded-Content-Length = %q, want empty", decoded)
+					}
+
+					// Recompute the SigV4 Authorization header using UNSIGNED-PAYLOAD
+					// and verify it matches what the client sent.
+					amzDate := r.Header.Get("X-Amz-Date")
+					signingTime, err := time.Parse("20060102T150405Z", amzDate)
+					if err != nil {
+						recordErr("parse X-Amz-Date %q: %v", amzDate, err)
+					} else {
+						verifyReq := r.Clone(context.Background())
+						verifyReq.URL.Scheme = "https"
+						verifyReq.URL.Host = r.Host
+						verifyReq.Host = r.Host
+						verifyReq.Header = r.Header.Clone()
+						verifyReq.Header.Del("Authorization")
+						verifyReq.Header.Del("X-Amz-Date")
+
+						signer := v4.NewSigner()
+						creds := aws.Credentials{
+							AccessKeyID:     "test-access-key",
+							SecretAccessKey: "test-secret-key",
+						}
+						if err := signer.SignHTTP(context.Background(), creds, verifyReq, "UNSIGNED-PAYLOAD", "s3", "us-east-1", signingTime); err != nil {
+							recordErr("SignHTTP() error: %v", err)
+						} else if got, want := r.Header.Get("Authorization"), verifyReq.Header.Get("Authorization"); got != want {
+							recordErr("Authorization mismatch (payload hash signed != UNSIGNED-PAYLOAD):\n  got:  %s\n  want: %s", got, want)
+						}
+					}
+
+					w.Header().Set("ETag", `"test-etag"`)
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer server.Close()
+
+			var data []byte
+			if tt.payloadSize == 0 {
+				data = mustLTX(t)
+			} else {
+				data = mustLTXWithSize(t, tt.payloadSize)
+			}
+
+			client := NewReplicaClient()
+			client.Bucket = "test-bucket"
+			client.Path = "replica"
+			client.Region = "us-east-1"
+			// Intentionally leave Endpoint empty to exercise the default AWS S3 HTTPS path.
+			client.AccessKeyID = "test-access-key"
+			client.SecretAccessKey = "test-secret-key"
+			client.SignPayload = false
+			client.SkipVerify = true
+
+			ctx := context.Background()
+			if err := client.Init(ctx); err != nil {
+				t.Fatalf("Init() error: %v", err)
+			}
+			defer client.Close()
+
+			// Route the AWS S3 HTTPS requests to our local TLS test server.
+			client.transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, network, server.Listener.Addr().String())
+			}
+
+			if _, err := client.WriteLTXFile(ctx, 0, 2, 2, bytes.NewReader(data)); err != nil {
+				t.Fatalf("WriteLTXFile() error: %v", err)
+			}
+
+			if putCount.Load() == 0 {
+				t.Fatal("expected at least one PUT request")
+			}
+
+			verifyErrMu.Lock()
+			defer verifyErrMu.Unlock()
+			for _, msg := range verifyErrs {
+				t.Error(msg)
+			}
+		})
 	}
 }
 
