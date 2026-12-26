@@ -201,7 +201,7 @@ func NewStore(dbs []*DB, levels CompactionLevels) *Store {
 		db.ShutdownSyncTimeout = s.ShutdownSyncTimeout
 		db.ShutdownSyncInterval = s.ShutdownSyncInterval
 		db.VerifyCompaction = s.VerifyCompaction
-		db.RetentionEnabled = s.RetentionEnabled
+		db.SetRetentionEnabled(s.RetentionEnabled)
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	return s
@@ -355,6 +355,7 @@ func (s *Store) RegisterDB(db *DB) error {
 			return nil
 		}
 	}
+	retentionEnabled := s.RetentionEnabled
 	s.mu.Unlock()
 
 	// Apply store-wide settings before opening the database.
@@ -363,7 +364,7 @@ func (s *Store) RegisterDB(db *DB) error {
 	db.ShutdownSyncTimeout = s.ShutdownSyncTimeout
 	db.ShutdownSyncInterval = s.ShutdownSyncInterval
 	db.VerifyCompaction = s.VerifyCompaction
-	db.RetentionEnabled = s.RetentionEnabled
+	db.SetRetentionEnabled(retentionEnabled)
 	db.Done = s.done
 
 	// Open the database without holding the lock to avoid blocking other operations.
@@ -388,6 +389,9 @@ func (s *Store) RegisterDB(db *DB) error {
 		}
 	}
 
+	// Reconcile latest store retention setting in case SetRetentionEnabled ran
+	// concurrently while db.Open() was in progress.
+	db.SetRetentionEnabled(s.RetentionEnabled)
 	s.dbs = append(s.dbs, db)
 	s.mu.Unlock()
 
@@ -609,8 +613,7 @@ func (s *Store) SetRetentionEnabled(v bool) {
 	defer s.mu.Unlock()
 	s.RetentionEnabled = v
 	for _, db := range s.dbs {
-		db.RetentionEnabled = v
-		db.compactor.RetentionEnabled = v
+		db.SetRetentionEnabled(v)
 	}
 }
 

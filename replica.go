@@ -42,8 +42,9 @@ type Replica struct {
 	db                  *DB
 	snapshotTransitions snapshotTransitionLog
 
-	mu  sync.RWMutex
-	pos ltx.Pos // current replicated position
+	mu            sync.RWMutex
+	pos           ltx.Pos // current replicated position
+	remoteHeadErr error   // sticky startup validation error; cleared on next successful remoteHead
 
 	syncSem       *semaphore.Weighted
 	syncWaiters   atomic.Int64   // diagnostic instrumentation: goroutines queued on syncSem
@@ -192,6 +193,9 @@ func (r *Replica) syncOnce(ctx context.Context, maxSyncLTXFiles int) (result rep
 
 	if err := ctx.Err(); err != nil {
 		return result, context.Cause(ctx)
+	}
+	if headErr := r.getRemoteHeadErr(); headErr != nil {
+		return result, headErr
 	}
 
 	// Calculate current replica position if unknown or externally invalidated
@@ -358,6 +362,10 @@ func (r *Replica) uploadLTXFile(ctx context.Context, localLevel, remoteLevel int
 // the sorted remote L0 files above the gap so sync can skip re-uploading them.
 // When no gap exists, l0Files is nil.
 func (r *Replica) calcPos(ctx context.Context) (pos ltx.Pos, l0Files []ltx.FileInfo, err error) {
+	if headErr := r.getRemoteHeadErr(); headErr != nil {
+		return pos, nil, headErr
+	}
+
 	var l1Info ltx.FileInfo
 	if r.db != nil && r.db.Replica == r {
 		l1Info, err = r.db.MaxLTXFileInfo(ctx, 1)
@@ -391,6 +399,7 @@ func (r *Replica) calcPos(ctx context.Context) (pos ltx.Pos, l0Files []ltx.FileI
 
 	txID := l1Info.MaxTXID
 	var snapshotInfo ltx.FileInfo
+	var snapMaxTXIDs []ltx.TXID
 	var snapshotLoaded bool
 	if txID == 0 && (len(l0Files) == 0 || l0Files[0].MinTXID > 1) {
 		snapItr, err := r.Client.LTXFiles(ctx, SnapshotLevel, 0, false)
@@ -400,6 +409,7 @@ func (r *Replica) calcPos(ctx context.Context) (pos ltx.Pos, l0Files []ltx.FileI
 		var hasBaseSnapshot bool
 		for snapItr.Next() {
 			item := snapItr.Item()
+			snapMaxTXIDs = append(snapMaxTXIDs, item.MaxTXID)
 			if item.MinTXID == 1 && item.MaxTXID == 1 {
 				hasBaseSnapshot = true
 			}
@@ -441,6 +451,8 @@ func (r *Replica) calcPos(ctx context.Context) (pos ltx.Pos, l0Files []ltx.FileI
 			txID = 1
 		}
 	}
+	var compactedLoaded bool
+	var compactedLevels [SnapshotLevel][]*ltx.FileInfo
 	for i, info := range l0Files {
 		if info.MaxTXID <= txID {
 			continue // already covered by L1 or a snapshot
@@ -458,16 +470,71 @@ func (r *Replica) calcPos(ctx context.Context) (pos ltx.Pos, l0Files []ltx.FileI
 			}
 			if localUnavailable {
 				if !snapshotLoaded {
-					snapshotInfo, err = r.MaxLTXFileInfo(ctx, SnapshotLevel)
+					var snapFiles []*ltx.FileInfo
+					snapFiles, snapshotInfo, err = listLTXFilesFromClient(ctx, r.Client, SnapshotLevel)
 					if err != nil {
 						return pos, nil, fmt.Errorf("max snapshot ltx file: %w", err)
+					}
+					for _, sf := range snapFiles {
+						snapMaxTXIDs = append(snapMaxTXIDs, sf.MaxTXID)
 					}
 					snapshotLoaded = true
 				}
 				if snapshotInfo.MaxTXID >= info.MinTXID-1 {
-					r.snapshotTransitions.warn(ctx, r.Logger(), 0, SnapshotLevel, txID+1, info.MinTXID, snapshotInfo.MaxTXID, txID+1)
-					txID = max(snapshotInfo.MaxTXID, info.MaxTXID)
+					canSkipCompacted := r.db == nil
+					if !canSkipCompacted {
+						hasLocal, localErr := r.hasRecoverableLocalSingleton(txID+1, snapshotInfo.MaxTXID)
+						if localErr != nil {
+							return pos, nil, localErr
+						}
+						canSkipCompacted = !hasLocal
+					}
+					if canSkipCompacted {
+						r.snapshotTransitions.warn(ctx, r.Logger(), 0, SnapshotLevel, txID+1, info.MinTXID, snapshotInfo.MaxTXID, txID+1)
+						txID = max(snapshotInfo.MaxTXID, info.MaxTXID)
+						continue
+					}
+				}
+				if !compactedLoaded {
+					compactedLevels, err = r.loadCompactedLevels(ctx)
+					if err != nil {
+						return pos, nil, err
+					}
+					compactedLoaded = true
+				}
+				boundary, stopForLocal, bErr := r.findRecoverableBoundary(txID, snapMaxTXIDs, compactedLevels, l0Files)
+				if bErr != nil {
+					return pos, nil, bErr
+				}
+				if stopForLocal {
+					var remaining []ltx.FileInfo
+					for _, f := range l0Files[i:] {
+						if f.MaxTXID > boundary {
+							remaining = append(remaining, f)
+						}
+					}
+					return ltx.Pos{TXID: boundary}, remaining, nil
+				}
+				if boundary >= info.MinTXID-1 {
+					if snapshotInfo.MaxTXID >= info.MinTXID-1 {
+						r.snapshotTransitions.warn(ctx, r.Logger(), 0, SnapshotLevel, txID+1, info.MinTXID, snapshotInfo.MaxTXID, txID+1)
+					}
+					txID = max(boundary, info.MaxTXID)
 					continue
+				}
+				if boundary > txID {
+					txID = boundary
+					var remaining []ltx.FileInfo
+					for _, f := range l0Files[i:] {
+						if f.MaxTXID > txID {
+							remaining = append(remaining, f)
+						}
+					}
+					r.Logger().Warn("txid gap detected in remote L0 files, resuming replication before gap",
+						"ltx_level", 0,
+						"expected_min_txid", txID+1,
+						"actual_min_txid", info.MinTXID)
+					return ltx.Pos{TXID: txID}, remaining, nil
 				}
 			}
 			r.Logger().Warn("txid gap detected in remote L0 files, resuming replication before gap",
@@ -478,6 +545,79 @@ func (r *Replica) calcPos(ctx context.Context) (pos ltx.Pos, l0Files []ltx.FileI
 		}
 		txID = info.MaxTXID
 	}
+
+	if txID > 0 {
+		needCompactedCheck := false
+		localMissing := false
+		localAvailable := false
+		if r.db == nil {
+			needCompactedCheck = len(l0Files) == 0 && l1Info.MaxTXID == 0
+		} else {
+			if dpos, posErr := r.db.Pos(); posErr == nil && dpos.TXID > txID {
+				_, statErr := os.Stat(r.db.LTXPath(0, txID+1, txID+1))
+				switch {
+				case statErr == nil:
+					localAvailable = true
+				case errors.Is(statErr, fs.ErrNotExist):
+					localMissing = true
+					needCompactedCheck = true
+				default:
+					return pos, nil, fmt.Errorf("stat local next file: %w", statErr)
+				}
+			}
+			if !r.db.retentionEnabled() {
+				needCompactedCheck = true
+			}
+		}
+		if needCompactedCheck {
+			if !snapshotLoaded && !localAvailable {
+				var snapFiles []*ltx.FileInfo
+				snapFiles, snapshotInfo, err = listLTXFilesFromClient(ctx, r.Client, SnapshotLevel)
+				if err != nil {
+					return pos, nil, fmt.Errorf("max snapshot ltx file: %w", err)
+				}
+				for _, sf := range snapFiles {
+					snapMaxTXIDs = append(snapMaxTXIDs, sf.MaxTXID)
+				}
+				snapshotLoaded = true
+			}
+			if !compactedLoaded {
+				compactedLevels, err = r.loadCompactedLevels(ctx)
+				if err != nil {
+					return pos, nil, err
+				}
+			}
+			switch {
+			case localMissing:
+				// Earlier local increments are unavailable. Walk reachable
+				// coverage (L2-L8 and snapshots) in ascending order and stop
+				// at the earliest validated boundary that has recoverable
+				// local increments before crossing a wider snapshot.
+				boundary, _, bErr := r.findRecoverableBoundary(txID, snapMaxTXIDs, compactedLevels, l0Files)
+				if bErr != nil {
+					return pos, nil, bErr
+				}
+				if boundary > txID {
+					txID = boundary
+				}
+			case localAvailable:
+				// Prefer uploading available local increments rather than
+				// crossing a periodic snapshot boundary; only advance over
+				// compacted L2-L8 files contiguous with txID itself.
+				if compactedMax := advanceContiguous(compactedLevels, txID); compactedMax > txID {
+					txID = compactedMax
+				}
+			default:
+				// Detached replica or local not ahead: only advance when L2-L8
+				// actually extends past the snapshot boundary.
+				bridgeStart := max(txID, snapshotInfo.MaxTXID)
+				if compactedMax := advanceContiguous(compactedLevels, bridgeStart); compactedMax > bridgeStart {
+					txID = compactedMax
+				}
+			}
+		}
+	}
+
 	return ltx.Pos{TXID: txID}, nil, nil
 }
 
@@ -488,23 +628,353 @@ func (r *Replica) InvalidatePos() {
 	r.posInvalid.Store(true)
 }
 
-// remoteHead returns the highest-TXID LTX file present across remote L0 and
-// SnapshotLevel (L9), or a zero FileInfo when neither level has a file.
-// Use this for durable replica position rather than sync resume position (calcPos).
-func (r *Replica) remoteHead(ctx context.Context) (info ltx.FileInfo, level int, err error) {
-	l0, err := r.MaxLTXFileInfo(ctx, 0)
+// cachedLTXFilesReplicaClient serves pre-fetched per-level LTX listings to
+// CalcRestorePlan without performing additional remote list calls.
+type cachedLTXFilesReplicaClient struct {
+	ReplicaClient
+	levels [SnapshotLevel + 1][]*ltx.FileInfo
+}
+
+func (c *cachedLTXFilesReplicaClient) LTXFiles(_ context.Context, level int, seek ltx.TXID, _ bool) (ltx.FileIterator, error) {
+	if level < 0 || level >= len(c.levels) {
+		return ltx.NewFileInfoSliceIterator(nil), nil
+	}
+	files := c.levels[level]
+	if seek > 0 {
+		idx := 0
+		for idx < len(files) && files[idx].MinTXID < seek {
+			idx++
+		}
+		files = files[idx:]
+	}
+	return ltx.NewFileInfoSliceIterator(files), nil
+}
+
+// listLTXFilesFromClient lists all LTX files at a single level, sorted by
+// (MinTXID, MaxTXID), along with the highest-MaxTXID file info.
+func listLTXFilesFromClient(ctx context.Context, client ReplicaClient, level int) (files []*ltx.FileInfo, maxInfo ltx.FileInfo, err error) {
+	itr, err := client.LTXFiles(ctx, level, 0, false)
 	if err != nil {
-		return info, 0, fmt.Errorf("max l0 ltx file: %w", err)
+		return nil, ltx.FileInfo{}, err
 	}
-	snap, err := r.MaxLTXFileInfo(ctx, SnapshotLevel)
+	for itr.Next() {
+		cp := *itr.Item()
+		cp.Level = level
+		if cp.MaxTXID > maxInfo.MaxTXID {
+			maxInfo = cp
+		}
+		files = append(files, &cp)
+	}
+	if err := errors.Join(itr.Err(), itr.Close()); err != nil {
+		return nil, ltx.FileInfo{}, err
+	}
+	slices.SortFunc(files, func(a, b *ltx.FileInfo) int {
+		return cmp.Or(cmp.Compare(a.MinTXID, b.MinTXID), cmp.Compare(a.MaxTXID, b.MaxTXID))
+	})
+	return files, maxInfo, nil
+}
+
+// loadCompactedLevels lists remote levels 2..SnapshotLevel-1 once and populates
+// the DB's MaxLTXFileInfo cache for each listed level.
+func (r *Replica) loadCompactedLevels(ctx context.Context) (levels [SnapshotLevel][]*ltx.FileInfo, err error) {
+	for level := 2; level < SnapshotLevel; level++ {
+		files, maxInfo, err := listLTXFilesFromClient(ctx, r.Client, level)
+		if err != nil {
+			return levels, fmt.Errorf("list l%d ltx files: %w", level, err)
+		}
+		levels[level] = files
+		if r.db != nil && r.db.Replica == r {
+			r.db.recordMaxLTXFile(level, &maxInfo)
+		}
+	}
+	return levels, nil
+}
+
+// advanceContiguous returns the highest TXID contiguously reachable from startTXID
+// across levels 2..SnapshotLevel-1 without crossing any TXID gap.
+func advanceContiguous(levels [SnapshotLevel][]*ltx.FileInfo, startTXID ltx.TXID) ltx.TXID {
+	cur := startTXID
+	var idxs [SnapshotLevel]int
+	for {
+		advanced := false
+		for level := 2; level < SnapshotLevel; level++ {
+			files := levels[level]
+			i := idxs[level]
+			for i < len(files) && files[i].MinTXID <= cur+1 {
+				if files[i].MaxTXID > cur {
+					cur = files[i].MaxTXID
+					advanced = true
+				}
+				i++
+			}
+			idxs[level] = i
+		}
+		if !advanced {
+			return cur
+		}
+	}
+}
+
+// hasRecoverableLocalSingleton reports whether local L0 contains any
+// single-TXID increment [k, k] strictly between minExclusive and maxExclusive
+// (i.e. minExclusive < k < maxExclusive). Used to skip remote L2-L8 listings
+// when a snapshot already covers a gap and no local increment could be recovered.
+func (r *Replica) hasRecoverableLocalSingleton(minExclusive, maxExclusive ltx.TXID) (bool, error) {
+	if r.db == nil || maxExclusive <= minExclusive+1 {
+		return false, nil
+	}
+	ents, err := os.ReadDir(r.db.LTXLevelDir(0))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, fmt.Errorf("read local l0 dir: %w", err)
+	}
+	for _, ent := range ents {
+		minTXID, maxTXID, parseErr := ltx.ParseFilename(ent.Name())
+		if parseErr != nil || minTXID != maxTXID {
+			continue
+		}
+		if minTXID > minExclusive && maxTXID < maxExclusive {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// findRecoverableBoundary walks reachable coverage across compacted levels
+// (L2..SnapshotLevel-1) and snapshots (snapMaxTXIDs) in ascending order from
+// startTXID. Before crossing any snapshot boundary that would skip cur+1, it
+// checks whether local [cur+1, cur+1] exists on disk; if so, it stops and
+// returns (cur, true, nil) so pending local increments remain individually
+// restorable. Otherwise it advances across the snapshot and any contiguous
+// compacted files above it.
+func (r *Replica) findRecoverableBoundary(startTXID ltx.TXID, snapMaxTXIDs []ltx.TXID, compactedLevels [SnapshotLevel][]*ltx.FileInfo, l0Files []ltx.FileInfo) (boundary ltx.TXID, stopForLocal bool, err error) {
+	sortedSnaps := slices.Clone(snapMaxTXIDs)
+	slices.Sort(sortedSnaps)
+
+	var idxs [SnapshotLevel]int
+	l0Idx := 0
+	advance := func(cur ltx.TXID) ltx.TXID {
+		for {
+			advanced := false
+			for l0Idx < len(l0Files) && l0Files[l0Idx].MinTXID <= cur+1 {
+				if l0Files[l0Idx].MaxTXID > cur {
+					cur = l0Files[l0Idx].MaxTXID
+					advanced = true
+				}
+				l0Idx++
+			}
+			for level := 2; level < SnapshotLevel; level++ {
+				files := compactedLevels[level]
+				i := idxs[level]
+				for i < len(files) && files[i].MinTXID <= cur+1 {
+					if files[i].MaxTXID > cur {
+						cur = files[i].MaxTXID
+						advanced = true
+					}
+					i++
+				}
+				idxs[level] = i
+			}
+			if !advanced {
+				return cur
+			}
+		}
+	}
+
+	cur := advance(startTXID)
+	for _, snapMax := range sortedSnaps {
+		if snapMax <= cur {
+			continue
+		}
+		if r.db != nil && cur+1 < snapMax {
+			_, statErr := os.Stat(r.db.LTXPath(0, cur+1, cur+1))
+			switch {
+			case statErr == nil:
+				return cur, true, nil
+			case !errors.Is(statErr, fs.ErrNotExist):
+				return 0, false, fmt.Errorf("stat local boundary file: %w", statErr)
+			}
+		}
+		cur = advance(snapMax)
+	}
+	return cur, false, nil
+}
+
+// canRepairLocalL0Gap reports whether a non-contiguous remote state is a pure
+// L0-only gap that the local DB can heal by uploading missing local L0 files.
+// Any orphan file in L1..L8 above the contiguous prefix cannot be healed by L0
+// upload and returns false.
+func (r *Replica) canRepairLocalL0Gap(levels [SnapshotLevel + 1][]*ltx.FileInfo, localTXID, maxRemoteTXID ltx.TXID) bool {
+	if r.db == nil || localTXID < maxRemoteTXID {
+		return false
+	}
+
+	// Compute the highest TXID contiguously reachable from the latest snapshot
+	// (or 0 if none) across all levels 0..SnapshotLevel-1.
+	var cur ltx.TXID
+	if snaps := levels[SnapshotLevel]; len(snaps) > 0 {
+		cur = snaps[len(snaps)-1].MaxTXID
+	}
+	var idxs [SnapshotLevel]int
+	for {
+		advanced := false
+		for lvl := 0; lvl < SnapshotLevel; lvl++ {
+			files := levels[lvl]
+			i := idxs[lvl]
+			for i < len(files) && files[i].MinTXID <= cur+1 {
+				if files[i].MaxTXID > cur {
+					cur = files[i].MaxTXID
+					advanced = true
+				}
+				i++
+			}
+			idxs[lvl] = i
+		}
+		if !advanced {
+			break
+		}
+	}
+
+	// Require a valid remote base (TXID >= 1); calcPos cannot heal a missing base.
+	if cur == 0 {
+		return false
+	}
+
+	// Any compacted file above the contiguous prefix is an unrepairable orphan.
+	for lvl := 1; lvl < SnapshotLevel; lvl++ {
+		if idxs[lvl] < len(levels[lvl]) {
+			return false
+		}
+	}
+
+	// Local L0 must have the missing next file to heal the L0-only gap.
+	_, err := os.Stat(r.db.LTXPath(0, cur+1, cur+1))
+	return err == nil
+}
+
+func (r *Replica) setRemoteHeadErr(err error) {
+	r.mu.Lock()
+	r.remoteHeadErr = err
+	r.mu.Unlock()
+}
+
+func (r *Replica) getRemoteHeadErr() error {
+	r.mu.RLock()
+	err := r.remoteHeadErr
+	r.mu.RUnlock()
+	return err
+}
+
+// remoteHead returns the validated durable head LTX file for startup behind-replica
+// detection, or a zero FileInfo when the replica is empty.
+//
+// On healthy managed restarts (localTXID > 0, retentionEnabled, non-empty L0,
+// and localTXID >= max(L0, L9)), it streams L0 and L9 maximums with zero extra
+// allocations or L1-L8 listings. Otherwise it escalates to all-level discovery
+// and validates restore contiguity via CalcRestorePlan before trusting any head
+// or caching L1-L8 maximums.
+func (r *Replica) remoteHead(ctx context.Context, localTXID ltx.TXID, retentionEnabled bool) (info ltx.FileInfo, level int, err error) {
+	defer func() {
+		r.setRemoteHeadErr(err)
+	}()
+
+	var levels [SnapshotLevel + 1][]*ltx.FileInfo
+	var levelMax [SnapshotLevel + 1]ltx.FileInfo
+
+	if localTXID > 0 && retentionEnabled {
+		l0Max, err := r.MaxLTXFileInfo(ctx, 0)
+		if err != nil {
+			return info, 0, fmt.Errorf("max l0 ltx file: %w", err)
+		}
+		snapMax, err := r.MaxLTXFileInfo(ctx, SnapshotLevel)
+		if err != nil {
+			return info, 0, fmt.Errorf("max snapshot ltx file: %w", err)
+		}
+		if r.db != nil && r.db.Replica == r && snapMax.MaxTXID > 0 {
+			r.db.recordMaxLTXFile(SnapshotLevel, &snapMax)
+		}
+		if l0Max.MaxTXID > 0 && localTXID >= max(l0Max.MaxTXID, snapMax.MaxTXID) {
+			if snapMax.MaxTXID > l0Max.MaxTXID {
+				return snapMax, SnapshotLevel, nil
+			}
+			return l0Max, 0, nil
+		}
+		// Escalating from fast path: only list L0 if non-empty; latest snapshot
+		// maximum alone suffices for latest restore planning without re-listing L9.
+		if l0Max.MaxTXID > 0 {
+			levels[0], levelMax[0], err = listLTXFilesFromClient(ctx, r.Client, 0)
+			if err != nil {
+				return info, 0, fmt.Errorf("max l0 ltx file: %w", err)
+			}
+		}
+		if snapMax.MaxTXID > 0 {
+			snapCopy := snapMax
+			snapCopy.Level = SnapshotLevel
+			levels[SnapshotLevel] = []*ltx.FileInfo{&snapCopy}
+			levelMax[SnapshotLevel] = snapCopy
+		}
+	} else {
+		levels[0], levelMax[0], err = listLTXFilesFromClient(ctx, r.Client, 0)
+		if err != nil {
+			return info, 0, fmt.Errorf("max l0 ltx file: %w", err)
+		}
+		levels[SnapshotLevel], levelMax[SnapshotLevel], err = listLTXFilesFromClient(ctx, r.Client, SnapshotLevel)
+		if err != nil {
+			return info, 0, fmt.Errorf("max snapshot ltx file: %w", err)
+		}
+		if r.db != nil && r.db.Replica == r && levelMax[SnapshotLevel].MaxTXID > 0 {
+			r.db.recordMaxLTXFile(SnapshotLevel, &levelMax[SnapshotLevel])
+		}
+	}
+
+	maxRemoteTXID := max(levelMax[0].MaxTXID, levelMax[SnapshotLevel].MaxTXID)
+	for lvl := 1; lvl < SnapshotLevel; lvl++ {
+		files, maxInfo, err := listLTXFilesFromClient(ctx, r.Client, lvl)
+		if err != nil {
+			return info, 0, fmt.Errorf("list l%d ltx files: %w", lvl, err)
+		}
+		levels[lvl] = files
+		levelMax[lvl] = maxInfo
+		if maxInfo.MaxTXID > maxRemoteTXID {
+			maxRemoteTXID = maxInfo.MaxTXID
+		}
+	}
+
+	if maxRemoteTXID == 0 {
+		return ltx.FileInfo{}, 0, nil
+	}
+
+	plan, err := CalcRestorePlan(ctx, &cachedLTXFilesReplicaClient{levels: levels}, 0, time.Time{}, r.Logger())
 	if err != nil {
-		return info, 0, fmt.Errorf("max snapshot ltx file: %w", err)
+		if r.canRepairLocalL0Gap(levels, localTXID, maxRemoteTXID) {
+			return ltx.FileInfo{MaxTXID: maxRemoteTXID}, 0, nil
+		}
+		if errors.Is(err, ErrTxNotAvailable) {
+			var minOrphanTXID ltx.TXID
+			for _, files := range levels {
+				if len(files) > 0 && (minOrphanTXID == 0 || files[0].MinTXID < minOrphanTXID) {
+					minOrphanTXID = files[0].MinTXID
+				}
+			}
+			if minOrphanTXID != 0 {
+				return info, 0, fmt.Errorf("non-contiguous ltx files: have up to %s but next file starts at %s", ltx.TXID(0), minOrphanTXID)
+			}
+			return ltx.FileInfo{}, 0, nil
+		}
+		return info, 0, err
 	}
-	info, level = l0, 0
-	if snap.MaxTXID > info.MaxTXID {
-		info, level = snap, SnapshotLevel
+
+	// Only cache L1-L8 maximums after restore-plan validation succeeds so
+	// unvalidated orphans are never cached as resume points.
+	if r.db != nil && r.db.Replica == r {
+		for lvl := 1; lvl < SnapshotLevel; lvl++ {
+			r.db.recordMaxLTXFile(lvl, &levelMax[lvl])
+		}
 	}
-	return info, level, nil
+
+	head := plan[len(plan)-1]
+	return *head, head.Level, nil
 }
 
 // MaxLTXFileInfo returns metadata about the last LTX file for a given level.
