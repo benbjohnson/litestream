@@ -212,6 +212,12 @@ func (s *Store) Open(ctx context.Context) error {
 		return err
 	}
 
+	for i, db := range s.dbs {
+		if err := checkMetaPathCollision(db, s.dbs[:i]); err != nil {
+			return err
+		}
+	}
+
 	initGroup, initCtx := errgroup.WithContext(ctx)
 	initGroup.SetLimit(50)
 	for _, db := range s.dbs {
@@ -355,7 +361,11 @@ func (s *Store) RegisterDB(db *DB) error {
 			return nil
 		}
 	}
+	err := checkMetaPathCollision(db, s.dbs)
 	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
 
 	// Apply store-wide settings before opening the database.
 	db.SetLogger(s.Logger.With(LogKeyDB, filepath.Base(db.Path())))
@@ -387,6 +397,13 @@ func (s *Store) RegisterDB(db *DB) error {
 			return nil
 		}
 	}
+	if err := checkMetaPathCollision(db, s.dbs); err != nil {
+		s.mu.Unlock()
+		if closeErr := db.Close(context.Background()); closeErr != nil {
+			db.Logger.Error("close rejected db", "path", db.Path(), "error", closeErr)
+		}
+		return err
+	}
 
 	s.dbs = append(s.dbs, db)
 	s.mu.Unlock()
@@ -394,6 +411,17 @@ func (s *Store) RegisterDB(db *DB) error {
 	// Start heartbeat monitor if heartbeat is configured and monitor isn't running.
 	s.startHeartbeatMonitorIfNeeded()
 
+	return nil
+}
+
+// checkMetaPathCollision returns an error if a database in others keeps its local
+// state in the same directory as db. Sharing it corrupts both backups.
+func checkMetaPathCollision(db *DB, others []*DB) error {
+	for _, other := range others {
+		if other.Path() != db.Path() && filepath.Clean(other.MetaPath()) == filepath.Clean(db.MetaPath()) {
+			return fmt.Errorf("meta-path collision: databases %s and %s would share meta-path %s, causing replication state corruption", other.Path(), db.Path(), db.MetaPath())
+		}
+	}
 	return nil
 }
 

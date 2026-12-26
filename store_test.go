@@ -1446,3 +1446,44 @@ func TestStore_CompactDB_CheckpointBoundary(t *testing.T) {
 	require.Equal(t, remote.MaxTXID, after.MaxTXID)
 	require.Equal(t, before.MaxTXID+1, after.MinTXID)
 }
+
+func TestStore_MetaPathCollision(t *testing.T) {
+	newDBs := func(t *testing.T) (*litestream.DB, *litestream.DB) {
+		t.Helper()
+		dir := t.TempDir()
+		metaPath := filepath.Join(dir, "meta", "app.db"+litestream.MetaDirSuffix)
+
+		var dbs []*litestream.DB
+		for _, name := range []string{"shop", "billing"} {
+			db := litestream.NewDB(filepath.Join(dir, name, "app.db"))
+			db.SetMetaPath(metaPath)
+			db.MonitorInterval = 0
+			db.Replica = litestream.NewReplicaWithClient(db, file.NewReplicaClient(filepath.Join(dir, "replica", name)))
+			db.Replica.MonitorEnabled = false
+			dbs = append(dbs, db)
+		}
+		return dbs[0], dbs[1]
+	}
+	levels := litestream.CompactionLevels{{Level: 0}}
+
+	t.Run("Open", func(t *testing.T) {
+		db0, db1 := newDBs(t)
+		store := litestream.NewStore([]*litestream.DB{db0, db1}, levels)
+		store.CompactionMonitorEnabled = false
+		defer func() { _ = store.Close(context.Background()) }()
+
+		require.ErrorContains(t, store.Open(t.Context()), "meta-path collision")
+	})
+
+	t.Run("RegisterDB", func(t *testing.T) {
+		db0, db1 := newDBs(t)
+		store := litestream.NewStore(nil, levels)
+		store.CompactionMonitorEnabled = false
+		require.NoError(t, store.Open(t.Context()))
+		defer func() { _ = store.Close(context.Background()) }()
+
+		require.NoError(t, store.RegisterDB(db0))
+		require.ErrorContains(t, store.RegisterDB(db1), "meta-path collision")
+		require.Len(t, store.DBs(), 1)
+	})
+}
