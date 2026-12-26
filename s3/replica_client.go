@@ -501,6 +501,16 @@ func (c *ReplicaClient) Init(ctx context.Context) (err error) {
 			o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 			o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
 		})
+	} else if !c.SignPayload {
+		// Disable automatic request checksum calculation when payload signing is
+		// disabled on AWS S3 (HTTPS). Otherwise AWS SDK v2's ComputeInputPayloadChecksum
+		// middleware overwrites the signing context's payload hash to
+		// STREAMING-UNSIGNED-PAYLOAD-TRAILER after X-Amz-Content-Sha256 has already
+		// been set to UNSIGNED-PAYLOAD and addInputChecksumTrailer is removed,
+		// causing AWS S3 to reject PutObject/UploadPart with 403 SignatureDoesNotMatch.
+		s3Opts = append(s3Opts, func(o *s3.Options) {
+			o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
+		})
 	}
 
 	// Add custom endpoint if specified
@@ -512,12 +522,13 @@ func (c *ReplicaClient) Init(ctx context.Context) (err error) {
 	// Configure uploader with custom options if specified
 	uploaderOpts := []func(*manager.Uploader){}
 
-	// For S3-compatible providers, disable automatic checksum calculation on the Uploader.
+	// For S3-compatible providers and unsigned payloads, disable automatic
+	// checksum calculation on the Uploader.
 	// The S3 client's RequestChecksumCalculation setting only affects single-part uploads.
 	// Multipart uploads via the Uploader require this separate setting (added in s3/manager v1.20.0).
 	// See: https://github.com/benbjohnson/litestream/issues/948
 	// See: https://github.com/aws/aws-sdk-go-v2/issues/3007
-	if c.Endpoint != "" {
+	if c.Endpoint != "" || !c.SignPayload {
 		uploaderOpts = append(uploaderOpts, func(u *manager.Uploader) {
 			u.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 		})
