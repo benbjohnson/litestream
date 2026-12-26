@@ -59,7 +59,7 @@ func InitLog(w io.Writer, level, typ string, addSource bool) {
 	}
 
 	var logHandler slog.Handler
-	switch typ {
+	switch strings.ToLower(strings.TrimSpace(typ)) {
 	case "json":
 		logHandler = slog.NewJSONHandler(w, &logOptions)
 	case "pretty":
@@ -74,7 +74,7 @@ func InitLog(w io.Writer, level, typ string, addSource bool) {
 			NoColor:     noColor,
 			ReplaceAttr: ReplaceAttr,
 		})
-	case "text", "":
+	default:
 		logHandler = slog.NewTextHandler(w, &logOptions)
 	}
 
