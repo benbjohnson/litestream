@@ -2521,6 +2521,28 @@ func (db *DB) applySyncResult(state *syncState, result syncResult) {
 	}
 }
 
+// verifyFileIdentity ensures the open database file descriptor still refers to
+// the same underlying file at db.path. Replacing the database file while
+// Litestream is running leaves db.f pointing at the old unlinked file while
+// WAL reads open db.WALPath(), which would otherwise publish mixed-state LTX.
+func (db *DB) verifyFileIdentity() error {
+	if db.f == nil {
+		return nil
+	}
+	openInfo, err := db.f.Stat()
+	if err != nil {
+		return fmt.Errorf("stat open database file: %w", err)
+	}
+	pathInfo, err := os.Stat(db.path)
+	if err != nil {
+		return fmt.Errorf("stat database path %q: %w", db.path, err)
+	}
+	if !os.SameFile(openInfo, pathInfo) {
+		return fmt.Errorf("database file replaced at %q; stop litestream before replacing or restoring the database", db.path)
+	}
+	return nil
+}
+
 func (db *DB) newSyncExecutor(ctx context.Context) (*syncExecutor, error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
@@ -2529,6 +2551,9 @@ func (db *DB) newSyncExecutor(ctx context.Context) (*syncExecutor, error) {
 		return nil, err
 	} else if db.db == nil {
 		return nil, nil
+	}
+	if err := db.verifyFileIdentity(); err != nil {
+		return nil, err
 	}
 	if err := db.acquireReadLock(ctx); err != nil {
 		return nil, fmt.Errorf("acquire read lock: %w", err)
@@ -2656,6 +2681,10 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 		info.offset = WALHeaderSize
 		return nil
 	}
+	if err := db.verifyFileIdentity(); err != nil {
+		return result, err
+	}
+
 	if info.snapshotting {
 		if err := lockSnapshot(); err != nil {
 			return result, err
@@ -2868,6 +2897,9 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 	}
 	if binary.BigEndian.Uint32(hdr[16:]) != rd.salt1 || binary.BigEndian.Uint32(hdr[20:]) != rd.salt2 {
 		return result, errors.New("wal changed while copying pages")
+	}
+	if err := db.verifyFileIdentity(); err != nil {
+		return result, err
 	}
 
 	// Sync & close LTX file.
@@ -3454,6 +3486,9 @@ func (db *DB) snapshotPosition(ctx context.Context) (*snapshotReadPosition, erro
 	if db.rtx == nil {
 		return nil, &DBNotReadyError{Reason: "snapshot requires a protecting read transaction"}
 	}
+	if err := db.verifyFileIdentity(); err != nil {
+		return nil, err
+	}
 
 	pageSize := db.PageSize()
 	pos, err := db.Pos()
@@ -3648,6 +3683,10 @@ func (db *DB) snapshotReader(ctx context.Context, pos *snapshotReadPosition) (io
 		}
 		if binary.BigEndian.Uint32(hdr[16:]) != pos.salt1 || binary.BigEndian.Uint32(hdr[20:]) != pos.salt2 {
 			snapshotErr = errors.New("wal changed during snapshot page copy")
+			return
+		}
+		if err := db.verifyFileIdentity(); err != nil {
+			snapshotErr = err
 			return
 		}
 

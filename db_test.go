@@ -2754,3 +2754,219 @@ func TestDB_LocalLTXStats(t *testing.T) {
 		t.Fatal("expected litestream_ltx_bytes series to be deleted on db.Close")
 	}
 }
+
+func TestDB_Sync_ReplacedDatabaseFile(t *testing.T) {
+	ctx := t.Context()
+	db, sqldb := testingutil.MustOpenDBs(t)
+	defer func() { _ = db.Close(ctx) }()
+
+	if _, err := sqldb.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); CREATE INDEX idx_v ON t(v);`); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 500; i++ {
+		if _, err := sqldb.Exec(`INSERT INTO t (id, v) VALUES (?, ?)`, i, fmt.Sprintf("old-value-%04d-%040d", i, i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Checkpoint(ctx, litestream.CheckpointModeTruncate); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 50; i++ {
+		if _, err := sqldb.Exec(`UPDATE t SET v = ? WHERE id = ?`, fmt.Sprintf("old-mut-%04d", i), i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Replica.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	posBefore, err := db.Pos()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sqldb.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a replacement database with the same page size and different content.
+	replacementPath := filepath.Join(t.TempDir(), "replacement.db")
+	repSQL := testingutil.MustOpenSQLDB(t, replacementPath)
+	if _, err := repSQL.Exec(`PRAGMA journal_mode = wal; CREATE TABLE other (id INTEGER PRIMARY KEY, body TEXT); CREATE INDEX idx_body ON other(body);`); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 300; i++ {
+		if _, err := repSQL.Exec(`INSERT INTO other (id, body) VALUES (?, ?)`, i, fmt.Sprintf("rep-value-%04d-%040d", i, i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := repSQL.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`); err != nil {
+		t.Fatal(err)
+	}
+	if err := repSQL.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace the live database file while Litestream still holds db.f open.
+	if err := os.Rename(replacementPath, db.Path()); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(db.Path() + "-wal")
+	_ = os.Remove(db.Path() + "-shm")
+
+	newSQL := testingutil.MustOpenSQLDB(t, db.Path())
+	defer newSQL.Close()
+	if _, err := newSQL.Exec(`UPDATE other SET body = 'updated-1' WHERE id = 1`); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.Sync(ctx); err == nil || !strings.Contains(err.Error(), "database file replaced") {
+		t.Fatalf("expected database file replaced error from Sync, got: %v", err)
+	}
+	if _, err := db.Snapshot(ctx); err == nil || !strings.Contains(err.Error(), "database file replaced") {
+		t.Fatalf("expected database file replaced error from Snapshot, got: %v", err)
+	}
+
+	posAfter, err := db.Pos()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if posAfter != posBefore {
+		t.Fatalf("db.Pos() advanced after replacement: got %v, want %v", posAfter, posBefore)
+	}
+
+	// Verify the replica backup remains intact and uncorrupted.
+	outPath := filepath.Join(t.TempDir(), "restored.db")
+	opt := litestream.NewRestoreOptions()
+	opt.OutputPath = outPath
+	if err := db.Replica.Restore(ctx, opt); err != nil {
+		t.Fatalf("restore failed: %v", err)
+	}
+	restored := testingutil.MustOpenSQLDB(t, outPath)
+	defer restored.Close()
+	var integrity string
+	if err := restored.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil {
+		t.Fatalf("integrity_check failed: %v", err)
+	} else if integrity != "ok" {
+		t.Fatalf("integrity_check=%q, want ok", integrity)
+	}
+	var count int
+	if err := restored.QueryRow(`SELECT COUNT(*) FROM t WHERE v LIKE 'old-mut-%'`).Scan(&count); err != nil {
+		t.Fatalf("query restored db: %v", err)
+	} else if count != 50 {
+		t.Fatalf("restored mutated row count=%d, want 50", count)
+	}
+}
+
+func TestDB_Sync_RestoreForceUnderLiveReplicate(t *testing.T) {
+	ctx := t.Context()
+	db, sqldb := testingutil.MustOpenDBs(t)
+	defer func() { _ = db.Close(ctx) }()
+
+	if _, err := sqldb.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); CREATE INDEX idx_v ON t(v);`); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 500; i++ {
+		if _, err := sqldb.Exec(`INSERT INTO t (id, v) VALUES (?, ?)`, i, fmt.Sprintf("init-%04d-%040d", i, i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Replica.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pos1, err := db.Pos()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := sqldb.Exec(`UPDATE t SET v = v || ' oops'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Checkpoint(ctx, litestream.CheckpointModeTruncate); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 50; i++ {
+		if _, err := sqldb.Exec(`UPDATE t SET v = ? WHERE id = ?`, fmt.Sprintf("oops-mut-%04d", i), i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Replica.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	posBefore, err := db.Pos()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sqldb.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate `litestream restore -force -txid <pos1> -o <db.Path()>` while live.
+	if err := os.Remove(db.Path()); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(db.Path() + "-wal")
+	_ = os.Remove(db.Path() + "-shm")
+	restoreOpt := litestream.NewRestoreOptions()
+	restoreOpt.OutputPath = db.Path()
+	restoreOpt.TXID = pos1.TXID
+	if err := db.Replica.Restore(ctx, restoreOpt); err != nil {
+		t.Fatal(err)
+	}
+
+	newSQL := testingutil.MustOpenSQLDB(t, db.Path())
+	defer newSQL.Close()
+	if _, err := newSQL.Exec(`PRAGMA journal_mode = wal; UPDATE t SET v = 'new-1' WHERE id = 1;`); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.Sync(ctx); err == nil || !strings.Contains(err.Error(), "database file replaced") {
+		t.Fatalf("expected database file replaced error from Sync, got: %v", err)
+	}
+	if _, err := db.Snapshot(ctx); err == nil || !strings.Contains(err.Error(), "database file replaced") {
+		t.Fatalf("expected database file replaced error from Snapshot, got: %v", err)
+	}
+
+	posAfter, err := db.Pos()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if posAfter != posBefore {
+		t.Fatalf("db.Pos() advanced after restore -force: got %v, want %v", posAfter, posBefore)
+	}
+
+	// Verify the replica backup remains intact and uncorrupted.
+	outPath := filepath.Join(t.TempDir(), "restored.db")
+	opt := litestream.NewRestoreOptions()
+	opt.OutputPath = outPath
+	if err := db.Replica.Restore(ctx, opt); err != nil {
+		t.Fatalf("restore failed: %v", err)
+	}
+	restored := testingutil.MustOpenSQLDB(t, outPath)
+	defer restored.Close()
+	var integrity string
+	if err := restored.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil {
+		t.Fatalf("integrity_check failed: %v", err)
+	} else if integrity != "ok" {
+		t.Fatalf("integrity_check=%q, want ok", integrity)
+	}
+	var count int
+	if err := restored.QueryRow(`SELECT COUNT(*) FROM t WHERE v LIKE 'oops-mut-%'`).Scan(&count); err != nil {
+		t.Fatalf("query restored db: %v", err)
+	} else if count != 50 {
+		t.Fatalf("restored row count=%d, want 50", count)
+	}
+}
