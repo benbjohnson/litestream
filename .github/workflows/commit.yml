@@ -220,6 +220,16 @@ jobs:
       - run: go test -v ./cmd/litestream
       - run: go test -race -count=1 ./cmd/s3lease
 
+      - name: Build and test S3-only variant
+        run: |
+          go build -tags s3only -o /dev/null ./cmd/litestream
+          if go list -tags s3only -deps -test ./cmd/litestream | grep -E '^github\.com/benbjohnson/litestream/(gs|abs|nats|oss|sftp|webdav)$'; then
+            echo "ERROR: excluded replica backend linked in s3only build or tests"
+            exit 1
+          fi
+          go test -tags s3only -race -run '^$' .
+          go test -tags s3only -race -count=1 ./cmd/litestream
+
       - name: Test v0.3 WAL ordering on 32-bit
         run: CGO_ENABLED=0 GOOS=linux GOARCH=386 go test -v ./file ./s3 -run '^(TestReplicaClient_WALSegmentsV3|FuzzV3WALSegmentOrdering)$'
 

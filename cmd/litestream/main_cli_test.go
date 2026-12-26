@@ -326,6 +326,9 @@ func TestReplicateShutdown(t *testing.T) {
 			var host string
 			var stalled <-chan struct{}
 			if strings.HasPrefix(tt.mode, "sftp") {
+				if s3OnlyBuild {
+					t.Skip("sftp replica client not included in s3only build")
+				}
 				host, stalled = startStalledSFTP(t, tt.mode)
 			}
 			dir := t.TempDir()
