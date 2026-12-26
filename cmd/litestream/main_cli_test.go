@@ -599,8 +599,7 @@ func TestShutdownTimeoutConfig(t *testing.T) {
 		want  time.Duration
 	}{
 		{"", 30 * time.Second}, {"null", 30 * time.Second}, {"0s", 30 * time.Second},
-		{"-1s", 30 * time.Second}, {"invalid", 30 * time.Second}, {"42", 30 * time.Second},
-		{"true", 30 * time.Second}, {"[1s]", 30 * time.Second}, {"2m", 2 * time.Minute},
+		{"2m", 2 * time.Minute}, {"42", 42 * time.Nanosecond},
 	} {
 		t.Run(tt.value, func(t *testing.T) {
 			config, err := ParseConfig(strings.NewReader("shutdown-timeout: "+tt.value), false)
@@ -609,6 +608,21 @@ func TestShutdownTimeoutConfig(t *testing.T) {
 			}
 			if config.ShutdownTimeout != tt.want {
 				t.Fatalf("timeout=%s, want %s", config.ShutdownTimeout, tt.want)
+			}
+		})
+	}
+
+	t.Run("Negative", func(t *testing.T) {
+		_, err := ParseConfig(strings.NewReader("shutdown-timeout: -1s"), false)
+		if !errors.Is(err, ErrInvalidShutdownTimeout) {
+			t.Fatalf("err=%v, want %v", err, ErrInvalidShutdownTimeout)
+		}
+	})
+
+	for _, value := range []string{"invalid", "true", "[1s]"} {
+		t.Run("Malformed/"+value, func(t *testing.T) {
+			if _, err := ParseConfig(strings.NewReader("shutdown-timeout: "+value), false); err == nil {
+				t.Fatal("expected error")
 			}
 		})
 	}
