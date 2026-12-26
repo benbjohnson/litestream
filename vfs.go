@@ -627,24 +627,26 @@ type VFSFile struct {
 	nextIdleSnapshotCheck time.Time
 
 	// Write support fields (only used when writeEnabled is true)
-	writeEnabled  bool             // Whether write support is enabled
-	dirty         map[uint32]int64 // Dirty pages: pgno -> offset in buffer file
-	pendingTXID   ltx.TXID         // Next TXID to use for sync
-	expectedTXID  ltx.TXID         // Expected remote TXID (for conflict detection)
-	bufferFile    *os.File         // Temp file for durability
-	bufferPath    string           // Path to buffer file
-	bufferNextOff int64            // Next write offset in buffer file
-	syncTicker    *time.Ticker     // Ticker for periodic sync
-	syncInterval  time.Duration    // Interval for periodic sync
-	syncStop      chan struct{}    // Signal to stop sync loop
-	inTransaction bool             // True during active write transaction
-	txnDirty      map[uint32]int64 // Uncommitted dirty pages for active transaction
-	txnCommit     uint32           // Tentative page count for active transaction
-	txnMinCommit  uint32           // Lowest truncated page count in active transaction
-	txnTruncated  bool             // True if Truncate was called in active transaction
-	txnFailed     bool             // True if a write or truncate failed in active transaction
-	disabling     bool             // True when write disable is in progress
-	cond          *sync.Cond       // Signals transaction state changes
+	writeEnabled   bool             // Whether write support is enabled
+	dirty          map[uint32]int64 // Dirty pages: pgno -> offset in buffer file
+	pendingTXID    ltx.TXID         // Next TXID to use for sync
+	expectedTXID   ltx.TXID         // Expected remote TXID (for conflict detection)
+	bufferFile     *os.File         // Temp file for durability
+	bufferPath     string           // Path to buffer file
+	bufferNextOff  int64            // Next write offset in buffer file
+	bufferFreeOffs []int64          // Reusable buffer offsets from replaced/truncated committed pages
+	syncTicker     *time.Ticker     // Ticker for periodic sync
+	syncInterval   time.Duration    // Interval for periodic sync
+	syncStop       chan struct{}    // Signal to stop sync loop
+	inTransaction  bool             // True during active write transaction
+	txnDirty       map[uint32]int64 // Uncommitted dirty pages for active transaction
+	txnCommit      uint32           // Tentative page count for active transaction
+	txnMinCommit   uint32           // Lowest page count reached in active transaction
+	txnBufferOff   int64            // Saved bufferNextOff at transaction start for discard
+	txnFreeOffs    []int64          // Free offsets popped during active transaction for discard
+	txnFailed      bool             // True if a write or truncate failed in active transaction
+	disabling      bool             // True when write disable is in progress
+	cond           *sync.Cond       // Signals transaction state changes
 
 	perConnClient bool // True when client was created from config registry (close on file close)
 
@@ -2122,7 +2124,7 @@ func (f *VFSFile) ReadAt(p []byte, off int64) (n int, err error) {
 		var ok bool
 		if f.inTransaction {
 			bufferOff, ok = f.txnDirty[pgno]
-			if !ok && f.txnTruncated && pgno > f.txnMinCommit {
+			if !ok && pgno > f.txnMinCommit {
 				f.mu.Unlock()
 				clear(p)
 				return len(p), nil
@@ -2293,7 +2295,7 @@ func (f *VFSFile) WriteAt(b []byte, off int64) (n int, err error) {
 	page := make([]byte, pageSize)
 	var bufferOff int64
 	var ok bool
-	truncated := f.inTransaction && f.txnTruncated && pgno > f.txnMinCommit
+	truncated := f.inTransaction && pgno > f.txnMinCommit
 	if f.inTransaction {
 		bufferOff, ok = f.txnDirty[pgno]
 	}
@@ -2417,10 +2419,7 @@ func (f *VFSFile) Truncate(size int64) (err error) {
 				delete(f.txnDirty, pgno)
 			}
 		}
-		if !f.txnTruncated || newCommit < f.txnMinCommit {
-			f.txnMinCommit = newCommit
-		}
-		f.txnTruncated = true
+		f.txnMinCommit = min(f.txnMinCommit, newCommit)
 		f.txnCommit = newCommit
 		f.logger.Debug("staged truncate", "newCommit", newCommit)
 		return nil
@@ -2432,9 +2431,10 @@ func (f *VFSFile) Truncate(size int64) (err error) {
 // applyTruncateWithLock applies a truncation to committed dirty pages, index,
 // cache, and hydrated file. Caller must hold f.mu.
 func (f *VFSFile) applyTruncateWithLock(pruneCommit, finalCommit uint32) error {
-	// Remove dirty pages beyond truncated size
-	for pgno := range f.dirty {
+	// Remove dirty pages beyond truncated size and return their buffer slots to the free list.
+	for pgno, off := range f.dirty {
 		if pgno > pruneCommit {
+			f.bufferFreeOffs = append(f.bufferFreeOffs, off)
 			delete(f.dirty, pgno)
 		}
 	}
@@ -2968,18 +2968,25 @@ func (f *VFSFile) initWriteBufferWithLock() error {
 	}
 	f.bufferFile = file
 	f.bufferNextOff = 0
+	f.bufferFreeOffs = nil
 
 	return nil
 }
 
 // writeToBuffer writes a dirty page to the write buffer for durability.
 // If the page already exists in dirty, it overwrites at the same offset.
-// Otherwise, it appends to the end of the file.
+// Otherwise, it reuses a freed offset if available or appends to the end.
 // Must be called with f.mu held.
 func (f *VFSFile) writeToBuffer(dirty map[uint32]int64, pgno uint32, data []byte) error {
 	writeOffset, exists := dirty[pgno]
+	var poppedFree bool
 	if !exists {
-		writeOffset = f.bufferNextOff
+		if n := len(f.bufferFreeOffs); n > 0 {
+			writeOffset = f.bufferFreeOffs[n-1]
+			poppedFree = true
+		} else {
+			writeOffset = f.bufferNextOff
+		}
 	}
 
 	// Write page data (no header, just raw page data)
@@ -2988,7 +2995,14 @@ func (f *VFSFile) writeToBuffer(dirty map[uint32]int64, pgno uint32, data []byte
 	}
 
 	if !exists {
-		f.bufferNextOff += int64(len(data))
+		if poppedFree {
+			f.bufferFreeOffs = f.bufferFreeOffs[:len(f.bufferFreeOffs)-1]
+			if f.inTransaction {
+				f.txnFreeOffs = append(f.txnFreeOffs, writeOffset)
+			}
+		} else {
+			f.bufferNextOff += int64(len(data))
+		}
 	}
 
 	// Update dirty map with offset
@@ -3004,8 +3018,9 @@ func (f *VFSFile) clearWriteBuffer() error {
 		return fmt.Errorf("truncate buffer: %w", err)
 	}
 
-	// Reset next write offset
+	// Reset next write offset and free list
 	f.bufferNextOff = 0
+	f.bufferFreeOffs = nil
 
 	return nil
 }
@@ -3017,31 +3032,13 @@ func (f *VFSFile) FileSize() (size int64, err error) {
 	}
 
 	f.mu.Lock()
+	pages := f.commit
 	if f.inTransaction {
-		size = int64(f.txnCommit) * int64(pageSize)
-		for pgno := range f.txnDirty {
-			if v := int64(pgno) * int64(pageSize); v > size {
-				size = v
-			}
-		}
-		if !f.txnTruncated {
-			for pgno := range f.dirty {
-				if v := int64(pgno) * int64(pageSize); v > size {
-					size = v
-				}
-			}
-		}
-	} else {
-		size = int64(f.commit) * int64(pageSize)
-		// Include dirty pages in size calculation
-		for pgno := range f.dirty {
-			if v := int64(pgno) * int64(pageSize); v > size {
-				size = v
-			}
-		}
+		pages = f.txnCommit
 	}
 	f.mu.Unlock()
 
+	size = int64(pages) * int64(pageSize)
 	f.logger.Debug("file size", "size", size)
 	return size, nil
 }
@@ -3097,8 +3094,9 @@ func (f *VFSFile) Lock(elock sqlite3vfs.LockType) error {
 		f.inTransaction = true
 		f.txnDirty = nil
 		f.txnCommit = f.commit
-		f.txnMinCommit = 0
-		f.txnTruncated = false
+		f.txnMinCommit = f.commit
+		f.txnBufferOff = f.bufferNextOff
+		f.txnFreeOffs = nil
 		f.txnFailed = false
 		f.logger.Debug("transaction started", "expectedTXID", f.expectedTXID)
 	}
@@ -3127,10 +3125,12 @@ func (f *VFSFile) Unlock(elock sqlite3vfs.LockType) error {
 
 	var txnErr error
 	if f.writeEnabled && f.inTransaction && elock < sqlite3vfs.LockReserved {
-		if f.txnFailed {
-			f.logger.Debug("discarding failed transaction dirty pages", "txnDirtyPages", len(f.txnDirty), "committedDirtyPages", len(f.dirty))
+		if f.txnFailed || elock == sqlite3vfs.LockNone {
+			f.logger.Debug("discarding failed transaction dirty pages", "txnDirtyPages", len(f.txnDirty), "committedDirtyPages", len(f.dirty), "elock", elock)
+			f.bufferNextOff = f.txnBufferOff
+			f.bufferFreeOffs = append(f.bufferFreeOffs, f.txnFreeOffs...)
 		} else {
-			if f.txnTruncated {
+			if f.txnMinCommit < f.commit {
 				txnErr = f.applyTruncateWithLock(f.txnMinCommit, f.txnCommit)
 			} else {
 				f.commit = f.txnCommit
@@ -3139,15 +3139,17 @@ func (f *VFSFile) Unlock(elock sqlite3vfs.LockType) error {
 				if f.dirty == nil {
 					f.dirty = make(map[uint32]int64, len(f.txnDirty))
 				}
-				maps.Copy(f.dirty, f.txnDirty)
+				for pgno, off := range f.txnDirty {
+					if prevOff, existed := f.dirty[pgno]; existed {
+						f.bufferFreeOffs = append(f.bufferFreeOffs, prevOff)
+					}
+					f.dirty[pgno] = off
+				}
 			}
 		}
 		f.inTransaction = false
 		f.txnDirty = nil
-		f.txnCommit = 0
-		f.txnMinCommit = 0
-		f.txnTruncated = false
-		f.txnFailed = false
+		f.txnFreeOffs = nil
 		if f.vfs != nil {
 			f.vfs.writeMu.Lock()
 			if f.vfs.writeFile == f {
@@ -3377,6 +3379,17 @@ func (f *VFSFile) FileControl(op int, pragmaName string, pragmaValue *string) (*
 		default:
 			return nil, fmt.Errorf("invalid value for litestream_write_enabled: %s (use 0 or 1)", *pragmaValue)
 		}
+
+	case "locking_mode":
+		if pragmaValue != nil && strings.EqualFold(*pragmaValue, "exclusive") {
+			f.mu.Lock()
+			writeEnabled := f.writeEnabled
+			f.mu.Unlock()
+			if writeEnabled {
+				return nil, fmt.Errorf("locking_mode=EXCLUSIVE is not supported on writable VFS connections")
+			}
+		}
+		return nil, sqlite3vfs.NotFoundError
 
 	default:
 		return nil, sqlite3vfs.NotFoundError
