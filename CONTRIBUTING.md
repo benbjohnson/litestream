@@ -24,14 +24,16 @@ Thank you for your interest in contributing to Litestream! We value community co
 
 ## AI-Assisted Contributions
 
-We welcome AI-assisted contributions for bug fixes and small improvements. Whether you're using Claude, Copilot, Cursor, or other AI tools:
+We welcome AI-assisted bug fixes and small improvements, **provided they meet the same engineering bar as human-authored work**. We prioritize bugs affecting real users, and we close speculative or unverified AI PRs without review.
 
-**Requirements:**
+**Mandatory Requirements:**
 
-- **Show your investigation** - Include evidence (logs, file patterns, debug output) proving the problem exists
-- **Define scope clearly** - State what the PR does and does not do
-- **Include runnable test commands** - Actual `go test` commands, not just descriptions
-- **Human review before submission** - You're responsible for the code you submit
+- **Disclose AI use & own the diff** - Name any AI tools used and what they did. A human must read the entire diff and be able to explain every line in review.
+- **Prove the bug is real locally** - State honestly whether this was encountered in real usage or found via code inspection. Run Litestream/SQLite locally and provide a runnable reproduction that fails on `main`.
+- **Prove your fix works** - Include exact, runnable test commands (`go test -race`, plus `-tags vfs` for VFS changes) showing the bug failing before and passing after.
+- **Prove no performance penalties** - Do not introduce hot-path allocations, extra disk/network I/O, or lock contention. Include benchmarks or measurements when touching hot paths (`Sync`, `ReadAt`, `WriteAt`, monitor loops).
+- **No unrequested features or scope creep** - Keep the PR focused on one issue; do not add new flags, config options, or abstractions without an accepted issue.
+- **Keep the code simple and maintainable** - Reuse existing helpers and state; do not add unnecessary wrappers or complexity that makes the codebase harder to understand or maintain.
 
 **Resources:**
 

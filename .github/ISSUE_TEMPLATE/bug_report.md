@@ -11,7 +11,12 @@ assignees: ''
 
 ## Bug Description
 
-A clear and concise description of the bug.
+A clear and concise description of the bug in your own words.
+
+## How Was This Found?
+<!--- Check one honestly. Speculative reports without a runnable reproduction on a current release/commit will be closed. -->
+- [ ] Encountered in production / real Litestream usage
+- [ ] Found via code inspection / AI-assisted audit (must include a local runnable reproduction below)
 
 ## Environment
 
