@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/benbjohnson/litestream/internal/testingutil"
 )
 
 func TestDoctorCommand_YAMLConfigKeys(t *testing.T) {
@@ -107,7 +109,7 @@ dbs:
 		if strings.Contains(configSection, "bucket_region") {
 			t.Errorf("config section should not contain replica columns:\n%s", configSection)
 		}
-		for _, want := range []string{"status", "path", "bucket", "region", "source", "bucket_region", "/tmp/app.db", "my-bucket"} {
+		for _, want := range []string{"status", "path", "bucket", "region", "source", "bucket_region", testingutil.AbsPath(t, "/tmp/app.db"), "my-bucket"} {
 			if !strings.Contains(replicaSection, want) {
 				t.Errorf("replica section missing %q:\n%s", want, replicaSection)
 			}
@@ -240,8 +242,8 @@ dbs:
 		if len(report.Findings) != 1 {
 			t.Fatalf("findings count = %d, want 1:\n%+v", len(report.Findings), report.Findings)
 		}
-		if report.Findings[0].Status != "ok" || report.Findings[0].DBPath != "/tmp/x.db" {
-			t.Errorf("finding[0] = %+v, want ok for /tmp/x.db", report.Findings[0])
+		if want := testingutil.AbsPath(t, "/tmp/x.db"); report.Findings[0].Status != "ok" || report.Findings[0].DBPath != want {
+			t.Errorf("finding[0] = %+v, want ok for %s", report.Findings[0], want)
 		}
 
 		// Table output for clean config should not include the (config) section.
@@ -381,8 +383,8 @@ dbs:
 				t.Errorf("finding[%d] = %+v, want warn with message %q", i, f, wantMsg)
 			}
 		}
-		if report.Findings[3].Status != "ok" || report.Findings[3].DBPath != "/tmp/x.db" {
-			t.Errorf("finding[3] = %+v, want ok for /tmp/x.db", report.Findings[3])
+		if want := testingutil.AbsPath(t, "/tmp/x.db"); report.Findings[3].Status != "ok" || report.Findings[3].DBPath != want {
+			t.Errorf("finding[3] = %+v, want ok for %s", report.Findings[3], want)
 		}
 	})
 

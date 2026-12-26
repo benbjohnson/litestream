@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/benbjohnson/litestream/internal/testingutil"
 )
 
 func TestDoctorCommand_FileReplicaURL(t *testing.T) {
@@ -164,8 +166,8 @@ func TestDoctorCommand_FileReplicaURL(t *testing.T) {
 			} else {
 				got = report.Findings[0]
 			}
-			if got.DBPath != "/tmp/app.db" {
-				t.Errorf("db_path = %q, want %q", got.DBPath, "/tmp/app.db")
+			if want := testingutil.AbsPath(t, "/tmp/app.db"); got.DBPath != want {
+				t.Errorf("db_path = %q, want %q", got.DBPath, want)
 			}
 			if got.ReplicaType != "file" {
 				t.Errorf("replica_type = %q, want %q", got.ReplicaType, "file")
@@ -413,11 +415,11 @@ func TestDoctorCommand_FileReplicaURL_TableAndStdinParity(t *testing.T) {
 	for _, want := range []string{
 		"status",
 		"WARN",
-		"/tmp/legacy.db",
+		testingutil.AbsPath(t, "/tmp/legacy.db"),
 		"file:///var/backups/legacy",
 		"OK",
-		"/tmp/canonical.db",
-		"/tmp/plain.db",
+		testingutil.AbsPath(t, "/tmp/canonical.db"),
+		testingutil.AbsPath(t, "/tmp/plain.db"),
 	} {
 		if !strings.Contains(tableStr, want) {
 			t.Errorf("table output missing %q:\n%s", want, tableStr)

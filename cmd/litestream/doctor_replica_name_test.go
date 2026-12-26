@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/benbjohnson/litestream/internal/testingutil"
 )
 
 func TestDoctorCommand_DeprecatedReplicaName_DetectOnly(t *testing.T) {
@@ -41,7 +43,7 @@ func TestDoctorCommand_DeprecatedReplicaName_DetectOnly(t *testing.T) {
 		}
 		var foundWarn bool
 		for _, f := range report.Findings {
-			if f.DBPath == "/tmp/app.db" && f.Status == "warn" && strings.Contains(f.Message, "deprecated replica 'name'") {
+			if f.DBPath == testingutil.AbsPath(t, "/tmp/app.db") && f.Status == "warn" && strings.Contains(f.Message, "deprecated replica 'name'") {
 				foundWarn = true
 				if strings.Contains(f.Message, "primary") {
 					t.Errorf("message should not echo replica name value: %q", f.Message)
@@ -62,7 +64,7 @@ func TestDoctorCommand_DeprecatedReplicaName_DetectOnly(t *testing.T) {
 			t.Fatalf("Run(table): %v", err)
 		}
 		tableOut := stdout.String()
-		if !strings.Contains(tableOut, "WARN") || !strings.Contains(tableOut, "/tmp/app.db") || !strings.Contains(tableOut, "name") {
+		if !strings.Contains(tableOut, "WARN") || !strings.Contains(tableOut, testingutil.AbsPath(t, "/tmp/app.db")) || !strings.Contains(tableOut, "name") {
 			t.Errorf("table output missing expected deprecated replica.name warning:\n%s", tableOut)
 		}
 
@@ -100,7 +102,7 @@ func TestDoctorCommand_DeprecatedReplicaName_DetectOnly(t *testing.T) {
 		}
 		var foundReplicas, foundName bool
 		for _, f := range report.Findings {
-			if f.DBPath == "/tmp/legacy.db" && f.Status == "warn" {
+			if f.DBPath == testingutil.AbsPath(t, "/tmp/legacy.db") && f.Status == "warn" {
 				if strings.Contains(f.Message, "deprecated 'replicas'") {
 					foundReplicas = true
 				}
@@ -164,7 +166,7 @@ func TestDoctorCommand_DeprecatedReplicaName_DetectOnly(t *testing.T) {
 			"/tmp/explicit-null.db",
 			"/tmp/unset-env.db",
 		} {
-			if !flagged[wantPath] {
+			if !flagged[testingutil.AbsPath(t, wantPath)] {
 				t.Errorf("expected deprecated replica 'name' warning for %s; findings: %+v", wantPath, report.Findings)
 			}
 		}
@@ -221,7 +223,7 @@ dbs:
 			"/tmp/aliased-rep.db",
 			"/tmp/merged-rep.db",
 		} {
-			if !flagged[wantPath] {
+			if !flagged[testingutil.AbsPath(t, wantPath)] {
 				t.Errorf("expected deprecated replica 'name' warning for %s; findings: %+v", wantPath, report.Findings)
 			}
 		}
@@ -394,7 +396,7 @@ dbs:
 			"/tmp/file.db": "file",
 		}
 		for path, wantType := range want {
-			if gotType := flagged[path]; gotType != wantType {
+			if gotType := flagged[testingutil.AbsPath(t, path)]; gotType != wantType {
 				t.Errorf("flagged[%s] = %q, want %q; findings: %+v", path, gotType, wantType, report.Findings)
 			}
 		}

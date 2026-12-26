@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	main "github.com/benbjohnson/litestream/cmd/litestream"
+	"github.com/benbjohnson/litestream/internal/testingutil"
 )
 
 func TestStatusCommand_Run(t *testing.T) {
@@ -33,7 +34,7 @@ func TestStatusCommand_Run(t *testing.T) {
 		config := `dbs:
   - path: ` + dbPath + `
     replicas:
-      - url: file://` + filepath.Join(dir, "replica") + `
+      - url: ` + testingutil.FileURL(filepath.Join(dir, "replica")) + `
 `
 		if err := os.WriteFile(configPath, []byte(config), 0644); err != nil {
 			t.Fatal(err)
@@ -60,7 +61,7 @@ func TestStatusCommand_Run(t *testing.T) {
 		config := `dbs:
   - path: ` + dbPath + `
     replicas:
-      - url: file://` + filepath.Join(dir, "replica") + `
+      - url: ` + testingutil.FileURL(filepath.Join(dir, "replica")) + `
 `
 		if err := os.WriteFile(configPath, []byte(config), 0644); err != nil {
 			t.Fatal(err)
@@ -81,7 +82,7 @@ func TestStatusCommand_Run(t *testing.T) {
 		config := `dbs:
   - path: ` + dbPath + `
     replicas:
-      - url: file://` + filepath.Join(dir, "replica") + `
+      - url: ` + testingutil.FileURL(filepath.Join(dir, "replica")) + `
 `
 		if err := os.WriteFile(configPath, []byte(config), 0644); err != nil {
 			t.Fatal(err)
@@ -134,7 +135,7 @@ func TestStatusCommand_Run(t *testing.T) {
     pattern: "*.db"
     recursive: true
     replica:
-      url: file://` + filepath.Join(dir, "replica") + `
+      url: ` + testingutil.FileURL(filepath.Join(dir, "replica")) + `
 `
 		if err := os.WriteFile(configPath, []byte(config), 0644); err != nil {
 			t.Fatal(err)

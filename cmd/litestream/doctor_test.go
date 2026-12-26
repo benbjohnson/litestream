@@ -3,14 +3,50 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
+
+	"github.com/benbjohnson/litestream/internal/testingutil"
 )
+
+// skipWithoutSymlinks skips the test where symlinks can't be created due to
+// missing privileges or filesystem support, as on Windows without Administrator
+// rights or Developer Mode. Other I/O errors fail the test.
+func skipWithoutSymlinks(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	err := os.Symlink(filepath.Join(dir, "target"), filepath.Join(dir, "link"))
+	if err == nil {
+		return
+	}
+	if isSymlinkUnsupportedErr(err) {
+		t.Skipf("cannot create symlinks here: %v", err)
+	}
+	t.Fatalf("symlink probe failed: %v", err)
+}
+
+func isSymlinkUnsupportedErr(err error) bool {
+	if errors.Is(err, os.ErrPermission) || errors.Is(err, errors.ErrUnsupported) {
+		return true
+	}
+	if runtime.GOOS == "windows" {
+		const (
+			errInvalidFunction  = syscall.Errno(1)    // ERROR_INVALID_FUNCTION
+			errNotSupported     = syscall.Errno(50)   // ERROR_NOT_SUPPORTED
+			errPrivilegeNotHeld = syscall.Errno(1314) // ERROR_PRIVILEGE_NOT_HELD
+		)
+		return errors.Is(err, errInvalidFunction) || errors.Is(err, errNotSupported) || errors.Is(err, errPrivilegeNotHeld)
+	}
+	return false
+}
 
 func isolateAWSEnv(t *testing.T) string {
 	t.Helper()
@@ -395,6 +431,7 @@ dbs:
 	}
 
 	t.Run("SymlinkConfigRejected", func(t *testing.T) {
+		skipWithoutSymlinks(t)
 		dir := isolateAWSEnv(t)
 		t.Setenv("AWS_REGION", "us-east-1")
 		targetPath := filepath.Join(dir, "real.yml")
@@ -448,6 +485,7 @@ dbs:
 	})
 
 	t.Run("ConcurrentSymlinkSwapAbortsFix", func(t *testing.T) {
+		skipWithoutSymlinks(t)
 		dir := isolateAWSEnv(t)
 		t.Setenv("AWS_REGION", "us-east-1")
 		cfgPath := filepath.Join(dir, "litestream.yml")
@@ -671,8 +709,8 @@ func TestDoctorCommand_FixPreservesEscapedDollarPaths(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ParseConfigNoLog(reload): %v", err)
 			}
-			if reloadCfg.DBs[0].Path != "/a-$SUFFIX.db" {
-				t.Errorf("reload db[0].Path = %q, want /a-$SUFFIX.db", reloadCfg.DBs[0].Path)
+			if want := testingutil.AbsPath(t, "/a-$SUFFIX.db"); reloadCfg.DBs[0].Path != want {
+				t.Errorf("reload db[0].Path = %q, want %q", reloadCfg.DBs[0].Path, want)
 			}
 			c0, err := NewS3ReplicaClientFromConfig(reloadCfg.DBs[0].Replica, nil)
 			if err != nil {

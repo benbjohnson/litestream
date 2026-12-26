@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/benbjohnson/litestream/internal/testingutil"
 )
 
 func TestMCPStdioSubprocessHelper(t *testing.T) {
@@ -144,7 +146,7 @@ func TestMCPCommandValidation(t *testing.T) {
 		// Verify -no-expand-env preserved the literal $LITESTREAM_TEST_LITERAL path.
 		res := callMCPTool(t, session, "litestream_databases", nil)
 		dbs := res.StructuredContent.(map[string]any)["databases"].([]any)
-		if len(dbs) != 1 || dbs[0].(map[string]any)["path"] != "/tmp/$LITESTREAM_TEST_LITERAL.db" {
+		if len(dbs) != 1 || dbs[0].(map[string]any)["path"] != testingutil.AbsPath(t, "/tmp/$LITESTREAM_TEST_LITERAL.db") {
 			t.Fatalf("expected literal unexpanded path, got %v", dbs)
 		}
 

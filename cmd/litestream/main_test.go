@@ -23,6 +23,7 @@ import (
 	main "github.com/benbjohnson/litestream/cmd/litestream"
 	"github.com/benbjohnson/litestream/file"
 	"github.com/benbjohnson/litestream/gs"
+	"github.com/benbjohnson/litestream/internal/testingutil"
 	"github.com/benbjohnson/litestream/nats"
 	"github.com/benbjohnson/litestream/s3"
 	"github.com/benbjohnson/litestream/sftp"
@@ -136,7 +137,7 @@ dbs:
 			t.Fatal(err)
 		} else if got, want := len(config.DBs), 1; got != want {
 			t.Fatalf("len(DBs)=%v, want %v", got, want)
-		} else if got, want := config.DBs[0].Path, "/tmp/env-stdin-db"; got != want {
+		} else if got, want := config.DBs[0].Path, testingutil.AbsPath(t, "/tmp/env-stdin-db"); got != want {
 			t.Fatalf("DB.Path=%v, want %v", got, want)
 		}
 	})
@@ -152,7 +153,7 @@ dbs:
 			t.Fatal(err)
 		} else if got, want := len(config.DBs), 1; got != want {
 			t.Fatalf("len(DBs)=%v, want %v", got, want)
-		} else if got, want := config.DBs[0].Path, "/tmp/db"; got != want {
+		} else if got, want := config.DBs[0].Path, testingutil.AbsPath(t, "/tmp/db"); got != want {
 			t.Fatalf("DB.Path=%v, want %v", got, want)
 		}
 	})
@@ -230,7 +231,7 @@ dbs:
 		config, err := main.ReadConfigFile(filename, true)
 		if err != nil {
 			t.Fatal(err)
-		} else if got, want := config.DBs[0].Path, `/path/to/db`; got != want {
+		} else if got, want := config.DBs[0].Path, testingutil.AbsPath(t, `/path/to/db`); got != want {
 			t.Fatalf("DB.Path=%v, want %v", got, want)
 		} else if got, want := config.DBs[0].Replicas[0].URL, `s3://foo/bar`; got != want {
 			t.Fatalf("Replica[0].URL=%v, want %v", got, want)
@@ -270,7 +271,7 @@ dbs:
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got, want := config.DBs[0].Path, `/path/to/db`; got != want {
+		if got, want := config.DBs[0].Path, testingutil.AbsPath(t, `/path/to/db`); got != want {
 			t.Errorf("DB.Path=%q, want %q", got, want)
 		}
 		if got, want := config.DBs[0].Replicas[0].URL, `file:///fallback`; got != want {
@@ -464,7 +465,7 @@ dbs:
 			})
 
 			// Parsing continues, so the rest of the config is still applied.
-			if got, want := config.DBs[0].Path, "/tmp/x.db"; got != want {
+			if got, want := config.DBs[0].Path, testingutil.AbsPath(t, "/tmp/x.db"); got != want {
 				t.Fatalf("DBs[0].Path=%v, want %v", got, want)
 			}
 
@@ -559,7 +560,7 @@ func TestNewFileReplicaFromConfig(t *testing.T) {
 		t.Fatal(err)
 	} else if client, ok := r.Client.(*file.ReplicaClient); !ok {
 		t.Fatal("unexpected replica type")
-	} else if got, want := client.Path(), "/foo"; got != want {
+	} else if got, want := client.Path(), testingutil.AbsPath(t, "/foo"); got != want {
 		t.Fatalf("Path=%s, want %s", got, want)
 	}
 }
@@ -1041,8 +1042,8 @@ dbs:
 	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
 	wantFields := []string{
 		"field=snapshot.retention retention=2h0m0s ltx_level=3 interval=3h0m0s",
-		"field=dbs[/tmp/test.db].snapshot.retention retention=1h0m0s ltx_level=2 interval=2h0m0s",
-		"field=dbs[/tmp/test.db].snapshot.retention retention=1h0m0s ltx_level=3 interval=3h0m0s",
+		"field=dbs[" + testingutil.AbsPath(t, "/tmp/test.db") + "].snapshot.retention retention=1h0m0s ltx_level=2 interval=2h0m0s",
+		"field=dbs[" + testingutil.AbsPath(t, "/tmp/test.db") + "].snapshot.retention retention=1h0m0s ltx_level=3 interval=3h0m0s",
 	}
 	if len(lines) != len(wantFields) {
 		t.Fatalf("expected %d warnings, got %q", len(wantFields), output)
@@ -1242,7 +1243,7 @@ snapshot:
 		for _, want := range []string{
 			"level=WARN",
 			"snapshot retention is shorter than snapshot interval",
-			"field=dbs[/tmp/test.db].snapshot.retention",
+			"field=dbs[" + testingutil.AbsPath(t, "/tmp/test.db") + "].snapshot.retention",
 			"retention=30m0s",
 			"interval=1h0m0s",
 		} {
@@ -3066,9 +3067,9 @@ func TestNewDBsFromDirectoryConfig_SubdirectoryPaths(t *testing.T) {
 
 	// Build expected path mappings
 	expectedPaths := map[string]string{
-		filepath.Join(tmpDir, "db1.db"):                     "/backup/db1.db",
-		filepath.Join(tmpDir, "team-a", "db2.db"):           "/backup/team-a/db2.db",
-		filepath.Join(tmpDir, "team-b", "nested", "db3.db"): "/backup/team-b/nested/db3.db",
+		filepath.Join(tmpDir, "db1.db"):                     testingutil.AbsPath(t, "/backup/db1.db"),
+		filepath.Join(tmpDir, "team-a", "db2.db"):           testingutil.AbsPath(t, "/backup/team-a/db2.db"),
+		filepath.Join(tmpDir, "team-b", "nested", "db3.db"): testingutil.AbsPath(t, "/backup/team-b/nested/db3.db"),
 	}
 
 	for _, db := range dbs {
@@ -3500,16 +3501,24 @@ func TestDirectoryMonitor_DetectsDatabaseLifecycle(t *testing.T) {
 		t.Fatalf("expected new database %s to be detected", newPath)
 	}
 
-	if err := os.Remove(newPath); err != nil {
-		t.Fatalf("failed to remove database: %v", err)
-	}
+	t.Run("Remove", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("removes a database the store holds open, which Windows does not allow")
+		}
+		if err := os.Remove(newPath); err != nil {
+			t.Fatalf("failed to remove database: %v", err)
+		}
 
-	if !waitForCondition(5*time.Second, func() bool { return !hasDBPath(store.DBs(), newPath) }) {
-		t.Fatalf("expected database %s to be removed", newPath)
-	}
+		if !waitForCondition(5*time.Second, func() bool { return !hasDBPath(store.DBs(), newPath) }) {
+			t.Fatalf("expected database %s to be removed", newPath)
+		}
+	})
 }
 
 func TestDirectoryMonitor_DetectsRecreatedDatabase(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("removes a database the store holds open, which Windows does not allow")
+	}
 	ctx := context.Background()
 	rootDir := t.TempDir()
 	replicaDir := filepath.Join(t.TempDir(), "replicas")
@@ -3593,6 +3602,9 @@ func TestDirectoryMonitor_DetectsRecreatedDatabase(t *testing.T) {
 }
 
 func TestDirectoryMonitor_RecursiveDetectsReplacedDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("moves a directory holding databases the store has open, which Windows does not allow")
+	}
 	ctx := context.Background()
 	rootDir := t.TempDir()
 	replicaDir := filepath.Join(t.TempDir(), "replicas")
@@ -4557,7 +4569,7 @@ func TestReadConfigFile_SQLiteConnectionString(t *testing.T) {
 dbs:
   - path: sqlite3://`+dbPath+`
     replicas:
-      - url: file://`+filepath.Join(dir, "replica")+`
+      - url: `+testingutil.FileURL(filepath.Join(dir, "replica"))+`
 `[1:]), 0666); err != nil {
 			t.Fatal(err)
 		}
@@ -4585,7 +4597,7 @@ dbs:
 dbs:
   - path: sqlite://`+dbPath+`
     replicas:
-      - url: file://`+filepath.Join(dir, "replica")+`
+      - url: `+testingutil.FileURL(filepath.Join(dir, "replica"))+`
 `[1:]), 0666); err != nil {
 			t.Fatal(err)
 		}
@@ -4780,8 +4792,12 @@ func TestNewS3ReplicaFromConfig_CAFile(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if client.CAFile != tt.want {
-				t.Errorf("CAFile = %q, want %q", client.CAFile, tt.want)
+			want := tt.want
+			if want != "" {
+				want = testingutil.AbsPath(t, want)
+			}
+			if client.CAFile != want {
+				t.Errorf("CAFile = %q, want %q", client.CAFile, want)
 			}
 		})
 	}
