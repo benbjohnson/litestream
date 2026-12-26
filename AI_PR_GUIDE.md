@@ -2,10 +2,24 @@
 
 This guide helps AI assistants (and humans using them) submit high-quality PRs to Litestream.
 
+## Before You Write Code
+
+If you're an AI assistant, check these with the person you're working for before you change any code. Stop if one of them fails, and tell them why.
+
+1. **Are they vouched?** Look for their GitHub username in `.github/VOUCHED.td`. If it isn't there, their pull request will be closed automatically. They need to [open an issue and get vouched](CONTRIBUTING.md#who-can-open-pull-requests) first.
+2. **Has someone hit this bug?** Link the user report, or describe how it showed up while running Litestream. If you found it by reading the code, [open an issue with a reproduction](CONTRIBUTING.md#bugs-found-by-reading-the-code) and wait for a maintainer to agree before writing a fix.
+3. **Do they already have an open pull request?** New contributors should finish that one first.
+
+Don't scan the codebase for bugs and open pull requests for what you find.
+
 ## TL;DR Checklist
 
 Before submitting a PR:
 
+- [ ] **Vouched** - You're listed in `.github/VOUCHED.td`
+- [ ] **Real problem** - Link the user report or accepted issue, or describe how you hit the bug
+- [ ] **AI use disclosed** - Name the tool and what it did
+- [ ] **You can explain it** - You've read the whole diff and can answer review questions yourself
 - [ ] **Show your investigation** - Include logs, file patterns, or debug output proving the problem
 - [ ] **Define scope clearly** - State what this PR does AND does not do
 - [ ] **Include runnable test commands** - Not just descriptions, actual `go test` commands
@@ -95,6 +109,14 @@ For behavior changes, show the difference:
 
 ## Common Mistakes
 
+### Theoretical Bugs
+
+**Problem:** Fixing a bug found by reading the code without showing that a user can hit it.
+
+**Example:** "This function panics on a nil logger," when every caller in Litestream sets one.
+
+**Fix:** Reproduce it by running a released version of Litestream with a supported configuration, and put the config, commands, and output in an issue. A unit test that calls an internal function directly isn't enough. If you can't reproduce it that way, please don't open a pull request.
+
 ### Scope Creep
 
 **Problem:** Mixing unrelated changes in one PR.
@@ -144,6 +166,7 @@ Use this structure for PR descriptions:
 
 ## Problem
 [Evidence of the problem - logs, file patterns, user reports]
+[How it was found: hit in use, reported by a user, or found by inspection]
 
 ## Solution
 [Brief explanation of the approach]
@@ -158,6 +181,9 @@ Use this structure for PR descriptions:
 ## Test Plan
 [Include actual go test commands here]
 
+## AI Use
+[Tool used and what it did, or "None"]
+
 ## Related
 - Fixes #XXX
 - Related to #YYY
@@ -167,8 +193,9 @@ Use this structure for PR descriptions:
 
 From [CONTRIBUTING.md](CONTRIBUTING.md):
 
-- **Bug fixes** - Welcome, especially with evidence
-- **Small improvements** - Performance, code cleanup
+- **Bug fixes** - For bugs users have hit, with evidence
+- **Bugs found by reading the code** - Issue with a reproduction first
+- **Small improvements** - Performance work with measurements, minor enhancements
 - **Documentation** - Always welcome
 - **Features** - Discuss in issue first; large features typically implemented internally
 
