@@ -91,6 +91,7 @@ type DB struct {
 	lastLTXPage                *verifiedLTXPage
 	replicaInitialized         bool
 	startupVerified            bool
+	baselineTXID               ltx.TXID
 	afterPassiveBarrierRelease func()
 
 	// last file info for each level
@@ -2162,15 +2163,21 @@ func (db *DB) ensureWALExists(ctx context.Context) (err error) {
 // durable head (e.g. after restoring to a fresh volume, issue #781). It stages
 // the remote head file (from L0 or L9) as the local L0 anchor and seeds the
 // replica position so the next sync continues the same lineage monotonically.
+// A head in L1-L8 cannot serve as an anchor, so the next sync instead publishes
+// a full snapshot one TXID past it, which supersedes every older remote file.
 func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
+	db.baselineTXID = 0
+
 	// Get database position from local L0 files
 	dbPos, err := db.Pos()
 	if err != nil {
 		return fmt.Errorf("get database position: %w", err)
 	}
 
-	// Check both L0 and L9 so a snapshot-only replica head is not treated as empty.
-	headInfo, headLevel, err := db.Replica.remoteHead(ctx)
+	// Litestream-managed retention always keeps the newest L0 file, so L0 and L9
+	// identify the head for a database with local state. A database without local
+	// state, or a replica pruned by lifecycle rules, can have its head in L1-L8.
+	headInfo, headLevel, err := db.Replica.remoteHead(ctx, dbPos.TXID == 0 || !db.RetentionEnabled)
 	if err != nil {
 		return fmt.Errorf("get replica head: %w", err)
 	} else if headInfo.MaxTXID == 0 {
@@ -2195,6 +2202,15 @@ func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 	db.invalidatePosCache()
 	if err := internal.MkdirAll(l0Dir, db.dirInfo); err != nil {
 		return fmt.Errorf("recreate L0 directory: %w", err)
+	}
+
+	if headLevel != 0 && headLevel != SnapshotLevel {
+		db.baselineTXID = headInfo.MaxTXID
+		db.Replica.SetPos(ltx.Pos{TXID: headInfo.MaxTXID})
+		db.Logger.Info("replica head is compacted, next sync publishes a new snapshot baseline",
+			"replica_txid", headInfo.MaxTXID,
+			"replica_level", headLevel)
+		return nil
 	}
 
 	minTXID, maxTXID := headInfo.MinTXID, headInfo.MaxTXID
@@ -2602,6 +2618,9 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 
 	// Determine the next sequential transaction ID.
 	txID := exec.pos.TXID + 1
+	if exec.pos.TXID == 0 {
+		txID = db.baselineTXID + 1
+	}
 	db.setSyncDiagPhase(diagPhaseSyncOpenLTX,
 		func(s *diagState) {
 			s.txID = txID
@@ -2610,6 +2629,9 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 		})
 
 	minTXID := txID
+	if exec.pos.TXID == 0 {
+		minTXID = 1
+	}
 	filename := db.LTXPath(0, minTXID, txID)
 
 	logArgs := []any{
@@ -2902,6 +2924,7 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 		db.invalidatePosCache()
 		return result, fmt.Errorf("rename ltx file: %w", err)
 	}
+	db.baselineTXID = 0
 	if err := internal.FsyncDir(filepath.Dir(filename)); err != nil {
 		db.maxLTXFileInfos.Lock()
 		delete(db.maxLTXFileInfos.m, 0) // clear cache if in unknown state
@@ -2921,7 +2944,7 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 	result.synced = true
 	// The initial image goes directly to L9. All later files, including
 	// checkpoint-boundary images, advance the L0 compaction cache.
-	if txID > 1 {
+	if minTXID > 1 {
 		result.l0FileInfo = &ltx.FileInfo{
 			Level:     0,
 			MinTXID:   txID,
