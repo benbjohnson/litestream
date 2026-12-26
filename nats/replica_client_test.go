@@ -1,14 +1,18 @@
 package nats
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
+	"sync"
 	"testing"
 	"time"
 
@@ -146,49 +150,123 @@ func writeTLSFiles(t *testing.T) (rootCAPath, certPath, keyPath string) {
 }
 
 func TestReplicaClient_ltxPath(t *testing.T) {
-	client := NewReplicaClient()
-
 	tests := []struct {
-		level   int
-		minTXID ltx.TXID
-		maxTXID ltx.TXID
-		want    string
+		clientPath string
+		level      int
+		minTXID    ltx.TXID
+		maxTXID    ltx.TXID
+		want       string
 	}{
-		{0, ltx.TXID(0x1000), ltx.TXID(0x2000), "ltx/0/0000000000001000-0000000000002000.ltx"},
-		{1, ltx.TXID(0xabcd), ltx.TXID(0xef01), "ltx/1/000000000000abcd-000000000000ef01.ltx"},
-		{255, ltx.TXID(0xffffffffffffffff), ltx.TXID(0xffffffffffffffff), "ltx/255/ffffffffffffffff-ffffffffffffffff.ltx"},
+		{"", 0, ltx.TXID(0x1000), ltx.TXID(0x2000), "ltx/0/0000000000001000-0000000000002000.ltx"},
+		{"", 1, ltx.TXID(0xabcd), ltx.TXID(0xef01), "ltx/1/000000000000abcd-000000000000ef01.ltx"},
+		{"", 255, ltx.TXID(0xffffffffffffffff), ltx.TXID(0xffffffffffffffff), "ltx/255/ffffffffffffffff-ffffffffffffffff.ltx"},
+		{".", 0, ltx.TXID(1), ltx.TXID(1), "ltx/0/0000000000000001-0000000000000001.ltx"},
+		{"/", 0, ltx.TXID(1), ltx.TXID(1), "/ltx/0/0000000000000001-0000000000000001.ltx"},
+		{"db1", 0, ltx.TXID(1), ltx.TXID(1), "db1/ltx/0/0000000000000001-0000000000000001.ltx"},
+		{"db1/", 0, ltx.TXID(1), ltx.TXID(1), "db1/ltx/0/0000000000000001-0000000000000001.ltx"},
+		{"/db1///", 0, ltx.TXID(1), ltx.TXID(1), "/db1/ltx/0/0000000000000001-0000000000000001.ltx"},
+		{"a//b/", 2, ltx.TXID(1), ltx.TXID(2), "a/b/ltx/2/0000000000000001-0000000000000002.ltx"},
+		{"./db1/", 0, ltx.TXID(1), ltx.TXID(1), "db1/ltx/0/0000000000000001-0000000000000001.ltx"},
 	}
 
 	for _, test := range tests {
+		client := NewReplicaClient()
+		client.Path = test.clientPath
 		if got := client.ltxPath(test.level, test.minTXID, test.maxTXID); got != test.want {
-			t.Errorf("ltxPath(%d, %x, %x)=%s, want %s", test.level, test.minTXID, test.maxTXID, got, test.want)
+			t.Errorf("Path=%q ltxPath(%d, %x, %x)=%s, want %s", test.clientPath, test.level, test.minTXID, test.maxTXID, got, test.want)
 		}
 	}
 }
 
 func TestReplicaClient_parseLTXPath(t *testing.T) {
-	client := NewReplicaClient()
-
 	tests := []struct {
-		path    string
-		level   int
-		minTXID ltx.TXID
-		maxTXID ltx.TXID
-		wantErr bool
+		clientPath string
+		path       string
+		level      int
+		minTXID    ltx.TXID
+		maxTXID    ltx.TXID
+		wantErr    bool
 	}{
 		{
 			path:    "ltx/0/0000000000001000-0000000000002000.ltx",
 			level:   0,
 			minTXID: ltx.TXID(0x1000),
 			maxTXID: ltx.TXID(0x2000),
-			wantErr: false,
 		},
 		{
 			path:    "ltx/1/000000000000abcd-000000000000ef01.ltx",
 			level:   1,
 			minTXID: ltx.TXID(0xabcd),
 			maxTXID: ltx.TXID(0xef01),
-			wantErr: false,
+		},
+		{
+			clientPath: "db1",
+			path:       "db1/ltx/0/0000000000001000-0000000000002000.ltx",
+			level:      0,
+			minTXID:    ltx.TXID(0x1000),
+			maxTXID:    ltx.TXID(0x2000),
+		},
+		{
+			clientPath: "db1/",
+			path:       "db1/ltx/0/0000000000001000-0000000000002000.ltx",
+			level:      0,
+			minTXID:    ltx.TXID(0x1000),
+			maxTXID:    ltx.TXID(0x2000),
+		},
+		{
+			clientPath: "/a//b/",
+			path:       "/a/b/ltx/3/0000000000000001-0000000000000005.ltx",
+			level:      3,
+			minTXID:    ltx.TXID(1),
+			maxTXID:    ltx.TXID(5),
+		},
+		{
+			clientPath: "/",
+			path:       "/ltx/0/0000000000000001-0000000000000001.ltx",
+			level:      0,
+			minTXID:    ltx.TXID(1),
+			maxTXID:    ltx.TXID(1),
+		},
+		{
+			clientPath: "/db1",
+			path:       "db1/ltx/0/0000000000001000-0000000000002000.ltx",
+			wantErr:    true,
+		},
+		{
+			clientPath: "db1",
+			path:       "/db1/ltx/0/0000000000001000-0000000000002000.ltx",
+			wantErr:    true,
+		},
+		{
+			clientPath: "db1",
+			path:       "ltx/0/0000000000001000-0000000000002000.ltx",
+			wantErr:    true,
+		},
+		{
+			clientPath: "db1",
+			path:       "db10/ltx/0/0000000000001000-0000000000002000.ltx",
+			wantErr:    true,
+		},
+		{
+			clientPath: "",
+			path:       "db1/ltx/0/0000000000001000-0000000000002000.ltx",
+			wantErr:    true,
+		},
+		{
+			path:    "ltx/01/0000000000001000-0000000000002000.ltx",
+			wantErr: true,
+		},
+		{
+			path:    "ltx/+1/0000000000001000-0000000000002000.ltx",
+			wantErr: true,
+		},
+		{
+			path:    "ltx/-1/0000000000001000-0000000000002000.ltx",
+			wantErr: true,
+		},
+		{
+			path:    "ltx/0/0000000000001000-0000000000002000.ltx/extra",
+			wantErr: true,
 		},
 		{
 			path:    "invalid/path",
@@ -205,27 +283,30 @@ func TestReplicaClient_parseLTXPath(t *testing.T) {
 	}
 
 	for _, test := range tests {
+		client := NewReplicaClient()
+		client.Path = test.clientPath
+
 		level, minTXID, maxTXID, err := client.parseLTXPath(test.path)
 		if test.wantErr {
 			if err == nil {
-				t.Errorf("parseLTXPath(%s) expected error, got nil", test.path)
+				t.Errorf("Path=%q parseLTXPath(%s) expected error, got nil", test.clientPath, test.path)
 			}
 			continue
 		}
 
 		if err != nil {
-			t.Errorf("parseLTXPath(%s) unexpected error: %v", test.path, err)
+			t.Errorf("Path=%q parseLTXPath(%s) unexpected error: %v", test.clientPath, test.path, err)
 			continue
 		}
 
 		if level != test.level {
-			t.Errorf("parseLTXPath(%s) level=%d, want %d", test.path, level, test.level)
+			t.Errorf("Path=%q parseLTXPath(%s) level=%d, want %d", test.clientPath, test.path, level, test.level)
 		}
 		if minTXID != test.minTXID {
-			t.Errorf("parseLTXPath(%s) minTXID=%x, want %x", test.path, minTXID, test.minTXID)
+			t.Errorf("Path=%q parseLTXPath(%s) minTXID=%x, want %x", test.clientPath, test.path, minTXID, test.minTXID)
 		}
 		if maxTXID != test.maxTXID {
-			t.Errorf("parseLTXPath(%s) maxTXID=%x, want %x", test.path, maxTXID, test.maxTXID)
+			t.Errorf("Path=%q parseLTXPath(%s) maxTXID=%x, want %x", test.clientPath, test.path, maxTXID, test.maxTXID)
 		}
 	}
 }
@@ -351,3 +432,523 @@ func TestReplicaClientDefaults(t *testing.T) {
 		t.Errorf("Expected Timeout=10s, got %v", client.Timeout)
 	}
 }
+
+func TestReplicaClient_DeleteAll_PrefixIsolation(t *testing.T) {
+	store := newMemoryObjectStore()
+	ltxData := createTestLTXData(t, 1, 1, time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC))
+
+	db1 := newMemoryReplicaClient(store, "db1")
+	db2 := newMemoryReplicaClient(store, "db2")
+	db10 := newMemoryReplicaClient(store, "db10")
+	db1Sub := newMemoryReplicaClient(store, "db1/sub")
+	db1LtxArchive := newMemoryReplicaClient(store, "db1/ltx/archive")
+	rootDB := newMemoryReplicaClient(store, "")
+
+	ctx := t.Context()
+	if _, err := db1.WriteLTXFile(ctx, 0, 1, 1, bytes.NewReader(ltxData)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db1.WriteLTXFile(ctx, 1, 1, 1, bytes.NewReader(ltxData)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db2.WriteLTXFile(ctx, 0, 1, 1, bytes.NewReader(ltxData)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db10.WriteLTXFile(ctx, 0, 1, 1, bytes.NewReader(ltxData)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db1Sub.WriteLTXFile(ctx, 0, 1, 1, bytes.NewReader(ltxData)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db1LtxArchive.WriteLTXFile(ctx, 0, 1, 1, bytes.NewReader(ltxData)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rootDB.WriteLTXFile(ctx, 0, 1, 1, bytes.NewReader(ltxData)); err != nil {
+		t.Fatal(err)
+	}
+	store.putRaw("db1/notes.txt", []byte("keep"))
+	store.putRaw("db1/ltx/notes.txt", []byte("keep"))
+	store.putRaw("db1/ltx/0/notes.txt", []byte("keep"))
+	store.putRaw("db1/ltx/01/0000000000000001-0000000000000001.ltx", ltxData)
+	store.putRaw("db1/ltx/+1/0000000000000001-0000000000000001.ltx", ltxData)
+	store.putRaw("other.txt", []byte("keep"))
+
+	if err := db1.DeleteAll(ctx); err != nil {
+		t.Fatalf("db1.DeleteAll() error = %v", err)
+	}
+
+	for _, deleted := range []string{
+		"db1/ltx/0/0000000000000001-0000000000000001.ltx",
+		"db1/ltx/1/0000000000000001-0000000000000001.ltx",
+	} {
+		if store.has(deleted) {
+			t.Errorf("expected %q to be deleted", deleted)
+		}
+	}
+
+	for _, preserved := range []string{
+		"db2/ltx/0/0000000000000001-0000000000000001.ltx",
+		"db10/ltx/0/0000000000000001-0000000000000001.ltx",
+		"db1/sub/ltx/0/0000000000000001-0000000000000001.ltx",
+		"db1/ltx/archive/ltx/0/0000000000000001-0000000000000001.ltx",
+		"ltx/0/0000000000000001-0000000000000001.ltx",
+		"db1/notes.txt",
+		"db1/ltx/notes.txt",
+		"db1/ltx/0/notes.txt",
+		"db1/ltx/01/0000000000000001-0000000000000001.ltx",
+		"db1/ltx/+1/0000000000000001-0000000000000001.ltx",
+		"other.txt",
+	} {
+		if !store.has(preserved) {
+			t.Errorf("expected %q to be preserved", preserved)
+		}
+	}
+}
+
+func TestReplicaClient_DeleteAll_EmptyPath(t *testing.T) {
+	for _, rootPath := range []string{"", "."} {
+		t.Run("Path_"+rootPath, func(t *testing.T) {
+			store := newMemoryObjectStore()
+			ltxData := createTestLTXData(t, 1, 1, time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC))
+
+			rootClient := newMemoryReplicaClient(store, rootPath)
+			siblingClient := newMemoryReplicaClient(store, "db2")
+			nestedClient := newMemoryReplicaClient(store, "ltx/archive")
+
+			ctx := t.Context()
+			if _, err := rootClient.WriteLTXFile(ctx, 0, 1, 1, bytes.NewReader(ltxData)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := rootClient.WriteLTXFile(ctx, 9, 1, 1, bytes.NewReader(ltxData)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := siblingClient.WriteLTXFile(ctx, 0, 1, 1, bytes.NewReader(ltxData)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := nestedClient.WriteLTXFile(ctx, 0, 1, 1, bytes.NewReader(ltxData)); err != nil {
+				t.Fatal(err)
+			}
+			store.putRaw("readme.txt", []byte("keep"))
+			store.putRaw("ltx/notes.txt", []byte("keep"))
+			store.putRaw("ltx/0/notes.txt", []byte("keep"))
+
+			if err := rootClient.DeleteAll(ctx); err != nil {
+				t.Fatalf("DeleteAll() error = %v", err)
+			}
+
+			for _, deleted := range []string{
+				"ltx/0/0000000000000001-0000000000000001.ltx",
+				"ltx/9/0000000000000001-0000000000000001.ltx",
+			} {
+				if store.has(deleted) {
+					t.Errorf("expected %q to be deleted", deleted)
+				}
+			}
+
+			for _, preserved := range []string{
+				"db2/ltx/0/0000000000000001-0000000000000001.ltx",
+				"ltx/archive/ltx/0/0000000000000001-0000000000000001.ltx",
+				"readme.txt",
+				"ltx/notes.txt",
+				"ltx/0/notes.txt",
+			} {
+				if !store.has(preserved) {
+					t.Errorf("expected %q to be preserved", preserved)
+				}
+			}
+		})
+	}
+}
+
+func TestReplicaClient_AbsoluteAndRelativePathsIndependent(t *testing.T) {
+	tests := []struct {
+		name    string
+		absPath string
+		relPath string
+		absKey  string
+		relKey  string
+	}{
+		{
+			name:    "NamedDB",
+			absPath: "/db1",
+			relPath: "db1",
+			absKey:  "/db1/ltx/0/0000000000000001-0000000000000001.ltx",
+			relKey:  "db1/ltx/0/0000000000000001-0000000000000001.ltx",
+		},
+		{
+			name:    "RootSlashVsEmpty",
+			absPath: "/",
+			relPath: "",
+			absKey:  "/ltx/0/0000000000000001-0000000000000001.ltx",
+			relKey:  "ltx/0/0000000000000001-0000000000000001.ltx",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			store := newMemoryObjectStore()
+
+			absData := createTestLTXData(t, 1, 1, time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC))
+			relData := createTestLTXData(t, 1, 1, time.Date(2025, 2, 2, 0, 0, 0, 0, time.UTC))
+
+			// Seed both absolute and relative keys directly to simulate pre-existing objects.
+			store.putRaw(tt.absKey, absData)
+			store.putRaw(tt.relKey, relData)
+
+			absClient := newMemoryReplicaClient(store, tt.absPath)
+			relClient := newMemoryReplicaClient(store, tt.relPath)
+
+			// Verify LTXFiles sees only each client's own key.
+			for _, pair := range []struct {
+				label  string
+				client *ReplicaClient
+				want   []byte
+			}{
+				{"abs", absClient, absData},
+				{"rel", relClient, relData},
+			} {
+				itr, err := pair.client.LTXFiles(ctx, 0, 0, false)
+				if err != nil {
+					t.Fatalf("%s LTXFiles() error = %v", pair.label, err)
+				}
+				var count int
+				for itr.Next() {
+					count++
+				}
+				if err := itr.Close(); err != nil {
+					t.Fatalf("%s LTXFiles().Close() error = %v", pair.label, err)
+				}
+				if count != 1 {
+					t.Fatalf("%s LTXFiles() count = %d, want 1", pair.label, count)
+				}
+
+				rc, err := pair.client.OpenLTXFile(ctx, 0, 1, 1, 0, 0)
+				if err != nil {
+					t.Fatalf("%s OpenLTXFile() error = %v", pair.label, err)
+				}
+				got, err := io.ReadAll(rc)
+				rc.Close()
+				if err != nil {
+					t.Fatalf("%s read OpenLTXFile: %v", pair.label, err)
+				}
+				if !bytes.Equal(got, pair.want) {
+					t.Fatalf("%s OpenLTXFile() returned wrong object data", pair.label)
+				}
+			}
+
+			// Deleting via absClient must leave relKey intact.
+			if err := absClient.DeleteAll(ctx); err != nil {
+				t.Fatalf("absClient.DeleteAll() error = %v", err)
+			}
+			if store.has(tt.absKey) {
+				t.Errorf("expected %q to be deleted", tt.absKey)
+			}
+			if !store.has(tt.relKey) {
+				t.Errorf("expected %q to be preserved", tt.relKey)
+			}
+
+			// Deleting via relClient removes relKey.
+			if err := relClient.DeleteAll(ctx); err != nil {
+				t.Fatalf("relClient.DeleteAll() error = %v", err)
+			}
+			if store.has(tt.relKey) {
+				t.Errorf("expected %q to be deleted", tt.relKey)
+			}
+		})
+	}
+}
+
+func TestReplicaClient_DeleteAll_EmptyBucket(t *testing.T) {
+	store := newMemoryObjectStore()
+	client := newMemoryReplicaClient(store, "db1")
+
+	if err := client.DeleteAll(t.Context()); err != nil {
+		t.Fatalf("DeleteAll() on empty bucket error = %v", err)
+	}
+}
+
+func TestReplicaClient_PathNormalizationRoundTrip(t *testing.T) {
+	ts := time.Date(2025, 6, 15, 12, 30, 45, 0, time.UTC)
+	ltxData := createTestLTXData(t, 1, 2, ts)
+
+	tests := []struct {
+		name    string
+		path    string
+		wantKey string
+	}{
+		{
+			name:    "Empty",
+			path:    "",
+			wantKey: "ltx/0/0000000000000001-0000000000000002.ltx",
+		},
+		{
+			name:    "TrailingSlash",
+			path:    "db1/",
+			wantKey: "db1/ltx/0/0000000000000001-0000000000000002.ltx",
+		},
+		{
+			name:    "LeadingAndTrailingSlashes",
+			path:    "/db1///",
+			wantKey: "/db1/ltx/0/0000000000000001-0000000000000002.ltx",
+		},
+		{
+			name:    "UncleanNestedSlashes",
+			path:    "./team//db1/",
+			wantKey: "team/db1/ltx/0/0000000000000001-0000000000000002.ltx",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			store := newMemoryObjectStore()
+			client := newMemoryReplicaClient(store, tt.path)
+			sibling := newMemoryReplicaClient(store, "sibling")
+
+			if _, err := sibling.WriteLTXFile(ctx, 0, 1, 2, bytes.NewReader(ltxData)); err != nil {
+				t.Fatal(err)
+			}
+
+			info, err := client.WriteLTXFile(ctx, 0, 1, 2, bytes.NewReader(ltxData))
+			if err != nil {
+				t.Fatalf("WriteLTXFile() error = %v", err)
+			}
+			if !store.has(tt.wantKey) {
+				t.Fatalf("expected object key %q in store, got keys %v", tt.wantKey, store.keys())
+			}
+			if !info.CreatedAt.Equal(ts) {
+				t.Fatalf("WriteLTXFile CreatedAt = %v, want %v", info.CreatedAt, ts)
+			}
+
+			// Verify OpenLTXFile reads back the written object.
+			rc, err := client.OpenLTXFile(ctx, 0, 1, 2, 0, 0)
+			if err != nil {
+				t.Fatalf("OpenLTXFile() error = %v", err)
+			}
+			gotData, err := io.ReadAll(rc)
+			rc.Close()
+			if err != nil {
+				t.Fatalf("read OpenLTXFile: %v", err)
+			}
+			if !bytes.Equal(gotData, ltxData) {
+				t.Fatalf("OpenLTXFile data mismatch")
+			}
+
+			// Verify LTXFiles lists only this client's file and preserves header timestamp.
+			itr, err := client.LTXFiles(ctx, 0, 0, false)
+			if err != nil {
+				t.Fatalf("LTXFiles() error = %v", err)
+			}
+			var files []*ltx.FileInfo
+			for itr.Next() {
+				files = append(files, itr.Item())
+			}
+			if err := itr.Close(); err != nil {
+				t.Fatalf("LTXFiles().Close() error = %v", err)
+			}
+			if len(files) != 1 {
+				t.Fatalf("LTXFiles() count = %d, want 1", len(files))
+			}
+			if files[0].MinTXID != 1 || files[0].MaxTXID != 2 || !files[0].CreatedAt.Equal(ts) {
+				t.Fatalf("unexpected FileInfo: %+v", files[0])
+			}
+
+			// Verify DeleteAll deletes only this client's objects and leaves sibling intact.
+			if err := client.DeleteAll(ctx); err != nil {
+				t.Fatalf("DeleteAll() error = %v", err)
+			}
+			if store.has(tt.wantKey) {
+				t.Fatalf("expected %q to be deleted", tt.wantKey)
+			}
+			if !store.has("sibling/ltx/0/0000000000000001-0000000000000002.ltx") {
+				t.Fatalf("expected sibling object to be preserved")
+			}
+
+			itr, err = client.LTXFiles(ctx, 0, 0, false)
+			if err != nil {
+				t.Fatalf("LTXFiles() after DeleteAll error = %v", err)
+			}
+			if itr.Next() {
+				t.Fatalf("expected no LTX files after DeleteAll, got %+v", itr.Item())
+			}
+			if err := itr.Close(); err != nil {
+				t.Fatalf("LTXFiles().Close() error = %v", err)
+			}
+		})
+	}
+}
+
+func newMemoryReplicaClient(store *memoryObjectStore, clientPath string) *ReplicaClient {
+	c := NewReplicaClient()
+	c.BucketName = "test-bucket"
+	c.Path = clientPath
+	c.objectStore = store
+	return c
+}
+
+func createTestLTXData(t *testing.T, minTXID, maxTXID ltx.TXID, timestamp time.Time) []byte {
+	t.Helper()
+
+	var buf bytes.Buffer
+	enc, err := ltx.NewEncoder(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdr := ltx.Header{
+		Version:   ltx.Version,
+		PageSize:  4096,
+		Commit:    1,
+		MinTXID:   minTXID,
+		MaxTXID:   maxTXID,
+		Timestamp: timestamp.UnixMilli(),
+	}
+	if minTXID > 1 {
+		hdr.PreApplyChecksum = ltx.ChecksumFlag | 1
+	}
+	if err := enc.EncodeHeader(hdr); err != nil {
+		t.Fatal(err)
+	}
+	if err := enc.EncodePage(ltx.PageHeader{Pgno: 1}, make([]byte, 4096)); err != nil {
+		t.Fatal(err)
+	}
+	enc.SetPostApplyChecksum(ltx.ChecksumFlag | 1)
+	if err := enc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+type memoryObject struct {
+	data    []byte
+	headers map[string][]string
+	modTime time.Time
+}
+
+type memoryObjectStore struct {
+	jetstream.ObjectStore
+	mu      sync.Mutex
+	objects map[string]*memoryObject
+}
+
+func newMemoryObjectStore() *memoryObjectStore {
+	return &memoryObjectStore{
+		objects: make(map[string]*memoryObject),
+	}
+}
+
+func (s *memoryObjectStore) putRaw(name string, data []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.objects[name] = &memoryObject{
+		data:    append([]byte(nil), data...),
+		modTime: time.Now().UTC(),
+	}
+}
+
+func (s *memoryObjectStore) has(name string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.objects[name]
+	return ok
+}
+
+func (s *memoryObjectStore) keys() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	keys := make([]string, 0, len(s.objects))
+	for k := range s.objects {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func (s *memoryObjectStore) Put(_ context.Context, obj jetstream.ObjectMeta, reader io.Reader) (*jetstream.ObjectInfo, error) {
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, err
+	}
+
+	headers := make(map[string][]string, len(obj.Headers))
+	for k, v := range obj.Headers {
+		headers[k] = append([]string(nil), v...)
+	}
+	now := time.Now().UTC()
+
+	s.mu.Lock()
+	s.objects[obj.Name] = &memoryObject{
+		data:    data,
+		headers: headers,
+		modTime: now,
+	}
+	s.mu.Unlock()
+
+	return &jetstream.ObjectInfo{
+		ObjectMeta: jetstream.ObjectMeta{
+			Name:    obj.Name,
+			Headers: headers,
+		},
+		Size:    uint64(len(data)),
+		ModTime: now,
+	}, nil
+}
+
+func (s *memoryObjectStore) Get(_ context.Context, name string, _ ...jetstream.GetObjectOpt) (jetstream.ObjectResult, error) {
+	s.mu.Lock()
+	obj, ok := s.objects[name]
+	s.mu.Unlock()
+	if !ok {
+		return nil, jetstream.ErrObjectNotFound
+	}
+	return &memoryObjectResult{
+		Reader: bytes.NewReader(obj.data),
+		info: &jetstream.ObjectInfo{
+			ObjectMeta: jetstream.ObjectMeta{
+				Name:    name,
+				Headers: obj.headers,
+			},
+			Size:    uint64(len(obj.data)),
+			ModTime: obj.modTime,
+		},
+	}, nil
+}
+
+func (s *memoryObjectStore) Delete(_ context.Context, name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.objects[name]; !ok {
+		return jetstream.ErrObjectNotFound
+	}
+	delete(s.objects, name)
+	return nil
+}
+
+func (s *memoryObjectStore) List(_ context.Context, _ ...jetstream.ListObjectsOpt) ([]*jetstream.ObjectInfo, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.objects) == 0 {
+		return nil, jetstream.ErrNoObjectsFound
+	}
+	infos := make([]*jetstream.ObjectInfo, 0, len(s.objects))
+	for name, obj := range s.objects {
+		infos = append(infos, &jetstream.ObjectInfo{
+			ObjectMeta: jetstream.ObjectMeta{
+				Name:    name,
+				Headers: obj.headers,
+			},
+			Size:    uint64(len(obj.data)),
+			ModTime: obj.modTime,
+		})
+	}
+	return infos, nil
+}
+
+type memoryObjectResult struct {
+	*bytes.Reader
+	info *jetstream.ObjectInfo
+}
+
+func (r *memoryObjectResult) Close() error                         { return nil }
+func (r *memoryObjectResult) Info() (*jetstream.ObjectInfo, error) { return r.info, nil }
+func (r *memoryObjectResult) Error() error                         { return nil }
