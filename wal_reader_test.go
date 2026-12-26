@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"syscall"
 	"testing"
 
 	"github.com/benbjohnson/litestream"
@@ -312,4 +313,227 @@ func TestWALReader_FrameSaltsUntil(t *testing.T) {
 			t.Fatalf("salt 2 not found")
 		}
 	})
+
+	t.Run("PartialTailEOF", func(t *testing.T) {
+		b, err := os.ReadFile("testdata/wal-reader/frame-salts/wal")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Truncate partway through the second frame header.
+		frameSize := litestream.WALFrameHeaderSize + 4096
+		truncated := b[:litestream.WALHeaderSize+frameSize+10]
+		r, err := litestream.NewWALReader(bytes.NewReader(truncated), slog.Default())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		m, err := r.FrameSaltsUntil(context.Background(), [2]uint32{0x00000000, 0x00000000})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := len(m), 1; got != want {
+			t.Fatalf("len(m)=%d, want %d", got, want)
+		}
+		if _, ok := m[[2]uint32{0x1b9a294b, 0x37f91916}]; !ok {
+			t.Fatalf("salt 0 not found")
+		}
+	})
+
+	t.Run("ErrReadAt", func(t *testing.T) {
+		b, err := os.ReadFile("testdata/wal-reader/frame-salts/wal")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		frameSize := int64(litestream.WALFrameHeaderSize + 4096)
+		tests := []struct {
+			name    string
+			failOff int64
+			partial int
+			err     error
+		}{
+			{
+				name:    "FirstFrameZeroBytes",
+				failOff: litestream.WALHeaderSize,
+				err:     syscall.EIO,
+			},
+			{
+				name:    "SecondFramePartialBytes",
+				failOff: litestream.WALHeaderSize + frameSize,
+				partial: 8,
+				err:     syscall.ESTALE,
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				rd := &failingReaderAt{
+					r:       bytes.NewReader(b),
+					failOff: tc.failOff,
+					partial: tc.partial,
+					err:     tc.err,
+				}
+				r, err := litestream.NewWALReader(rd, slog.Default())
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if _, err := r.FrameSaltsUntil(context.Background(), [2]uint32{0x00000000, 0x00000000}); !errors.Is(err, tc.err) {
+					t.Fatalf("FrameSaltsUntil() err=%v, want %v", err, tc.err)
+				}
+			})
+		}
+	})
+}
+
+func TestWALReader_ReadAtErrors(t *testing.T) {
+	b, err := os.ReadFile("testdata/wal-reader/ok/wal")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const pageSize = 4096
+	frameSize := int64(litestream.WALFrameHeaderSize + pageSize)
+
+	t.Run("ReadHeader", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			partial int
+			err     error
+		}{
+			{name: "ZeroBytes", partial: 0, err: syscall.EIO},
+			{name: "PartialBytes", partial: 10, err: syscall.ESTALE},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				rd := &failingReaderAt{
+					r:       bytes.NewReader(b),
+					failOff: 0,
+					partial: tc.partial,
+					err:     tc.err,
+				}
+				if _, err := litestream.NewWALReader(rd, slog.Default()); !errors.Is(err, tc.err) {
+					t.Fatalf("NewWALReader() err=%v, want %v", err, tc.err)
+				}
+			})
+		}
+	})
+
+	t.Run("ReadFrame", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			failOff int64
+			partial int
+			err     error
+		}{
+			{
+				name:    "FrameHeaderZeroBytes",
+				failOff: litestream.WALHeaderSize,
+				partial: 0,
+				err:     syscall.EIO,
+			},
+			{
+				name:    "FrameHeaderPartialBytes",
+				failOff: litestream.WALHeaderSize,
+				partial: 8,
+				err:     syscall.ESTALE,
+			},
+			{
+				name:    "FrameDataZeroBytes",
+				failOff: litestream.WALHeaderSize + litestream.WALFrameHeaderSize,
+				partial: 0,
+				err:     syscall.EIO,
+			},
+			{
+				name:    "FrameDataPartialBytes",
+				failOff: litestream.WALHeaderSize + litestream.WALFrameHeaderSize,
+				partial: 512,
+				err:     syscall.ESTALE,
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				rd := &failingReaderAt{
+					r:       bytes.NewReader(b),
+					failOff: tc.failOff,
+					partial: tc.partial,
+					err:     tc.err,
+				}
+				r, err := litestream.NewWALReader(rd, slog.Default())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := r.ReadFrame(context.Background(), make([]byte, pageSize)); !errors.Is(err, tc.err) {
+					t.Fatalf("ReadFrame() err=%v, want %v", err, tc.err)
+				}
+			})
+		}
+	})
+
+	t.Run("PageMap", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			failOff int64
+			partial int
+			err     error
+		}{
+			{
+				name:    "FirstFrameHeaderError",
+				failOff: litestream.WALHeaderSize,
+				partial: 0,
+				err:     syscall.EIO,
+			},
+			{
+				name:    "FirstFrameDataError",
+				failOff: litestream.WALHeaderSize + litestream.WALFrameHeaderSize,
+				partial: 256,
+				err:     syscall.ESTALE,
+			},
+			{
+				name:    "LaterFrameHeaderError",
+				failOff: litestream.WALHeaderSize + 2*frameSize,
+				partial: 0,
+				err:     syscall.EIO,
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				rd := &failingReaderAt{
+					r:       bytes.NewReader(b),
+					failOff: tc.failOff,
+					partial: tc.partial,
+					err:     tc.err,
+				}
+				r, err := litestream.NewWALReader(rd, slog.Default())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, _, _, err := r.PageMap(context.Background()); !errors.Is(err, tc.err) {
+					t.Fatalf("PageMap() err=%v, want %v", err, tc.err)
+				}
+			})
+		}
+	})
+}
+
+type failingReaderAt struct {
+	r       io.ReaderAt
+	failOff int64
+	partial int
+	err     error
+}
+
+func (f *failingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off == f.failOff {
+		if f.partial > 0 {
+			n, _ := f.r.ReadAt(p[:min(f.partial, len(p))], off)
+			return n, f.err
+		}
+		return 0, f.err
+	}
+	return f.r.ReadAt(p, off)
 }

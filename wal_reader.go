@@ -112,10 +112,10 @@ func (r *WALReader) Offset() int64 {
 func (r *WALReader) readHeader() error {
 	// If we have a partial WAL, then mark WAL as done.
 	hdr := make([]byte, WALHeaderSize)
-	if n, err := r.r.ReadAt(hdr, 0); n < len(hdr) {
-		return io.EOF
-	} else if err != nil {
+	if n, err := r.r.ReadAt(hdr, 0); err != nil && !errors.Is(err, io.EOF) {
 		return err
+	} else if n < len(hdr) {
+		return io.EOF
 	}
 
 	// Determine byte order of checksums.
@@ -176,17 +176,17 @@ func (r *WALReader) readFrame(ctx context.Context, data []byte, verifyChecksum b
 
 	// Read WAL frame header.
 	hdr := make([]byte, WALFrameHeaderSize)
-	if n, err := r.r.ReadAt(hdr, offset); n != len(hdr) {
-		return 0, 0, io.EOF
-	} else if err != nil {
+	if n, err := r.r.ReadAt(hdr, offset); err != nil && !errors.Is(err, io.EOF) {
 		return 0, 0, err
+	} else if n != len(hdr) {
+		return 0, 0, io.EOF
 	}
 
 	// Read WAL page data.
-	if n, err := r.r.ReadAt(data, offset+WALFrameHeaderSize); n != len(data) {
-		return 0, 0, io.EOF
-	} else if err != nil {
+	if n, err := r.r.ReadAt(data, offset+WALFrameHeaderSize); err != nil && !errors.Is(err, io.EOF) {
 		return 0, 0, err
+	} else if n != len(data) {
+		return 0, 0, io.EOF
 	}
 
 	// Verify salt matches the salt in the header.
@@ -307,10 +307,10 @@ func (r *WALReader) FrameSaltsUntil(ctx context.Context, until [2]uint32) (map[[
 	m := make(map[[2]uint32]struct{})
 	for offset := int64(WALHeaderSize); ; offset += int64(WALFrameHeaderSize + r.pageSize) {
 		hdr := make([]byte, WALFrameHeaderSize)
-		if n, err := r.r.ReadAt(hdr, offset); n != len(hdr) {
-			break
-		} else if err != nil {
+		if n, err := r.r.ReadAt(hdr, offset); err != nil && !errors.Is(err, io.EOF) {
 			return nil, err
+		} else if n != len(hdr) {
+			break
 		}
 
 		salt1 := binary.BigEndian.Uint32(hdr[8:])
