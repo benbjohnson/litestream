@@ -1193,10 +1193,16 @@ func (db *DB) Close(ctx context.Context) (err error) {
 	}
 	defer db.execSem.Release(1)
 
-	// Perform a final db sync, if initialized.
+	// Perform a final db sync, if initialized. Skip reporting os.ErrNotExist
+	// when the database file itself was already removed on disk (e.g., when
+	// DirectoryMonitor unregisters a deleted database).
 	if db.db != nil {
 		if e := db.syncDBForShutdownWithRetry(ctx, dbShutdownSyncer{db: db}); e != nil {
-			err = e
+			if !errors.Is(e, os.ErrNotExist) {
+				err = e
+			} else if _, statErr := os.Stat(db.path); !errors.Is(statErr, os.ErrNotExist) {
+				err = e
+			}
 		}
 	}
 

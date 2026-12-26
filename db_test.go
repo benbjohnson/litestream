@@ -3079,3 +3079,40 @@ func TestDB_SnapshotReader_ReplacedMidStream(t *testing.T) {
 
 	assertBackupRestoresCleanly(t, replicaDir, `SELECT COUNT(*) FROM t`, 500)
 }
+
+func TestDB_Close_DeletedDatabaseFile(t *testing.T) {
+	ctx := t.Context()
+	db, sqldb := testingutil.MustOpenDBs(t)
+	closed := false
+	defer func() {
+		if !closed {
+			_ = db.Close(ctx)
+		}
+	}()
+
+	if _, err := sqldb.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t (id) VALUES (1);`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Replica.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := sqldb.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Remove(db.Path()); err != nil {
+		skipIfWindowsOpenFileSharingRefused(t, err)
+	}
+
+	if err := db.Sync(ctx); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected os.ErrNotExist from Sync after deletion, got: %v", err)
+	}
+
+	closed = true
+	if err := db.Close(ctx); err != nil {
+		t.Fatalf("expected Close to succeed after database deletion, got: %v", err)
+	}
+}
