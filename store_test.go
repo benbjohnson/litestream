@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1448,26 +1449,56 @@ func TestStore_CompactDB_CheckpointBoundary(t *testing.T) {
 }
 
 func TestStore_MetaPathCollision(t *testing.T) {
+	newDB := func(dbPath, metaPath, replicaDir string) *litestream.DB {
+		db := litestream.NewDB(dbPath)
+		db.SetMetaPath(metaPath)
+		db.MonitorInterval = 0
+		db.Replica = litestream.NewReplicaWithClient(db, file.NewReplicaClient(replicaDir))
+		db.Replica.MonitorEnabled = false
+		return db
+	}
 	newDBs := func(t *testing.T) (*litestream.DB, *litestream.DB) {
 		t.Helper()
 		dir := t.TempDir()
 		metaPath := filepath.Join(dir, "meta", "app.db"+litestream.MetaDirSuffix)
-
-		var dbs []*litestream.DB
-		for _, name := range []string{"shop", "billing"} {
-			db := litestream.NewDB(filepath.Join(dir, name, "app.db"))
-			db.SetMetaPath(metaPath)
-			db.MonitorInterval = 0
-			db.Replica = litestream.NewReplicaWithClient(db, file.NewReplicaClient(filepath.Join(dir, "replica", name)))
-			db.Replica.MonitorEnabled = false
-			dbs = append(dbs, db)
-		}
-		return dbs[0], dbs[1]
+		db0 := newDB(filepath.Join(dir, "shop", "app.db"), metaPath, filepath.Join(dir, "replica", "shop"))
+		db1 := newDB(filepath.Join(dir, "billing", "app.db"), metaPath, filepath.Join(dir, "replica", "billing"))
+		return db0, db1
 	}
 	levels := litestream.CompactionLevels{{Level: 0}}
 
 	t.Run("Open", func(t *testing.T) {
 		db0, db1 := newDBs(t)
+		store := litestream.NewStore([]*litestream.DB{db0, db1}, levels)
+		store.CompactionMonitorEnabled = false
+		defer func() { _ = store.Close(context.Background()) }()
+
+		require.ErrorContains(t, store.Open(t.Context()), "meta-path collision")
+	})
+
+	t.Run("OpenDuplicatePath", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "shop", "app.db")
+		metaPath := filepath.Join(dir, "meta", "app.db"+litestream.MetaDirSuffix)
+		db0 := newDB(dbPath, metaPath, filepath.Join(dir, "replica", "a"))
+		db1 := newDB(dbPath, metaPath, filepath.Join(dir, "replica", "b"))
+
+		store := litestream.NewStore([]*litestream.DB{db0, db1}, levels)
+		store.CompactionMonitorEnabled = false
+		defer func() { _ = store.Close(context.Background()) }()
+
+		require.ErrorContains(t, store.Open(t.Context()), "meta-path collision")
+	})
+
+	t.Run("RelativeAndAbsoluteMetaPath", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Chdir(dir)
+		relMeta := filepath.Join("meta", "app.db"+litestream.MetaDirSuffix)
+		absMeta := filepath.Join(dir, "meta", "..", "meta", "app.db"+litestream.MetaDirSuffix)
+
+		db0 := newDB(filepath.Join(dir, "shop", "app.db"), relMeta, filepath.Join(dir, "replica", "shop"))
+		db1 := newDB(filepath.Join(dir, "billing", "app.db"), absMeta, filepath.Join(dir, "replica", "billing"))
+
 		store := litestream.NewStore([]*litestream.DB{db0, db1}, levels)
 		store.CompactionMonitorEnabled = false
 		defer func() { _ = store.Close(context.Background()) }()
@@ -1483,7 +1514,49 @@ func TestStore_MetaPathCollision(t *testing.T) {
 		defer func() { _ = store.Close(context.Background()) }()
 
 		require.NoError(t, store.RegisterDB(db0))
+		// Idempotent re-register of the same DB path succeeds.
+		require.NoError(t, store.RegisterDB(db0))
+		// Different DB sharing meta-path is rejected.
 		require.ErrorContains(t, store.RegisterDB(db1), "meta-path collision")
+		require.Len(t, store.DBs(), 1)
+
+		// After unregistering db0, db1 can claim the freed meta-path.
+		require.NoError(t, store.UnregisterDB(t.Context(), db0.Path()))
+		require.NoError(t, store.RegisterDB(db1))
+		require.Len(t, store.DBs(), 1)
+	})
+
+	t.Run("RegisterDBConcurrent", func(t *testing.T) {
+		db0, db1 := newDBs(t)
+		store := litestream.NewStore(nil, levels)
+		store.CompactionMonitorEnabled = false
+		require.NoError(t, store.Open(t.Context()))
+		defer func() { _ = store.Close(context.Background()) }()
+
+		errs := make(chan error, 2)
+		var wg sync.WaitGroup
+		for _, db := range []*litestream.DB{db0, db1} {
+			wg.Add(1)
+			go func(d *litestream.DB) {
+				defer wg.Done()
+				errs <- store.RegisterDB(d)
+			}(db)
+		}
+		wg.Wait()
+		close(errs)
+
+		var succeeded, collided int
+		for err := range errs {
+			if err == nil {
+				succeeded++
+			} else if strings.Contains(err.Error(), "meta-path collision") {
+				collided++
+			} else {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		}
+		require.Equal(t, 1, succeeded)
+		require.Equal(t, 1, collided)
 		require.Len(t, store.DBs(), 1)
 	})
 }

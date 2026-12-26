@@ -212,10 +212,13 @@ func (s *Store) Open(ctx context.Context) error {
 		return err
 	}
 
-	for i, db := range s.dbs {
-		if err := checkMetaPathCollision(db, s.dbs[:i]); err != nil {
-			return err
+	seenMetaPaths := make(map[string]*DB, len(s.dbs))
+	for _, db := range s.dbs {
+		metaPath := normalizeMetaPath(db.MetaPath())
+		if other, ok := seenMetaPaths[metaPath]; ok {
+			return fmt.Errorf("meta-path collision: databases %q and %q would share meta-path %q, causing replication state corruption", other.Path(), db.Path(), metaPath)
 		}
+		seenMetaPaths[metaPath] = db
 	}
 
 	initGroup, initCtx := errgroup.WithContext(ctx)
@@ -353,19 +356,20 @@ func (s *Store) RegisterDB(db *DB) error {
 	s.regMu.Lock()
 	defer s.regMu.Unlock()
 
-	// First check: see if database already exists
+	// First check: see if database already exists or collides on meta-path.
+	metaPath := normalizeMetaPath(db.MetaPath())
 	s.mu.Lock()
 	for _, existing := range s.dbs {
 		if existing.Path() == db.Path() {
 			s.mu.Unlock()
 			return nil
 		}
+		if normalizeMetaPath(existing.MetaPath()) == metaPath {
+			s.mu.Unlock()
+			return fmt.Errorf("meta-path collision: databases %q and %q would share meta-path %q, causing replication state corruption", existing.Path(), db.Path(), metaPath)
+		}
 	}
-	err := checkMetaPathCollision(db, s.dbs)
 	s.mu.Unlock()
-	if err != nil {
-		return err
-	}
 
 	// Apply store-wide settings before opening the database.
 	db.SetLogger(s.Logger.With(LogKeyDB, filepath.Base(db.Path())))
@@ -397,14 +401,6 @@ func (s *Store) RegisterDB(db *DB) error {
 			return nil
 		}
 	}
-	if err := checkMetaPathCollision(db, s.dbs); err != nil {
-		s.mu.Unlock()
-		if closeErr := db.Close(context.Background()); closeErr != nil {
-			db.Logger.Error("close rejected db", "path", db.Path(), "error", closeErr)
-		}
-		return err
-	}
-
 	s.dbs = append(s.dbs, db)
 	s.mu.Unlock()
 
@@ -414,15 +410,11 @@ func (s *Store) RegisterDB(db *DB) error {
 	return nil
 }
 
-// checkMetaPathCollision returns an error if a database in others keeps its local
-// state in the same directory as db. Sharing it corrupts both backups.
-func checkMetaPathCollision(db *DB, others []*DB) error {
-	for _, other := range others {
-		if other.Path() != db.Path() && filepath.Clean(other.MetaPath()) == filepath.Clean(db.MetaPath()) {
-			return fmt.Errorf("meta-path collision: databases %s and %s would share meta-path %s, causing replication state corruption", other.Path(), db.Path(), db.MetaPath())
-		}
+func normalizeMetaPath(p string) string {
+	if abs, err := filepath.Abs(p); err == nil {
+		return abs
 	}
-	return nil
+	return filepath.Clean(p)
 }
 
 // UnregisterDB stops monitoring the database at the provided path and closes it.
