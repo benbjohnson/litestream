@@ -7933,6 +7933,12 @@ func TestDB_CloseUnderConcurrentWrites(t *testing.T) {
 	if err := db.Open(); err != nil {
 		t.Fatal(err)
 	}
+	// Establish the initial snapshot before starting the tight-loop writer so
+	// Close tests WAL-contention shutdown sync rather than racing the initial
+	// snapshot write barrier against an unthrottled writer.
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
 
 	writerCtx, stopWriter := context.WithCancel(ctx)
 	var written atomic.Int64
