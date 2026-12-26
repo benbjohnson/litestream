@@ -7998,3 +7998,307 @@ func TestDB_CloseUnderConcurrentWrites(t *testing.T) {
 		t.Fatalf("restored rows=%d, want >= %d", count, minExpected)
 	}
 }
+
+func skipIfWindowsSharingRefusedInternal(t *testing.T, err error) {
+	t.Helper()
+	if err == nil {
+		return
+	}
+	if runtime.GOOS == "windows" && (errors.Is(err, os.ErrPermission) || strings.Contains(strings.ToLower(err.Error()), "being used by another process")) {
+		t.Skipf("Windows refused live replacement of open database file: %v", err)
+	}
+	t.Fatal(err)
+}
+
+func TestDB_VerifyFileIdentity(t *testing.T) {
+	dir := t.TempDir()
+	path1 := filepath.Join(dir, "db1")
+	path2 := filepath.Join(dir, "db2")
+	if err := os.WriteFile(path1, []byte("one"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path2, []byte("two"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	f1, err := os.Open(path1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f1.Close()
+
+	db := NewDB(path1)
+	if err := db.verifyFileIdentity(f1); err != nil {
+		t.Fatalf("expected matching file identity to pass, got: %v", err)
+	}
+
+	// Nil handle must fail closed.
+	if err := db.verifyFileIdentity(nil); err == nil {
+		t.Fatal("expected error for nil file handle")
+	}
+
+	// Pointing db.path at a distinct file must report replacement.
+	dbOther := NewDB(path2)
+	if err := dbOther.verifyFileIdentity(f1); err == nil || !strings.Contains(err.Error(), "database file replaced") {
+		t.Fatalf("expected database file replaced error for distinct file, got: %v", err)
+	}
+
+	// Missing path must wrap os.ErrNotExist.
+	dbMissing := NewDB(filepath.Join(dir, "missing"))
+	if err := dbMissing.verifyFileIdentity(f1); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected os.ErrNotExist for missing path, got: %v", err)
+	}
+
+	// Closed handle must fail closed.
+	if err := f1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.verifyFileIdentity(f1); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("expected os.ErrClosed for closed handle, got: %v", err)
+	}
+}
+
+func TestDB_Sync_ReplacedMidSync(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "db")
+	replicaDir := t.TempDir()
+
+	db := NewDB(dbPath)
+	db.MonitorInterval = 0
+	db.ShutdownSyncTimeout = 0
+	db.Replica = NewReplica(db)
+	db.Replica.Client = &testReplicaClient{dir: replicaDir}
+	db.Replica.MonitorEnabled = false
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = db.Close(ctx)
+		}
+	}()
+
+	sqldb, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqldb.Close()
+	if _, err := sqldb.Exec(`PRAGMA journal_mode = wal; CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);`); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 50; i++ {
+		if _, err := sqldb.Exec(`INSERT INTO t (id, v) VALUES (?, ?)`, i, fmt.Sprintf("row-%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Replica.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	posBefore, err := db.Pos()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Prepare a replacement file on the same filesystem.
+	replacementPath := filepath.Join(dir, "replacement.db")
+	if err := os.WriteFile(replacementPath, []byte("replacement"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write new WAL frames so the next Sync enters staging.
+	if _, err := sqldb.Exec(`UPDATE t SET v = 'updated' WHERE id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	if err := sqldb.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Swap only the main file during staging (after entry checks and WAL open),
+	// keeping the WAL and its salts unchanged.
+	var swapped bool
+	var swapErr error
+	db.openLTXFile = func(name string, flag int, perm os.FileMode) (ltxStagingFile, error) {
+		f, err := defaultOpenLTXFile(name, flag, perm)
+		if err != nil {
+			return nil, err
+		}
+		if !swapped && isLTXStagingPath(name) {
+			swapped = true
+			swapErr = os.Rename(replacementPath, dbPath)
+		}
+		return f, nil
+	}
+
+	syncErr := db.Sync(ctx)
+	db.openLTXFile = defaultOpenLTXFile
+	if swapErr != nil {
+		skipIfWindowsSharingRefusedInternal(t, swapErr)
+	}
+	if !swapped {
+		t.Fatal("expected staging hook to run during Sync")
+	}
+	if syncErr == nil || !strings.Contains(syncErr.Error(), "database file replaced") {
+		t.Fatalf("expected database file replaced error from mid-sync replacement, got: %v", syncErr)
+	}
+
+	// Verify no L0 file or temp file was left behind and Pos did not advance.
+	posAfter, err := db.Pos()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if posAfter != posBefore {
+		t.Fatalf("db.Pos() advanced after mid-sync replacement: got %v, want %v", posAfter, posBefore)
+	}
+	nextTXID := posBefore.TXID + 1
+	if _, err := os.Stat(db.LTXPath(0, nextTXID, nextTXID)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected no published L0 file for txid %s, stat err=%v", nextTXID, err)
+	}
+	entries, err := os.ReadDir(db.LTXLevelDir(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".tmp") {
+			t.Fatalf("unexpected leftover temp staging file: %s", entry.Name())
+		}
+	}
+
+	closed = true
+	if err := db.Close(ctx); err == nil || !strings.Contains(err.Error(), "database file replaced") {
+		t.Fatalf("expected database file replaced error from Close, got: %v", err)
+	}
+
+	// Restore after shutdown with an independent client.
+	restoredPath := filepath.Join(t.TempDir(), "restored.db")
+	opt := NewRestoreOptions()
+	opt.OutputPath = restoredPath
+	r := NewReplicaWithClient(nil, &testReplicaClient{dir: replicaDir})
+	if err := r.Restore(ctx, opt); err != nil {
+		t.Fatalf("Restore after shutdown failed: %v", err)
+	}
+	restoredDB, err := sql.Open("sqlite", restoredPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restoredDB.Close()
+	var integrity string
+	if err := restoredDB.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil || integrity != "ok" {
+		t.Fatalf("integrity_check=(%q, %v), want (\"ok\", nil)", integrity, err)
+	}
+	var count int
+	if err := restoredDB.QueryRow(`SELECT COUNT(*) FROM t`).Scan(&count); err != nil || count != 50 {
+		t.Fatalf("restored row count=(%d, %v), want (50, nil)", count, err)
+	}
+}
+
+func TestDB_SnapshotReader_CloseRaceBeforeFinalVerify(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "db")
+	replicaDir := t.TempDir()
+
+	db := NewDB(dbPath)
+	db.MonitorInterval = 0
+	db.ShutdownSyncTimeout = 0
+	db.Replica = NewReplica(db)
+	db.Replica.Client = &testReplicaClient{dir: replicaDir}
+	db.Replica.MonitorEnabled = false
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = db.Close(ctx)
+		}
+	}()
+
+	sqldb, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqldb.Close()
+	if _, err := sqldb.Exec(`PRAGMA journal_mode = wal; CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); CREATE INDEX idx_v ON t(v);`); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 500; i++ {
+		if _, err := sqldb.Exec(`INSERT INTO t (id, v) VALUES (?, ?)`, i, fmt.Sprintf("race-value-%04d-%040d", i, i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Checkpoint(ctx, CheckpointModeTruncate); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Replica.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := sqldb.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	replacementPath := filepath.Join(dir, "replacement.db")
+	if err := os.WriteFile(replacementPath, []byte("replacement"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, r, err := db.SnapshotReader(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	// Read a small prefix so the snapshot producer is paused on pipe writes
+	// before final verification.
+	prefix := make([]byte, 4096)
+	if _, err := io.ReadFull(r, prefix); err != nil {
+		t.Fatalf("read snapshot prefix: %v", err)
+	}
+
+	// Replace only the main file, preserving WAL salts.
+	if err := os.Rename(replacementPath, dbPath); err != nil {
+		skipIfWindowsSharingRefusedInternal(t, err)
+	}
+
+	// Close the DB while the caller-owned SnapshotReader is still paused.
+	closed = true
+	if err := db.Close(ctx); err == nil || !strings.Contains(err.Error(), "database file replaced") {
+		t.Fatalf("expected database file replaced error from Close, got: %v", err)
+	}
+
+	// Resuming the reader must fail instead of reaching EOF cleanly.
+	if _, err := io.Copy(io.Discard, r); err == nil {
+		t.Fatal("expected SnapshotReader drain to fail after replacement and Close, got nil")
+	}
+	if err := r.Close(); err != nil {
+		t.Fatalf("close SnapshotReader: %v", err)
+	}
+
+	// Verify backup remains clean after shutdown.
+	restoredPath := filepath.Join(t.TempDir(), "restored.db")
+	opt := NewRestoreOptions()
+	opt.OutputPath = restoredPath
+	rep := NewReplicaWithClient(nil, &testReplicaClient{dir: replicaDir})
+	if err := rep.Restore(ctx, opt); err != nil {
+		t.Fatalf("Restore after shutdown failed: %v", err)
+	}
+	restoredDB, err := sql.Open("sqlite", restoredPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restoredDB.Close()
+	var integrity string
+	if err := restoredDB.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil || integrity != "ok" {
+		t.Fatalf("integrity_check=(%q, %v), want (\"ok\", nil)", integrity, err)
+	}
+}

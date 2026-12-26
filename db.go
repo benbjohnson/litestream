@@ -2521,15 +2521,17 @@ func (db *DB) applySyncResult(state *syncState, result syncResult) {
 	}
 }
 
-// verifyFileIdentity ensures the open database file descriptor still refers to
-// the same underlying file at db.path. Replacing the database file while
-// Litestream is running leaves db.f pointing at the old unlinked file while
-// WAL reads open db.WALPath(), which would otherwise publish mixed-state LTX.
-func (db *DB) verifyFileIdentity() error {
-	if db.f == nil {
-		return nil
+// verifyFileIdentity ensures f still refers to the same underlying file at
+// db.path. Replacing the database file while Litestream is running leaves db.f
+// pointing at the old unlinked file while WAL reads open db.WALPath(), which
+// would otherwise publish mixed-state LTX. Note that in-place overwrites
+// (truncate/copy without replacing the file) preserve file identity and remain
+// unsafe while Litestream is running.
+func (db *DB) verifyFileIdentity(f *os.File) error {
+	if f == nil {
+		return fmt.Errorf("database file handle unavailable for %q", db.path)
 	}
-	openInfo, err := db.f.Stat()
+	openInfo, err := f.Stat()
 	if err != nil {
 		return fmt.Errorf("stat open database file: %w", err)
 	}
@@ -2552,7 +2554,7 @@ func (db *DB) newSyncExecutor(ctx context.Context) (*syncExecutor, error) {
 	} else if db.db == nil {
 		return nil, nil
 	}
-	if err := db.verifyFileIdentity(); err != nil {
+	if err := db.verifyFileIdentity(db.f); err != nil {
 		return nil, err
 	}
 	if err := db.acquireReadLock(ctx); err != nil {
@@ -2681,7 +2683,7 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 		info.offset = WALHeaderSize
 		return nil
 	}
-	if err := db.verifyFileIdentity(); err != nil {
+	if err := db.verifyFileIdentity(db.f); err != nil {
 		return result, err
 	}
 
@@ -2857,7 +2859,7 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 				s.snapshotting = true
 				s.reason = info.reason
 			})
-		if err := db.writeLTXFromDB(ctx, pageEncoder, walFile, commit, pageMap); err != nil {
+		if err := db.writeLTXFromDB(ctx, pageEncoder, db.f, walFile, commit, pageMap); err != nil {
 			if isDiskFullError(err) {
 				return result, NewLTXError("stage-write", tmpFilename, 0, uint64(txID), uint64(txID), fmt.Errorf("%w: %w", ErrDiskFull, err))
 			}
@@ -2898,7 +2900,7 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 	if binary.BigEndian.Uint32(hdr[16:]) != rd.salt1 || binary.BigEndian.Uint32(hdr[20:]) != rd.salt2 {
 		return result, errors.New("wal changed while copying pages")
 	}
-	if err := db.verifyFileIdentity(); err != nil {
+	if err := db.verifyFileIdentity(db.f); err != nil {
 		return result, err
 	}
 
@@ -2992,7 +2994,7 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 	return result, nil
 }
 
-func (db *DB) writeLTXFromDB(ctx context.Context, enc ltxPageEncoder, walFile *os.File, commit uint32, pageMap map[uint32]int64) error {
+func (db *DB) writeLTXFromDB(ctx context.Context, enc ltxPageEncoder, dbFile, walFile *os.File, commit uint32, pageMap map[uint32]int64) error {
 	lockPgno := ltx.LockPgno(uint32(db.pageSize))
 	data := make([]byte, db.pageSize)
 
@@ -3028,7 +3030,7 @@ func (db *DB) writeLTXFromDB(ctx context.Context, enc ltxPageEncoder, walFile *o
 		db.Logger.Log(ctx, internal.LevelTrace, "encode page from database", "offset", offset, "pgno", pgno)
 
 		// Otherwise read directly from the database file.
-		if _, err := db.f.ReadAt(data, offset); err != nil {
+		if _, err := dbFile.ReadAt(data, offset); err != nil {
 			return fmt.Errorf("read database page %d: %w", pgno, err)
 		}
 		if err := enc.EncodePage(ltx.PageHeader{Pgno: pgno}, data); err != nil {
@@ -3413,6 +3415,7 @@ type snapshotReadPosition struct {
 	walEndOffset int64
 	salt1        uint32
 	salt2        uint32
+	f            *os.File
 	db           *DB
 	closeOnce    sync.Once
 }
@@ -3486,7 +3489,8 @@ func (db *DB) snapshotPosition(ctx context.Context) (*snapshotReadPosition, erro
 	if db.rtx == nil {
 		return nil, &DBNotReadyError{Reason: "snapshot requires a protecting read transaction"}
 	}
-	if err := db.verifyFileIdentity(); err != nil {
+	f := db.f
+	if err := db.verifyFileIdentity(f); err != nil {
 		return nil, err
 	}
 
@@ -3528,6 +3532,7 @@ func (db *DB) snapshotPosition(ctx context.Context) (*snapshotReadPosition, erro
 		walEndOffset: walEndOffset,
 		salt1:        verified.salt1,
 		salt2:        verified.salt2,
+		f:            f,
 		db:           db,
 	}, nil
 }
@@ -3574,7 +3579,7 @@ func (db *DB) snapshotReader(ctx context.Context, pos *snapshotReadPosition) (io
 
 	// TODO(ltx): Read database size from database header.
 
-	fi, err := db.f.Stat()
+	fi, err := pos.f.Stat()
 	if err != nil {
 		return nil, err
 	}
@@ -3672,7 +3677,7 @@ func (db *DB) snapshotReader(ctx context.Context, pos *snapshotReadPosition) (io
 			return
 		}
 
-		if err := db.writeLTXFromDB(ctx, enc, walFile, commit, pageMap); err != nil {
+		if err := db.writeLTXFromDB(ctx, enc, pos.f, walFile, commit, pageMap); err != nil {
 			snapshotErr = fmt.Errorf("write snapshot ltx: %w", err)
 			return
 		}
@@ -3685,7 +3690,7 @@ func (db *DB) snapshotReader(ctx context.Context, pos *snapshotReadPosition) (io
 			snapshotErr = errors.New("wal changed during snapshot page copy")
 			return
 		}
-		if err := db.verifyFileIdentity(); err != nil {
+		if err := db.verifyFileIdentity(pos.f); err != nil {
 			snapshotErr = err
 			return
 		}
