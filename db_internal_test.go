@@ -7577,7 +7577,7 @@ func TestDB_SnapshotReaderSpillCleanupError(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	db.chkMu.RLock()
-	r, err := db.snapshotReader(ctx, &snapshotReadPosition{db: db, pageSize: 512, walEndOffset: WALHeaderSize, pos: ltx.Pos{TXID: 1}})
+	r, err := db.snapshotReader(ctx, &snapshotReadPosition{db: db, f: f, pageSize: 512, walEndOffset: WALHeaderSize, pos: ltx.Pos{TXID: 1}})
 	if err != nil {
 		t.Fatal(err)
 	}
