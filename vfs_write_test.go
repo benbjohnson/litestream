@@ -679,12 +679,15 @@ func TestVFSFile_TransactionTracking(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Sync should be skipped during transaction
+	// Sync should be skipped during transaction; uncommitted pages stay in txnDirty.
 	if err := f.Sync(0); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.dirty) == 0 {
-		t.Error("expected dirty pages to remain during transaction")
+	if len(f.txnDirty) == 0 {
+		t.Error("expected transaction dirty pages to remain during transaction")
+	}
+	if len(f.dirty) != 0 {
+		t.Error("expected committed dirty map to remain empty until unlock")
 	}
 
 	// Release lock (end transaction)
@@ -694,6 +697,9 @@ func TestVFSFile_TransactionTracking(t *testing.T) {
 
 	if f.inTransaction {
 		t.Error("expected inTransaction to be false after unlock")
+	}
+	if len(f.dirty) == 0 {
+		t.Error("expected dirty pages to be promoted on unlock")
 	}
 
 	// Now sync should work

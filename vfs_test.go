@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -5184,6 +5185,9 @@ func TestVFSFile_WritableQueuedL1RepointBeforeTruncate(t *testing.T) {
 				}
 			}
 
+			if err := f.Unlock(sqlite3vfs.LockShared); err != nil {
+				t.Fatalf("unlock shared: %v", err)
+			}
 			if err := f.Unlock(sqlite3vfs.LockNone); err != nil {
 				t.Fatalf("unlock: %v", err)
 			}
@@ -5861,6 +5865,9 @@ func TestVFSFile_HydrationContinuityGapDisablesAndDiscards(t *testing.T) {
 	if _, err := b.WriteAt(bytes.Repeat([]byte{'b'}, 4096), 4096); err != nil {
 		t.Fatal(err)
 	}
+	if err := b.Unlock(sqlite3vfs.LockShared); err != nil {
+		t.Fatal(err)
+	}
 	if err := b.Unlock(sqlite3vfs.LockNone); err != nil {
 		t.Fatal(err)
 	}
@@ -5896,6 +5903,9 @@ func TestVFSFile_HydrationContinuityGapDisablesAndDiscards(t *testing.T) {
 	}
 	page1[128] = 'c'
 	if _, err := b.WriteAt(page1, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Unlock(sqlite3vfs.LockShared); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.Unlock(sqlite3vfs.LockNone); err != nil {
@@ -6134,4 +6144,781 @@ func BenchmarkCompactPageData(b *testing.B) {
 			_ = compactPageData(page)
 		}
 	})
+}
+
+type writeFaultTestVFS struct {
+	*VFS
+	mu         sync.Mutex
+	file       *VFSFile
+	afterWrite func(f *VFSFile)
+	writeErrs  atomic.Int32
+}
+
+func (v *writeFaultTestVFS) Open(name string, flags sqlite3vfs.OpenFlag) (sqlite3vfs.File, sqlite3vfs.OpenFlag, error) {
+	return v.OpenURI(name, nil, flags)
+}
+
+func (v *writeFaultTestVFS) OpenURI(name string, params map[string]string, flags sqlite3vfs.OpenFlag) (sqlite3vfs.File, sqlite3vfs.OpenFlag, error) {
+	f, outFlags, err := v.VFS.OpenURI(name, params, flags)
+	if err != nil {
+		return nil, outFlags, err
+	}
+	if mainFile, ok := f.(*VFSFile); ok {
+		v.mu.Lock()
+		v.file = mainFile
+		v.mu.Unlock()
+		return &writeFaultTestFile{VFSFile: mainFile, parent: v}, outFlags, nil
+	}
+	return f, outFlags, nil
+}
+
+type writeFaultTestFile struct {
+	*VFSFile
+	parent *writeFaultTestVFS
+}
+
+func (f *writeFaultTestFile) WriteAt(b []byte, off int64) (int, error) {
+	n, err := f.VFSFile.WriteAt(b, off)
+	if err != nil {
+		f.parent.writeErrs.Add(1)
+		return n, err
+	}
+	f.parent.mu.Lock()
+	hook := f.parent.afterWrite
+	f.parent.mu.Unlock()
+	if hook != nil {
+		hook(f.VFSFile)
+	}
+	return n, nil
+}
+
+func seedMultiTableReplica(t *testing.T, client *writeTestReplicaClient) int {
+	t.Helper()
+
+	vfs := NewVFS(client, slog.Default())
+	vfs.WriteEnabled = true
+	vfs.WriteSyncInterval = time.Hour
+	vfs.PollInterval = time.Hour
+	vfsName := fmt.Sprintf("seed-multi-table-%d", time.Now().UnixNano())
+	if err := sqlite3vfs.RegisterVFS(vfsName, vfs); err != nil {
+		t.Fatalf("register seed vfs: %v", err)
+	}
+
+	db, err := sql.Open("sqlite3", "file:seed.db?vfs="+vfsName)
+	if err != nil {
+		t.Fatalf("open seed db: %v", err)
+	}
+	db.SetMaxOpenConns(1)
+
+	if _, err := db.Exec(`
+		CREATE TABLE t1 (id INTEGER PRIMARY KEY, body TEXT);
+		CREATE TABLE t2 (id INTEGER PRIMARY KEY, body TEXT);
+		INSERT INTO t1 VALUES (1, '` + strings.Repeat("a", 3000) + `');
+		INSERT INTO t2 VALUES (1, '` + strings.Repeat("b", 3000) + `');
+	`); err != nil {
+		_ = db.Close()
+		t.Fatalf("seed tables: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close seed db: %v", err)
+	}
+
+	client.mu.Lock()
+	n := len(client.ltxFiles[0])
+	client.mu.Unlock()
+	if n == 0 {
+		t.Fatal("expected seed database to sync at least one LTX file")
+	}
+	return n
+}
+
+func openReplicaReaderDB(t *testing.T, client ReplicaClient, tag string) *sql.DB {
+	t.Helper()
+
+	vfs := NewVFS(client, slog.Default())
+	vfs.PollInterval = time.Hour
+	vfsName := fmt.Sprintf("%s-%d", tag, time.Now().UnixNano())
+	if err := sqlite3vfs.RegisterVFS(vfsName, vfs); err != nil {
+		t.Fatalf("register reader vfs: %v", err)
+	}
+	db, err := sql.Open("sqlite3", "file:replica.db?vfs="+vfsName+"&mode=ro")
+	if err != nil {
+		t.Fatalf("open reader db: %v", err)
+	}
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+func makeBufferReadOnly(t *testing.T, f *VFSFile) {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.bufferFile.Close(); err != nil {
+		t.Fatalf("close rw buffer file: %v", err)
+	}
+	ro, err := os.Open(f.bufferPath)
+	if err != nil {
+		t.Fatalf("reopen buffer file read-only: %v", err)
+	}
+	f.bufferFile = ro
+}
+
+func makeBufferReadWrite(t *testing.T, f *VFSFile) {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.bufferFile.Close(); err != nil {
+		t.Fatalf("close ro buffer file: %v", err)
+	}
+	rw, err := os.OpenFile(f.bufferPath, os.O_RDWR, 0644)
+	if err != nil {
+		t.Fatalf("reopen buffer file read-write: %v", err)
+	}
+	f.bufferFile = rw
+}
+
+func TestVFSFile_FailedTransactionAndRollbackNotPublished(t *testing.T) {
+	client := newWriteTestReplicaClient()
+	baselineLTX := seedMultiTableReplica(t, client)
+
+	base := NewVFS(client, slog.Default())
+	base.WriteEnabled = true
+	base.WriteSyncInterval = time.Hour
+	base.HydrationEnabled = true
+	base.PollInterval = time.Hour
+
+	vfs := &writeFaultTestVFS{VFS: base}
+	vfsName := fmt.Sprintf("failed-txn-rollback-%d", time.Now().UnixNano())
+	if err := sqlite3vfs.RegisterVFS(vfsName, vfs); err != nil {
+		t.Fatalf("register vfs: %v", err)
+	}
+
+	db, err := sql.Open("sqlite3", "file:test.db?vfs="+vfsName)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	db.SetMaxOpenConns(1)
+
+	// Trigger file open and wait for hydration.
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM t1").Scan(&count); err != nil {
+		t.Fatalf("initial query: %v", err)
+	}
+	waitForHydration(t, vfs.file)
+
+	// Arm fault injection: after 2 successful WriteAt calls during COMMIT,
+	// swap the write buffer to read-only so both subsequent commit writes and
+	// SQLite's rollback playback writes fail.
+	var writes atomic.Int32
+	vfs.mu.Lock()
+	vfs.afterWrite = func(f *VFSFile) {
+		if writes.Add(1) == 2 {
+			makeBufferReadOnly(t, f)
+		}
+	}
+	vfs.mu.Unlock()
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO t1 VALUES (2, ?)`, strings.Repeat("x", 3000)); err != nil {
+		t.Fatalf("insert t1: %v", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO t2 VALUES (2, ?)`, strings.Repeat("y", 3000)); err != nil {
+		t.Fatalf("insert t2: %v", err)
+	}
+	if err := tx.Commit(); err == nil {
+		t.Fatal("expected multi-table commit to fail after buffer write fault")
+	}
+	if got := vfs.writeErrs.Load(); got < 2 {
+		t.Fatalf("expected both commit and rollback playback writes to fail, got %d write errors", got)
+	}
+
+	// Restore writable buffer handle so Sync(0) exercises the LTX count check rather than failing on a read-only buffer.
+	vfs.mu.Lock()
+	vfs.afterWrite = nil
+	vfs.mu.Unlock()
+	makeBufferReadWrite(t, vfs.file)
+
+	// Periodic sync must not publish partial dirty pages.
+	if err := vfs.file.Sync(0); err != nil {
+		t.Fatalf("periodic sync after failed txn: %v", err)
+	}
+	client.mu.Lock()
+	afterSyncLTX := len(client.ltxFiles[0])
+	client.mu.Unlock()
+	if afterSyncLTX != baselineLTX {
+		t.Fatalf("periodic sync published partial transaction: LTX count = %d, want %d", afterSyncLTX, baselineLTX)
+	}
+
+	// Close() must not publish partial dirty pages either.
+	if err := db.Close(); err != nil {
+		t.Fatalf("close db: %v", err)
+	}
+	client.mu.Lock()
+	afterCloseLTX := len(client.ltxFiles[0])
+	client.mu.Unlock()
+	if afterCloseLTX != baselineLTX {
+		t.Fatalf("Close() published partial transaction: LTX count = %d, want %d", afterCloseLTX, baselineLTX)
+	}
+
+	// Verify replica integrity and contents from a fresh reader.
+	reader := openReplicaReaderDB(t, client, "verify-no-partial")
+	var integrity string
+	if err := reader.QueryRow("PRAGMA integrity_check").Scan(&integrity); err != nil {
+		t.Fatalf("integrity_check: %v", err)
+	}
+	if integrity != "ok" {
+		t.Fatalf("integrity_check = %q, want ok", integrity)
+	}
+	for _, table := range []string{"t1", "t2"} {
+		var n int
+		if err := reader.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&n); err != nil {
+			t.Fatalf("count %s: %v", table, err)
+		}
+		if n != 1 {
+			t.Fatalf("table %s row count = %d, want 1", table, n)
+		}
+	}
+}
+
+func TestVFSFile_FailedTransactionPreservesCommittedUnsyncedTransaction(t *testing.T) {
+	client := newWriteTestReplicaClient()
+	baselineLTX := seedMultiTableReplica(t, client)
+
+	base := NewVFS(client, slog.Default())
+	base.WriteEnabled = true
+	base.WriteSyncInterval = time.Hour
+	base.HydrationEnabled = true
+	base.PollInterval = time.Hour
+
+	vfs := &writeFaultTestVFS{VFS: base}
+	vfsName := fmt.Sprintf("preserve-committed-txn-%d", time.Now().UnixNano())
+	if err := sqlite3vfs.RegisterVFS(vfsName, vfs); err != nil {
+		t.Fatalf("register vfs: %v", err)
+	}
+
+	db, err := sql.Open("sqlite3", "file:test.db?vfs="+vfsName)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	db.SetMaxOpenConns(1)
+
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM t1").Scan(&count); err != nil {
+		t.Fatalf("initial query: %v", err)
+	}
+	waitForHydration(t, vfs.file)
+
+	// Transaction 1: commit cleanly across both tables while WriteSyncInterval
+	// keeps the committed dirty pages unsynced in f.dirty.
+	tx1, err := db.Begin()
+	if err != nil {
+		t.Fatalf("begin tx1: %v", err)
+	}
+	if _, err := tx1.Exec(`INSERT INTO t1 VALUES (101, ?)`, strings.Repeat("c", 3000)); err != nil {
+		t.Fatalf("tx1 insert t1: %v", err)
+	}
+	if _, err := tx1.Exec(`INSERT INTO t2 VALUES (101, ?)`, strings.Repeat("d", 3000)); err != nil {
+		t.Fatalf("tx1 insert t2: %v", err)
+	}
+	if err := tx1.Commit(); err != nil {
+		t.Fatalf("tx1 commit: %v", err)
+	}
+
+	client.mu.Lock()
+	afterTx1LTX := len(client.ltxFiles[0])
+	client.mu.Unlock()
+	if afterTx1LTX != baselineLTX {
+		t.Fatalf("expected tx1 to remain unsynced before close: LTX count = %d, want %d", afterTx1LTX, baselineLTX)
+	}
+
+	// Transaction 2: fail mid-commit after dirtying 2 pages (including page 1,
+	// which tx1 also dirtied) and fail rollback playback as well.
+	var writes atomic.Int32
+	vfs.mu.Lock()
+	vfs.afterWrite = func(f *VFSFile) {
+		if writes.Add(1) == 2 {
+			makeBufferReadOnly(t, f)
+		}
+	}
+	vfs.mu.Unlock()
+
+	tx2, err := db.Begin()
+	if err != nil {
+		t.Fatalf("begin tx2: %v", err)
+	}
+	if _, err := tx2.Exec(`INSERT INTO t1 VALUES (202, ?)`, strings.Repeat("e", 3000)); err != nil {
+		t.Fatalf("tx2 insert t1: %v", err)
+	}
+	if _, err := tx2.Exec(`INSERT INTO t2 VALUES (202, ?)`, strings.Repeat("f", 3000)); err != nil {
+		t.Fatalf("tx2 insert t2: %v", err)
+	}
+	if err := tx2.Commit(); err == nil {
+		t.Fatal("expected tx2 commit to fail after buffer write fault")
+	}
+	if got := vfs.writeErrs.Load(); got < 2 {
+		t.Fatalf("expected both tx2 commit and rollback writes to fail, got %d write errors", got)
+	}
+
+	// Restore writable buffer handle so Close() can cleanly sync tx1 and clear buffer.
+	vfs.mu.Lock()
+	vfs.afterWrite = nil
+	vfs.mu.Unlock()
+	makeBufferReadWrite(t, vfs.file)
+
+	if err := db.Close(); err != nil {
+		t.Fatalf("close db: %v", err)
+	}
+
+	client.mu.Lock()
+	afterCloseLTX := len(client.ltxFiles[0])
+	client.mu.Unlock()
+	if afterCloseLTX != baselineLTX+1 {
+		t.Fatalf("expected Close() to publish tx1 cleanly: LTX count = %d, want %d", afterCloseLTX, baselineLTX+1)
+	}
+
+	// Verify replica has tx1 intact and none of tx2.
+	reader := openReplicaReaderDB(t, client, "verify-tx1-preserved")
+	var integrity string
+	if err := reader.QueryRow("PRAGMA integrity_check").Scan(&integrity); err != nil {
+		t.Fatalf("integrity_check: %v", err)
+	}
+	if integrity != "ok" {
+		t.Fatalf("integrity_check = %q, want ok", integrity)
+	}
+
+	for _, table := range []string{"t1", "t2"} {
+		rows, err := reader.Query("SELECT id FROM " + table + " ORDER BY id")
+		if err != nil {
+			t.Fatalf("query %s: %v", table, err)
+		}
+		var ids []int
+		for rows.Next() {
+			var id int
+			if err := rows.Scan(&id); err != nil {
+				t.Fatalf("scan %s: %v", table, err)
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("rows %s: %v", table, err)
+		}
+		rows.Close()
+
+		want := []int{1, 101}
+		if !slices.Equal(ids, want) {
+			t.Fatalf("table %s ids = %v, want %v", table, ids, want)
+		}
+	}
+}
+
+type journalFaultTestVFS struct {
+	*VFS
+	mainWrites        atomic.Int32
+	mainWriteErrs     atomic.Int32
+	journalFaultArmed atomic.Bool
+	journalFaulted    atomic.Bool
+}
+
+func (v *journalFaultTestVFS) Open(name string, flags sqlite3vfs.OpenFlag) (sqlite3vfs.File, sqlite3vfs.OpenFlag, error) {
+	return v.OpenURI(name, nil, flags)
+}
+
+func (v *journalFaultTestVFS) OpenURI(name string, params map[string]string, flags sqlite3vfs.OpenFlag) (sqlite3vfs.File, sqlite3vfs.OpenFlag, error) {
+	f, outFlags, err := v.VFS.OpenURI(name, params, flags)
+	if err != nil {
+		return nil, outFlags, err
+	}
+	if mainFile, ok := f.(*VFSFile); ok {
+		return &journalFaultMainFile{VFSFile: mainFile, parent: v}, outFlags, nil
+	}
+	if flags&sqlite3vfs.OpenMainJournal != 0 {
+		return &journalFaultFile{File: f, parent: v}, outFlags, nil
+	}
+	return f, outFlags, nil
+}
+
+type journalFaultMainFile struct {
+	*VFSFile
+	parent *journalFaultTestVFS
+}
+
+func (f *journalFaultMainFile) WriteAt(b []byte, off int64) (int, error) {
+	n, err := f.VFSFile.WriteAt(b, off)
+	if err != nil {
+		f.parent.mainWriteErrs.Add(1)
+		return n, err
+	}
+	f.parent.mainWrites.Add(1)
+	return n, nil
+}
+
+type journalFaultFile struct {
+	sqlite3vfs.File
+	parent *journalFaultTestVFS
+}
+
+func (f *journalFaultFile) Sync(flag sqlite3vfs.SyncType) error {
+	// Fail syncJournal after at least one main-DB cache-spill write has succeeded.
+	// This puts SQLite's pager into PAGER_ERROR so it skips rollback playback and
+	// unlocks directly to LockNone.
+	if f.parent.journalFaultArmed.Load() && f.parent.mainWrites.Load() > 0 && f.parent.journalFaulted.CompareAndSwap(false, true) {
+		return sqlite3vfs.IOError
+	}
+	return f.File.Sync(flag)
+}
+
+func TestVFSFile_CacheSpillJournalFaultNotPublished(t *testing.T) {
+	client := newWriteTestReplicaClient()
+
+	base := NewVFS(client, slog.Default())
+	base.WriteEnabled = true
+	base.WriteSyncInterval = time.Hour
+	base.PollInterval = time.Hour
+
+	vfs := &journalFaultTestVFS{VFS: base}
+	vfsName := fmt.Sprintf("journal-fault-%d", time.Now().UnixNano())
+	if err := sqlite3vfs.RegisterVFS(vfsName, vfs); err != nil {
+		t.Fatalf("register vfs: %v", err)
+	}
+
+	db, err := sql.Open("sqlite3", "file:spill.db?vfs="+vfsName)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	db.SetMaxOpenConns(1)
+
+	if _, err := db.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, pad TEXT)`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("begin seed: %v", err)
+	}
+	pad := strings.Repeat("p", 300)
+	for i := 1; i <= 400; i++ {
+		if _, err := tx.Exec(`INSERT INTO t VALUES (?, 0, ?)`, i, pad); err != nil {
+			t.Fatalf("insert %d: %v", i, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit seed: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close seed db: %v", err)
+	}
+
+	client.mu.Lock()
+	baselineLTX := len(client.ltxFiles[0])
+	client.mu.Unlock()
+
+	// Reopen with a tiny SQLite page cache so UPDATE spills pages to the main DB
+	// before a subsequent journal write fails.
+	base2 := NewVFS(client, slog.Default())
+	base2.WriteEnabled = true
+	base2.WriteSyncInterval = time.Hour
+	base2.PollInterval = time.Hour
+
+	vfs2 := &journalFaultTestVFS{VFS: base2}
+	vfsName2 := fmt.Sprintf("journal-fault-run-%d", time.Now().UnixNano())
+	if err := sqlite3vfs.RegisterVFS(vfsName2, vfs2); err != nil {
+		t.Fatalf("register vfs2: %v", err)
+	}
+
+	db2, err := sql.Open("sqlite3", "file:spill.db?vfs="+vfsName2)
+	if err != nil {
+		t.Fatalf("open db2: %v", err)
+	}
+	db2.SetMaxOpenConns(1)
+
+	if _, err := db2.Exec(`PRAGMA cache_size=5`); err != nil {
+		t.Fatalf("set cache_size: %v", err)
+	}
+
+	vfs2.journalFaultArmed.Store(true)
+	if _, err := db2.Exec(`UPDATE t SET v = 1`); err == nil {
+		t.Fatal("expected UPDATE to fail after journal write fault")
+	}
+	if !vfs2.journalFaulted.Load() {
+		t.Fatal("expected journal write fault to trigger after main-DB spill writes")
+	}
+	if got := vfs2.mainWrites.Load(); got == 0 {
+		t.Fatal("expected cache spill to write pages to main DB before journal fault")
+	}
+	if got := vfs2.mainWriteErrs.Load(); got != 0 {
+		t.Fatalf("expected 0 main-DB write errors, got %d", got)
+	}
+
+	if err := db2.Close(); err != nil {
+		t.Fatalf("close db2: %v", err)
+	}
+
+	client.mu.Lock()
+	afterCloseLTX := len(client.ltxFiles[0])
+	client.mu.Unlock()
+	if afterCloseLTX != baselineLTX {
+		t.Fatalf("Close() published torn transaction after journal fault: LTX count = %d, want %d", afterCloseLTX, baselineLTX)
+	}
+
+	reader := openReplicaReaderDB(t, client, "verify-journal-fault")
+	var updated int
+	if err := reader.QueryRow(`SELECT COUNT(*) FROM t WHERE v != 0`).Scan(&updated); err != nil {
+		t.Fatalf("count updated rows: %v", err)
+	}
+	if updated != 0 {
+		t.Fatalf("replica has %d torn updated rows, want 0", updated)
+	}
+}
+
+func TestVFSFile_WritableRejectsExclusiveLockingMode(t *testing.T) {
+	client := newWriteTestReplicaClient()
+	seedMultiTableReplica(t, client)
+
+	vfs := NewVFS(client, slog.Default())
+	vfs.WriteEnabled = true
+	vfs.WriteSyncInterval = time.Hour
+	vfs.PollInterval = time.Hour
+	vfsName := fmt.Sprintf("reject-exclusive-%d", time.Now().UnixNano())
+	if err := sqlite3vfs.RegisterVFS(vfsName, vfs); err != nil {
+		t.Fatalf("register vfs: %v", err)
+	}
+
+	db, err := sql.Open("sqlite3", "file:excl.db?vfs="+vfsName)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+
+	if _, err := db.Exec(`PRAGMA locking_mode = EXCLUSIVE`); err == nil {
+		t.Fatal("expected PRAGMA locking_mode=EXCLUSIVE to fail on writable VFS")
+	}
+
+	var mode string
+	if err := db.QueryRow(`PRAGMA locking_mode`).Scan(&mode); err != nil {
+		t.Fatalf("query locking_mode: %v", err)
+	}
+	if mode != "normal" {
+		t.Fatalf("locking_mode = %q, want normal", mode)
+	}
+
+	// Normal writes must continue to work.
+	if _, err := db.Exec(`INSERT INTO t1 VALUES (2, 'ok')`); err != nil {
+		t.Fatalf("insert after rejected pragma: %v", err)
+	}
+}
+
+func TestVFSFile_WriteBufferBoundedAcrossCommitsAndDiscards(t *testing.T) {
+	client := newWriteTestReplicaClient()
+	const pageSize = 4096
+	createTestLTXFile(t, client, 1, pageSize, 4, map[uint32][]byte{
+		1: bytes.Repeat([]byte{'a'}, pageSize),
+		2: bytes.Repeat([]byte{'a'}, pageSize),
+		3: bytes.Repeat([]byte{'a'}, pageSize),
+		4: bytes.Repeat([]byte{'a'}, pageSize),
+	})
+
+	f := setupWriteableVFSFile(t, client)
+	f.syncInterval = time.Hour
+	if err := f.Open(); err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer f.Close()
+
+	// 50 repeated commits updating the same 2 pages without syncing.
+	for i := range 50 {
+		for _, lock := range []sqlite3vfs.LockType{sqlite3vfs.LockShared, sqlite3vfs.LockReserved, sqlite3vfs.LockExclusive} {
+			if err := f.Lock(lock); err != nil {
+				t.Fatalf("commit %d lock %v: %v", i, lock, err)
+			}
+		}
+		if _, err := f.WriteAt(bytes.Repeat([]byte{byte(i)}, pageSize), 0); err != nil {
+			t.Fatalf("commit %d write page 1: %v", i, err)
+		}
+		if _, err := f.WriteAt(bytes.Repeat([]byte{byte(i + 1)}, pageSize), pageSize); err != nil {
+			t.Fatalf("commit %d write page 2: %v", i, err)
+		}
+		if err := f.Unlock(sqlite3vfs.LockShared); err != nil {
+			t.Fatalf("commit %d unlock shared: %v", i, err)
+		}
+		if err := f.Unlock(sqlite3vfs.LockNone); err != nil {
+			t.Fatalf("commit %d unlock none: %v", i, err)
+		}
+	}
+
+	// 50 repeated discarded transactions (direct Unlock(LockNone)).
+	for i := range 50 {
+		for _, lock := range []sqlite3vfs.LockType{sqlite3vfs.LockShared, sqlite3vfs.LockReserved, sqlite3vfs.LockExclusive} {
+			if err := f.Lock(lock); err != nil {
+				t.Fatalf("discard %d lock %v: %v", i, lock, err)
+			}
+		}
+		if _, err := f.WriteAt(bytes.Repeat([]byte{'x'}, pageSize), 0); err != nil {
+			t.Fatalf("discard %d write page 1: %v", i, err)
+		}
+		if _, err := f.WriteAt(bytes.Repeat([]byte{'y'}, pageSize), 2*pageSize); err != nil {
+			t.Fatalf("discard %d write page 3: %v", i, err)
+		}
+		if err := f.Unlock(sqlite3vfs.LockNone); err != nil {
+			t.Fatalf("discard %d unlock none: %v", i, err)
+		}
+	}
+
+	f.mu.Lock()
+	gotNextOff := f.bufferNextOff
+	dirtyCount := len(f.dirty)
+	f.mu.Unlock()
+
+	if dirtyCount != 2 {
+		t.Fatalf("len(f.dirty) = %d, want 2", dirtyCount)
+	}
+	// Bounded by at most 2 * distinct dirty pages (ping-pong between committed and staging slots).
+	const maxExpectedOff = 4 * pageSize
+	if gotNextOff > maxExpectedOff {
+		t.Fatalf("bufferNextOff = %d, want <= %d", gotNextOff, maxExpectedOff)
+	}
+
+	// Verify committed pages still have the last committed content (49, 50), not discarded ('x', 'y').
+	buf := make([]byte, pageSize)
+	if _, err := f.ReadAt(buf, pageSize); err != nil {
+		t.Fatalf("read page 2: %v", err)
+	}
+	if buf[0] != 50 {
+		t.Fatalf("page 2 byte 0 = %d, want 50", buf[0])
+	}
+}
+
+func TestVFSFile_StagedTruncateRollbackAndReadFileSize(t *testing.T) {
+	client := newWriteTestReplicaClient()
+	const pageSize = 4096
+	createTestLTXFile(t, client, 1, pageSize, 4, map[uint32][]byte{
+		1: bytes.Repeat([]byte{'a'}, pageSize),
+		2: bytes.Repeat([]byte{'b'}, pageSize),
+		3: bytes.Repeat([]byte{'c'}, pageSize),
+		4: bytes.Repeat([]byte{'d'}, pageSize),
+	})
+
+	f := setupWriteableVFSFile(t, client)
+	f.syncInterval = time.Hour
+	if err := f.Open(); err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer f.Close()
+
+	// Warm cache for all 4 pages.
+	buf := make([]byte, pageSize)
+	for pgno := uint32(1); pgno <= 4; pgno++ {
+		if _, err := f.ReadAt(buf, int64(pgno-1)*pageSize); err != nil {
+			t.Fatalf("warm page %d: %v", pgno, err)
+		}
+	}
+
+	// 1. Staged truncate + read past txnMinCommit + grow + discard via LockNone.
+	for _, lock := range []sqlite3vfs.LockType{sqlite3vfs.LockShared, sqlite3vfs.LockReserved, sqlite3vfs.LockExclusive} {
+		if err := f.Lock(lock); err != nil {
+			t.Fatalf("lock %v: %v", lock, err)
+		}
+	}
+	if err := f.Truncate(2 * pageSize); err != nil {
+		t.Fatalf("staged truncate: %v", err)
+	}
+	if size, err := f.FileSize(); err != nil || size != 2*pageSize {
+		t.Fatalf("FileSize after staged truncate = %d, %v; want %d", size, err, 2*pageSize)
+	}
+	// Reading page 3 (> txnMinCommit) must return zeros, not cached 'c'.
+	if _, err := f.ReadAt(buf, 2*pageSize); err != nil {
+		t.Fatalf("read truncated page 3: %v", err)
+	}
+	if !bytes.Equal(buf, make([]byte, pageSize)) {
+		t.Fatal("expected zeros when reading past staged truncate")
+	}
+	// Grow back to page 4 with a partial write; untouched bytes must stay zero, not old 'd'.
+	if _, err := f.WriteAt([]byte{'R'}, 3*pageSize); err != nil {
+		t.Fatalf("regrow page 4: %v", err)
+	}
+	if size, err := f.FileSize(); err != nil || size != 4*pageSize {
+		t.Fatalf("FileSize after regrow = %d, %v; want %d", size, err, 4*pageSize)
+	}
+	if _, err := f.ReadAt(buf, 3*pageSize); err != nil {
+		t.Fatalf("read regrown page 4: %v", err)
+	}
+	if buf[0] != 'R' || buf[1] != 0 {
+		t.Fatalf("regrown page 4 = [%q, %d], want ['R', 0]", buf[0], buf[1])
+	}
+
+	// Discard transaction (direct Unlock to LockNone).
+	if err := f.Unlock(sqlite3vfs.LockNone); err != nil {
+		t.Fatalf("discard unlock: %v", err)
+	}
+
+	// Committed state (4 pages, page 3 = 'c', page 4 = 'd') must be untouched.
+	if size, err := f.FileSize(); err != nil || size != 4*pageSize {
+		t.Fatalf("FileSize after discard = %d, %v; want %d", size, err, 4*pageSize)
+	}
+	if _, err := f.ReadAt(buf, 2*pageSize); err != nil {
+		t.Fatalf("read page 3 after discard: %v", err)
+	}
+	if buf[0] != 'c' {
+		t.Fatalf("page 3 after discard = %q, want 'c'", buf[0])
+	}
+	if _, err := f.ReadAt(buf, 3*pageSize); err != nil {
+		t.Fatalf("read page 4 after discard: %v", err)
+	}
+	if buf[0] != 'd' {
+		t.Fatalf("page 4 after discard = %q, want 'd'", buf[0])
+	}
+
+	// 2. Failed write followed by successful rollback (Unlock(LockShared)->LockNone)
+	// and a subsequent commit on the same connection.
+	for _, lock := range []sqlite3vfs.LockType{sqlite3vfs.LockShared, sqlite3vfs.LockReserved, sqlite3vfs.LockExclusive} {
+		if err := f.Lock(lock); err != nil {
+			t.Fatalf("failed txn lock %v: %v", lock, err)
+		}
+	}
+	if _, err := f.WriteAt(bytes.Repeat([]byte{'z'}, pageSize), pageSize); err != nil {
+		t.Fatalf("write page 2 before fault: %v", err)
+	}
+	makeBufferReadOnly(t, f)
+	if _, err := f.WriteAt(bytes.Repeat([]byte{'z'}, pageSize), 2*pageSize); err == nil {
+		t.Fatal("expected page 3 write to fail on read-only buffer")
+	}
+	// Restore buffer so rollback playback writes succeed, then unlock through LockShared->LockNone.
+	makeBufferReadWrite(t, f)
+	if _, err := f.WriteAt(bytes.Repeat([]byte{'b'}, pageSize), pageSize); err != nil {
+		t.Fatalf("rollback playback write: %v", err)
+	}
+	if err := f.Unlock(sqlite3vfs.LockShared); err != nil {
+		t.Fatalf("rollback unlock shared: %v", err)
+	}
+	if err := f.Unlock(sqlite3vfs.LockNone); err != nil {
+		t.Fatalf("rollback unlock none: %v", err)
+	}
+
+	// Next transaction on the same connection must commit and sync cleanly.
+	for _, lock := range []sqlite3vfs.LockType{sqlite3vfs.LockShared, sqlite3vfs.LockReserved, sqlite3vfs.LockExclusive} {
+		if err := f.Lock(lock); err != nil {
+			t.Fatalf("follow-up lock %v: %v", lock, err)
+		}
+	}
+	if _, err := f.WriteAt(bytes.Repeat([]byte{'k'}, pageSize), pageSize); err != nil {
+		t.Fatalf("follow-up write page 2: %v", err)
+	}
+	if err := f.Unlock(sqlite3vfs.LockShared); err != nil {
+		t.Fatalf("follow-up unlock shared: %v", err)
+	}
+	if err := f.Unlock(sqlite3vfs.LockNone); err != nil {
+		t.Fatalf("follow-up unlock none: %v", err)
+	}
+	if err := f.Sync(0); err != nil {
+		t.Fatalf("follow-up sync: %v", err)
+	}
+	if _, err := f.ReadAt(buf, pageSize); err != nil {
+		t.Fatalf("read page 2 after follow-up commit: %v", err)
+	}
+	if buf[0] != 'k' {
+		t.Fatalf("page 2 after follow-up commit = %q, want 'k'", buf[0])
+	}
 }
