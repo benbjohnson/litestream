@@ -310,6 +310,39 @@ func TestVFSFile_WriteAt(t *testing.T) {
 	}
 }
 
+// TestVFSFile_WriteAtFailsOnPageFetchError verifies that a page which exists in the replica but
+// cannot be read from it is reported to the caller instead of being zero-filled. Zero-filling
+// discards the page's contents and the result is written back to the replica, so the write must
+// not succeed.
+func TestVFSFile_WriteAtFailsOnPageFetchError(t *testing.T) {
+	client := newWriteTestReplicaClient()
+
+	pageSize := uint32(4096)
+	initialPage := make([]byte, pageSize)
+	copy(initialPage, "initial data")
+	createTestLTXFile(t, client, 1, pageSize, 1, map[uint32][]byte{1: initialPage})
+
+	f := setupWriteableVFSFile(t, client)
+
+	if err := f.Open(); err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	// The page exists in the replica but can no longer be read from it.
+	client.mu.Lock()
+	delete(client.ltxData, ltxKey(0, 1, 1))
+	client.mu.Unlock()
+
+	if _, err := f.WriteAt([]byte("hello world"), 100); err == nil {
+		t.Fatal("WriteAt: expected an error when the page cannot be read from the replica, got nil")
+	}
+
+	if len(f.dirty) != 0 {
+		t.Errorf("expected no dirty pages after a failed write, got %d", len(f.dirty))
+	}
+}
+
 func TestVFSFile_SyncToRemote(t *testing.T) {
 	client := newWriteTestReplicaClient()
 
