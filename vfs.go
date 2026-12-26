@@ -2225,7 +2225,7 @@ func (f *VFSFile) ReadAt(p []byte, off int64) (n int, err error) {
 	// concurrent shrink/eviction while FetchPage was in flight).
 	f.mu.Lock()
 	if cur, ok := f.index[pgno]; ok && cur == elem {
-		f.cachePage(pgno, data)
+		f.cache.Add(pgno, compactPageData(data))
 	}
 	f.mu.Unlock()
 
@@ -2327,20 +2327,13 @@ func (f *VFSFile) readPageForWrite(pgno uint32, buf []byte) error {
 	}
 
 	copy(buf, data)
-	f.cachePage(pgno, data)
+	f.cache.Add(pgno, compactPageData(data))
 	return nil
 }
 
-// cachePage stores page data in the LRU cache with exact slice capacity so
-// oversized backing arrays (e.g., 64 KiB buffers from ltx.DecodePageData) are
-// not pinned in the cache. When cap(data) == len(data), data is stored as-is
-// without copying.
-func (f *VFSFile) cachePage(pgno uint32, data []byte) {
-	f.cache.Add(pgno, compactPageData(data))
-}
-
 // compactPageData returns data unchanged when cap(data) == len(data), or a
-// freshly allocated exact-capacity copy otherwise.
+// freshly allocated exact-capacity copy so oversized backing arrays (e.g.,
+// 64 KiB buffers from ltx.DecodePageData) are not pinned in the LRU cache.
 func compactPageData(data []byte) []byte {
 	if cap(data) == len(data) {
 		return data
@@ -2716,7 +2709,7 @@ func (f *VFSFile) syncToRemoteWithLock() error {
 			syncErr = fmt.Errorf("read page %d from buffer for cache: %w", pgno, err)
 			break
 		}
-		f.cachePage(pgno, cachedData)
+		f.cache.Add(pgno, cachedData)
 	}
 
 	// Apply synced pages to hydrated file if hydration is complete or staged.

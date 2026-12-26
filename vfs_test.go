@@ -6059,7 +6059,7 @@ func TestVFSFile_CachePageExactCapacity(t *testing.T) {
 		}
 		defer f.Close()
 
-		// Write to uncached page 2; WriteAt calls readPageForWrite -> FetchPage -> cachePage.
+		// Write to uncached page 2; WriteAt calls readPageForWrite -> FetchPage -> f.cache.Add.
 		if _, err := f.WriteAt([]byte("hello"), 4096); err != nil {
 			t.Fatalf("write page 2: %v", err)
 		}
