@@ -28,7 +28,7 @@ Storage Layer             → ReplicaClient implementations
 
 ### Refresh local replication state in the DB layer
 
-`DB.checkDatabaseBehindReplica` compares the latest local and remote L0 positions before replica monitoring starts. When the remote position is ahead, the DB clears its local L0 cache, invalidates the cached position, and downloads the newest remote L0 file using an atomic write. `Replica.Restore` handles reconstruction of a SQLite database from replica storage. See [`db.go`](../db.go) and [`replica.go`](../replica.go).
+`DB.checkDatabaseBehindReplica` compares the latest local position against the remote head across all levels before replica monitoring starts, and again on the first sync after `DB.ResetLocalState`. When the remote position is ahead with a contiguous L0 or L9 head, the DB clears its local L0 cache, invalidates the cached position, and downloads the remote head file using an atomic write; when the remote head is in a compacted level (L1–L8) or has a coverage gap, the DB schedules a covering L9 snapshot at `head+1`. `Replica.Restore` handles reconstruction of a SQLite database from replica storage. See [`db.go`](../db.go) and [`replica.go`](../replica.go).
 
 ## Atomic File Operations
 

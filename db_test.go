@@ -8,6 +8,7 @@ import (
 	"hash/crc64"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -2471,6 +2472,660 @@ func TestDB_ResetLocalState(t *testing.T) {
 	if posAfter.TXID != 0 {
 		t.Fatalf("expected zero TXID after reset, got %d", posAfter.TXID)
 	}
+}
+
+// TestDB_ResetLocalState_ResumesFromReplica verifies that writes made after a
+// running database is reset reach the replica on the next sync, instead of being
+// skipped until the local TXID passes the TXID the replica already had.
+// See issue #1757.
+func TestDB_ResetLocalState_ResumesFromReplica(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		checkpoint bool
+		snapshot   bool
+	}{
+		{name: "WALIntact"},
+		{name: "WALTruncated", checkpoint: true},
+		{name: "SnapshotHead", snapshot: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, sqldb := testingutil.MustOpenDBs(t)
+			defer testingutil.MustCloseDBs(t, db, sqldb)
+
+			mustExec := func(query string, args ...any) {
+				t.Helper()
+				if _, err := sqldb.ExecContext(ctx, query, args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mustExec(`CREATE TABLE t (id INTEGER PRIMARY KEY, x BLOB)`)
+			for i := range 5 {
+				mustExec(`INSERT INTO t (id, x) VALUES (?, randomblob(8000))`, i)
+				if err := db.SyncAndWait(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			head := db.Replica.Pos()
+			if tt.snapshot {
+				if _, err := db.Snapshot(ctx); err != nil {
+					t.Fatal(err)
+				}
+				// Delete all remote L0 files so the remote head lives solely at L9
+				// (otherwise L0 ties with L9 and wins in remoteHead).
+				deleteRemoteLevel(t, ctx, db.Replica.Client, 0)
+				if info, err := db.Replica.MaxLTXFileInfo(ctx, 0); err != nil {
+					t.Fatal(err)
+				} else if info.MaxTXID != 0 {
+					t.Fatalf("L0 head TXID=%s, want 0 (empty)", info.MaxTXID)
+				}
+				if info, err := db.Replica.MaxLTXFileInfo(ctx, litestream.SnapshotLevel); err != nil {
+					t.Fatal(err)
+				} else if info.MaxTXID != head.TXID {
+					t.Fatalf("L9 head TXID=%s, want %s", info.MaxTXID, head.TXID)
+				}
+			}
+
+			// Commit pages that only exist in local files the replica never received.
+			for i := range 2 {
+				mustExec(`UPDATE t SET x = randomblob(8000) WHERE id = ?`, i)
+				if err := db.Sync(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tt.checkpoint {
+				if err := db.Checkpoint(ctx, litestream.CheckpointModeTruncate); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Remove(db.LTXPath(0, head.TXID+1, head.TXID+1)); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Replica.Sync(ctx); err == nil {
+				t.Fatal("expected replica sync to fail on missing LTX file")
+			}
+
+			if err := db.ResetLocalState(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			var snapCounter *snapshotCountingClient
+			if tt.snapshot {
+				snapCounter = &snapshotCountingClient{ReplicaClient: db.Replica.Client}
+				db.Replica.Client = snapCounter
+			}
+
+			prevPos := head
+			for i := range 3 {
+				mustExec(`INSERT INTO t (id, x) VALUES (?, randomblob(8000))`, 100+i)
+				if err := db.SyncAndWait(ctx); err != nil {
+					t.Fatal(err)
+				}
+				pos := db.Replica.Pos()
+				if pos.TXID <= prevPos.TXID {
+					t.Fatalf("write %d: replica position %s did not advance past %s", i, pos.TXID, prevPos.TXID)
+				}
+				prevPos = pos
+
+				opt := litestream.NewRestoreOptions()
+				opt.OutputPath = filepath.Join(t.TempDir(), "restored")
+				if err := db.Replica.Restore(ctx, opt); err != nil {
+					t.Fatal(err)
+				}
+				if got, want := dumpBlobs(t, opt.OutputPath), dumpBlobs(t, db.Path()); !maps.Equal(got, want) {
+					t.Fatalf("write %d: restored database differs from source: rows=%d, want %d", i, len(got), len(want))
+				}
+			}
+			if snapCounter != nil && snapCounter.writeCount() != 0 {
+				t.Fatalf("staged L9 snapshot was re-uploaded %d times after reset, want 0", snapCounter.writeCount())
+			}
+		})
+	}
+}
+
+// TestDB_ResetLocalState_ReplicaUnavailable verifies that a sync after a reset
+// fails, rather than reporting success, until the replica position is known.
+func TestDB_ResetLocalState_ReplicaUnavailable(t *testing.T) {
+	ctx := t.Context()
+	db, sqldb := testingutil.MustOpenDBs(t)
+	defer testingutil.MustCloseDBs(t, db, sqldb)
+
+	if _, err := sqldb.ExecContext(ctx, `CREATE TABLE t (id INTEGER PRIMARY KEY, x BLOB)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SyncAndWait(ctx); err != nil {
+		t.Fatal(err)
+	}
+	head := db.Replica.Pos()
+	if err := db.ResetLocalState(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	client := db.Replica.Client
+	errUnavailable := errors.New("replica unavailable")
+	db.Replica.Client = &mock.ReplicaClient{
+		LTXFilesFunc: func(context.Context, int, ltx.TXID, bool) (ltx.FileIterator, error) {
+			return nil, errUnavailable
+		},
+	}
+	for range 2 {
+		if err := db.SyncAndWait(ctx); !errors.Is(err, errUnavailable) {
+			t.Fatalf("SyncAndWait()=%v, want %v", err, errUnavailable)
+		}
+	}
+
+	db.Replica.Client = client
+	if _, err := sqldb.ExecContext(ctx, `INSERT INTO t (id) VALUES (1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SyncAndWait(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if pos := db.Replica.Pos(); pos.TXID <= head.TXID {
+		t.Fatalf("replica position %s did not advance past %s", pos.TXID, head.TXID)
+	}
+}
+
+// TestDB_ResetLocalState_DrainsInFlightUpload verifies that ResetLocalState
+// waits for an in-flight replica upload or snapshot to finish before deleting
+// local state, preventing an older upload from consuming a post-reset write's
+// TXID.
+func TestDB_ResetLocalState_DrainsInFlightUpload(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		snapshot bool
+	}{
+		{name: "ReplicaSync"},
+		{name: "DBSnapshot", snapshot: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, sqldb := testingutil.MustOpenDBs(t)
+			defer testingutil.MustCloseDBs(t, db, sqldb)
+
+			if _, err := sqldb.ExecContext(ctx, `CREATE TABLE t (id INTEGER PRIMARY KEY, x BLOB)`); err != nil {
+				t.Fatal(err)
+			}
+			for i := range 4 {
+				if _, err := sqldb.ExecContext(ctx, `INSERT INTO t (id, x) VALUES (?, randomblob(4000))`, i); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.SyncAndWait(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Stage a local TXID 5 that has not been uploaded yet (for ReplicaSync).
+			if !tt.snapshot {
+				if _, err := sqldb.ExecContext(ctx, `INSERT INTO t (id, x) VALUES (50, randomblob(4000))`); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.Sync(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			baseClient := db.Replica.Client
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var gateOnce sync.Once
+			db.Replica.Client = &mock.ReplicaClient{
+				LTXFilesFunc:       baseClient.LTXFiles,
+				OpenLTXFileFunc:    baseClient.OpenLTXFile,
+				DeleteLTXFilesFunc: baseClient.DeleteLTXFiles,
+				WriteLTXFileFunc: func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+					gateOnce.Do(func() {
+						close(entered)
+						<-release
+					})
+					return baseClient.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
+				},
+			}
+
+			uploadErrCh := make(chan error, 1)
+			go func() {
+				if tt.snapshot {
+					_, err := db.Snapshot(ctx)
+					uploadErrCh <- err
+					return
+				}
+				uploadErrCh <- db.Replica.Sync(ctx)
+			}()
+			<-entered
+
+			resetErrCh := make(chan error, 1)
+			go func() {
+				resetErrCh <- db.ResetLocalState(ctx)
+			}()
+
+			// ResetLocalState must wait for the in-flight upload to complete.
+			select {
+			case err := <-resetErrCh:
+				t.Fatalf("ResetLocalState returned while upload was in flight: err=%v", err)
+			case <-time.After(50 * time.Millisecond):
+			}
+
+			close(release)
+			if err := <-uploadErrCh; err != nil {
+				t.Fatalf("in-flight upload failed: %v", err)
+			}
+			if err := <-resetErrCh; err != nil {
+				t.Fatalf("ResetLocalState failed: %v", err)
+			}
+
+			// Restore unwrapped client and commit a new row after reset.
+			db.Replica.Client = baseClient
+			if _, err := sqldb.ExecContext(ctx, `INSERT INTO t (id, x) VALUES (99, randomblob(4000))`); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.SyncAndWait(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			opt := litestream.NewRestoreOptions()
+			opt.OutputPath = filepath.Join(t.TempDir(), "restored")
+			if err := db.Replica.Restore(ctx, opt); err != nil {
+				t.Fatal(err)
+			}
+			got, want := dumpBlobs(t, opt.OutputPath), dumpBlobs(t, db.Path())
+			if _, ok := got[99]; !ok {
+				t.Fatalf("restored database missing post-reset row 99 (rows=%d, want %d)", len(got), len(want))
+			}
+			if !maps.Equal(got, want) {
+				t.Fatalf("restored database differs from source: rows=%d, want %d", len(got), len(want))
+			}
+		})
+	}
+}
+
+// TestDB_ResetLocalState_CompactedHeadWithPrunedL0 verifies that when L0 is
+// externally pruned and a compacted level (L1) holds a higher TXID than L9,
+// ResetLocalState resumes above the compacted head via a covering L9 snapshot
+// rather than allocating colliding TXIDs from L9.
+func TestDB_ResetLocalState_CompactedHeadWithPrunedL0(t *testing.T) {
+	ctx := t.Context()
+	db, sqldb := testingutil.MustOpenDBs(t)
+	defer testingutil.MustCloseDBs(t, db, sqldb)
+
+	if _, err := sqldb.ExecContext(ctx, `CREATE TABLE t (id INTEGER PRIMARY KEY, x BLOB)`); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 4 {
+		if _, err := sqldb.ExecContext(ctx, `INSERT INTO t (id, x) VALUES (?, randomblob(4000))`, i); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.SyncAndWait(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Compact(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	head := db.Replica.Pos()
+	if head.TXID < 4 {
+		t.Fatalf("expected at least 4 TXIDs, got %s", head.TXID)
+	}
+
+	// Externally prune all remote L0 files, leaving L9 [1,1] and L1 [2,head].
+	deleteRemoteLevel(t, ctx, db.Replica.Client, 0)
+	if info, err := db.Replica.MaxLTXFileInfo(ctx, 0); err != nil {
+		t.Fatal(err)
+	} else if info.MaxTXID != 0 {
+		t.Fatalf("L0 head TXID=%s, want 0", info.MaxTXID)
+	}
+	if info, err := db.Replica.MaxLTXFileInfo(ctx, 1); err != nil {
+		t.Fatal(err)
+	} else if info.MaxTXID != head.TXID {
+		t.Fatalf("L1 head TXID=%s, want %s", info.MaxTXID, head.TXID)
+	}
+
+	if err := db.ResetLocalState(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := sqldb.ExecContext(ctx, `INSERT INTO t (id, x) VALUES (99, randomblob(4000))`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SyncAndWait(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if pos := db.Replica.Pos(); pos.TXID <= head.TXID {
+		t.Fatalf("replica position %s did not advance past compacted head %s", pos.TXID, head.TXID)
+	}
+
+	opt := litestream.NewRestoreOptions()
+	opt.OutputPath = filepath.Join(t.TempDir(), "restored")
+	if err := db.Replica.Restore(ctx, opt); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := dumpBlobs(t, opt.OutputPath), dumpBlobs(t, db.Path()); !maps.Equal(got, want) {
+		t.Fatalf("restored database differs from source: rows=%d, want %d", len(got), len(want))
+	}
+}
+
+// TestDB_ResetLocalState_RemoteL0Gap verifies that when remote storage has a
+// TXID gap (either directly in L0 or before the newest L1 file), ResetLocalState
+// publishes a covering L9 snapshot rather than skipping gap detection and
+// leaving the replica unrestorable.
+func TestDB_ResetLocalState_RemoteL0Gap(t *testing.T) {
+	t.Run("SimpleL0Gap", func(t *testing.T) {
+		ctx := t.Context()
+		db, sqldb := testingutil.MustOpenDBs(t)
+		defer testingutil.MustCloseDBs(t, db, sqldb)
+
+		if _, err := sqldb.ExecContext(ctx, `CREATE TABLE t (id INTEGER PRIMARY KEY, x BLOB)`); err != nil {
+			t.Fatal(err)
+		}
+		for i := range 4 {
+			if _, err := sqldb.ExecContext(ctx, `INSERT INTO t (id, x) VALUES (?, randomblob(4000))`, i); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.SyncAndWait(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		head := db.Replica.Pos()
+		if head.TXID < 4 {
+			t.Fatalf("expected at least 4 TXIDs, got %s", head.TXID)
+		}
+
+		// Delete L0 TXID 3 to create a remote gap between 2 and 4, and clear the
+		// replica cursor as an upload error would.
+		if err := db.Replica.Client.DeleteLTXFiles(ctx, []*ltx.FileInfo{
+			{Level: 0, MinTXID: 3, MaxTXID: 3},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		db.Replica.SetPos(ltx.Pos{})
+
+		if err := db.ResetLocalState(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := sqldb.ExecContext(ctx, `INSERT INTO t (id, x) VALUES (99, randomblob(4000))`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.SyncAndWait(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if pos := db.Replica.Pos(); pos.TXID <= head.TXID {
+			t.Fatalf("replica position %s did not advance past %s", pos.TXID, head.TXID)
+		}
+
+		opt := litestream.NewRestoreOptions()
+		opt.OutputPath = filepath.Join(t.TempDir(), "restored")
+		if err := db.Replica.Restore(ctx, opt); err != nil {
+			t.Fatalf("restore after gap reset failed: %v", err)
+		}
+		if got, want := dumpBlobs(t, opt.OutputPath), dumpBlobs(t, db.Path()); !maps.Equal(got, want) {
+			t.Fatalf("restored database differs from source: rows=%d, want %d", len(got), len(want))
+		}
+	})
+
+	t.Run("GapBeforeNewestL1", func(t *testing.T) {
+		ctx := t.Context()
+		db, sqldb := testingutil.MustOpenDBs(t)
+		defer testingutil.MustCloseDBs(t, db, sqldb)
+
+		if _, err := sqldb.ExecContext(ctx, `CREATE TABLE t (id INTEGER PRIMARY KEY, x BLOB)`); err != nil {
+			t.Fatal(err)
+		}
+		// Build TXIDs 1..4 (L9 [1,1], L0 2..4), compact into L1 [2,4], prune L0 2..4.
+		for i := range 4 {
+			if _, err := sqldb.ExecContext(ctx, `INSERT INTO t (id, x) VALUES (?, randomblob(4000))`, i); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.SyncAndWait(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		l1First, err := db.Compact(ctx, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		deleteRemoteLevel(t, ctx, db.Replica.Client, 0)
+
+		// Upload TXIDs 5 and 6 and compact them into a second L1 file [5,6],
+		// keeping L0 5 and 6.
+		for i := 4; i < 6; i++ {
+			if _, err := sqldb.ExecContext(ctx, `INSERT INTO t (id, x) VALUES (?, randomblob(4000))`, i); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.SyncAndWait(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := db.Compact(ctx, 1); err != nil {
+			t.Fatal(err)
+		}
+		head := db.Replica.Pos()
+
+		// Remove the first L1 file [2,4], leaving L9 [1,1], L1 [5,6], and L0 5, 6.
+		if err := db.Replica.Client.DeleteLTXFiles(ctx, []*ltx.FileInfo{l1First}); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := db.ResetLocalState(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := sqldb.ExecContext(ctx, `INSERT INTO t (id, x) VALUES (99, randomblob(4000))`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.SyncAndWait(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if pos := db.Replica.Pos(); pos.TXID <= head.TXID {
+			t.Fatalf("replica position %s did not advance past %s", pos.TXID, head.TXID)
+		}
+
+		opt := litestream.NewRestoreOptions()
+		opt.OutputPath = filepath.Join(t.TempDir(), "restored")
+		if err := db.Replica.Restore(ctx, opt); err != nil {
+			t.Fatalf("restore after mixed-level gap reset failed: %v", err)
+		}
+		if got, want := dumpBlobs(t, opt.OutputPath), dumpBlobs(t, db.Path()); !maps.Equal(got, want) {
+			t.Fatalf("restored database differs from source: rows=%d, want %d", len(got), len(want))
+		}
+	})
+}
+
+// TestDB_ResetLocalState_EmptyRemoteClearsCursor verifies that when remote
+// storage is empty and ResetLocalState is called directly with a populated
+// Replica.Pos, the cursor is invalidated so local TXID 1 is uploaded rather
+// than skipped.
+func TestDB_ResetLocalState_EmptyRemoteClearsCursor(t *testing.T) {
+	ctx := t.Context()
+	db, sqldb := testingutil.MustOpenDBs(t)
+	defer testingutil.MustCloseDBs(t, db, sqldb)
+
+	if _, err := sqldb.ExecContext(ctx, `CREATE TABLE t (id INTEGER PRIMARY KEY, x BLOB)`); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 4 {
+		if _, err := sqldb.ExecContext(ctx, `INSERT INTO t (id, x) VALUES (?, randomblob(4000))`, i); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.SyncAndWait(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if db.Replica.Pos().TXID < 4 {
+		t.Fatalf("expected populated replica cursor, got %s", db.Replica.Pos().TXID)
+	}
+
+	// Wipe all remote files across all levels, then call ResetLocalState directly.
+	for lvl := 0; lvl <= litestream.SnapshotLevel; lvl++ {
+		deleteRemoteLevel(t, ctx, db.Replica.Client, lvl)
+	}
+	if err := db.ResetLocalState(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := sqldb.ExecContext(ctx, `INSERT INTO t (id, x) VALUES (99, randomblob(4000))`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SyncAndWait(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if pos := db.Replica.Pos(); pos.TXID == 0 {
+		t.Fatal("replica position remained 0 after syncing to empty remote")
+	}
+
+	opt := litestream.NewRestoreOptions()
+	opt.OutputPath = filepath.Join(t.TempDir(), "restored")
+	if err := db.Replica.Restore(ctx, opt); err != nil {
+		t.Fatalf("restore from fresh empty remote failed: %v", err)
+	}
+	if got, want := dumpBlobs(t, opt.OutputPath), dumpBlobs(t, db.Path()); !maps.Equal(got, want) {
+		t.Fatalf("restored database differs from source: rows=%d, want %d", len(got), len(want))
+	}
+}
+
+// TestDB_ResetLocalState_PartialRemovalRetriesCleanup verifies that when
+// os.RemoveAll fails partway through ResetLocalState, local caches are still
+// invalidated and the next sync retries the incomplete cleanup before trusting
+// any surviving local files.
+func TestDB_ResetLocalState_PartialRemovalRetriesCleanup(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod permission test requires non-root user")
+	}
+
+	for _, tt := range []struct {
+		name       string
+		blockL0Dir bool // if true, lock ltx/0 so a higher TXID survives; else lock sibling dir
+	}{
+		{name: "L0DeletedSiblingBlocked", blockL0Dir: false},
+		{name: "L0SurvivesBlocked", blockL0Dir: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, sqldb := testingutil.MustOpenDBs(t)
+			defer testingutil.MustCloseDBs(t, db, sqldb)
+
+			if _, err := sqldb.ExecContext(ctx, `CREATE TABLE t (id INTEGER PRIMARY KEY, x BLOB)`); err != nil {
+				t.Fatal(err)
+			}
+			for i := range 4 {
+				if _, err := sqldb.ExecContext(ctx, `INSERT INTO t (id, x) VALUES (?, randomblob(4000))`, i); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.SyncAndWait(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			head := db.Replica.Pos()
+
+			// Stage two extra local TXIDs, then remove head+1 so local state is corrupt.
+			for i := range 2 {
+				if _, err := sqldb.ExecContext(ctx, `UPDATE t SET x = randomblob(4000) WHERE id = ?`, i); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.Sync(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Remove(db.LTXPath(0, head.TXID+1, head.TXID+1)); err != nil {
+				t.Fatal(err)
+			}
+
+			var blockedDir string
+			if tt.blockL0Dir {
+				blockedDir = db.LTXLevelDir(0)
+			} else {
+				blockedDir = filepath.Join(db.LTXDir(), "zzz-blocked")
+				if err := os.MkdirAll(blockedDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(blockedDir, "pin"), []byte("x"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Chmod(blockedDir, 0o500); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = os.Chmod(blockedDir, 0o755) }()
+
+			if err := db.ResetLocalState(ctx); err == nil {
+				t.Fatal("expected ResetLocalState to fail on non-writable directory")
+			}
+
+			// While still blocked, Sync must fail closed rather than trusting surviving files.
+			if err := db.Sync(ctx); err == nil {
+				t.Fatal("expected Sync to fail while cleanup is still blocked")
+			}
+
+			// Restore permissions; the next SyncAndWait must finish cleanup,
+			// re-stage from replica, and replicate cleanly.
+			if err := os.Chmod(blockedDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := sqldb.ExecContext(ctx, `INSERT INTO t (id, x) VALUES (99, randomblob(4000))`); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.SyncAndWait(ctx); err != nil {
+				t.Fatalf("SyncAndWait after restoring permissions failed: %v", err)
+			}
+			if pos := db.Replica.Pos(); pos.TXID <= head.TXID {
+				t.Fatalf("replica position %s did not advance past %s", pos.TXID, head.TXID)
+			}
+
+			opt := litestream.NewRestoreOptions()
+			opt.OutputPath = filepath.Join(t.TempDir(), "restored")
+			if err := db.Replica.Restore(ctx, opt); err != nil {
+				t.Fatal(err)
+			}
+			if got, want := dumpBlobs(t, opt.OutputPath), dumpBlobs(t, db.Path()); !maps.Equal(got, want) {
+				t.Fatalf("restored database differs from source: rows=%d, want %d", len(got), len(want))
+			}
+		})
+	}
+}
+
+func deleteRemoteLevel(t *testing.T, ctx context.Context, client litestream.ReplicaClient, level int) {
+	t.Helper()
+	itr, err := client.LTXFiles(ctx, level, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var infos []*ltx.FileInfo
+	for itr.Next() {
+		info := *itr.Item()
+		infos = append(infos, &info)
+	}
+	if err := errors.Join(itr.Err(), itr.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if len(infos) > 0 {
+		if err := client.DeleteLTXFiles(ctx, infos); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func dumpBlobs(t *testing.T, path string) map[int]string {
+	t.Helper()
+	sqldb := testingutil.MustOpenSQLDB(t, path)
+	defer testingutil.MustCloseSQLDB(t, sqldb)
+
+	rows, err := sqldb.QueryContext(t.Context(), `SELECT id, hex(x) FROM t`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+
+	m := make(map[int]string)
+	for rows.Next() {
+		var id int
+		var x string
+		if err := rows.Scan(&id, &x); err != nil {
+			t.Fatal(err)
+		}
+		m[id] = x
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return m
 }
 
 // lockedBuffer is a bytes.Buffer that is safe for concurrent log writes.
