@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2752,5 +2753,700 @@ func TestDB_LocalLTXStats(t *testing.T) {
 	}
 	if _, ok := findGauge("litestream_ltx_bytes", db.Path()); ok {
 		t.Fatal("expected litestream_ltx_bytes series to be deleted on db.Close")
+	}
+}
+
+func changeSQLitePageSize(t *testing.T, dbPath string, newPageSize int) {
+	t.Helper()
+	sqldb := testingutil.MustOpenSQLDB(t, dbPath)
+	defer testingutil.MustCloseSQLDB(t, sqldb)
+
+	ctx := t.Context()
+	// PRAGMA page_size only takes effect after VACUUM in non-WAL journal mode.
+	if _, err := sqldb.ExecContext(ctx, fmt.Sprintf(`PRAGMA journal_mode = delete; PRAGMA page_size = %d; VACUUM; PRAGMA journal_mode = wal;`, newPageSize)); err != nil {
+		t.Fatalf("change page size to %d: %v", newPageSize, err)
+	}
+	var got int
+	if err := sqldb.QueryRowContext(ctx, `PRAGMA page_size;`).Scan(&got); err != nil {
+		t.Fatalf("read page_size: %v", err)
+	}
+	if got != newPageSize {
+		t.Fatalf("page_size=%d, want %d", got, newPageSize)
+	}
+}
+
+func restoreAndVerifyPageSizeRows(t *testing.T, r *litestream.Replica, txID ltx.TXID, wantPageSize int, wantRows []string) {
+	t.Helper()
+	ctx := t.Context()
+	outPath := filepath.Join(t.TempDir(), "restored.db")
+	if err := r.Restore(ctx, litestream.RestoreOptions{
+		OutputPath: outPath,
+		TXID:       txID,
+	}); err != nil {
+		t.Fatalf("Restore(txID=%s) error = %v", txID, err)
+	}
+
+	sqldb := testingutil.MustOpenSQLDB(t, outPath)
+	defer testingutil.MustCloseSQLDB(t, sqldb)
+
+	var pageSize int
+	if err := sqldb.QueryRowContext(ctx, `PRAGMA page_size;`).Scan(&pageSize); err != nil {
+		t.Fatalf("read restored page_size: %v", err)
+	}
+	if pageSize != wantPageSize {
+		t.Fatalf("restored page_size=%d, want %d", pageSize, wantPageSize)
+	}
+
+	rows, err := sqldb.QueryContext(ctx, `SELECT v FROM t ORDER BY rowid;`)
+	if err != nil {
+		t.Fatalf("query restored rows: %v", err)
+	}
+	defer rows.Close()
+
+	var got []string
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			t.Fatalf("scan row: %v", err)
+		}
+		got = append(got, v)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows.Err(): %v", err)
+	}
+	if len(got) != len(wantRows) {
+		t.Fatalf("restored rows=%v, want %v", got, wantRows)
+	}
+	for i := range wantRows {
+		if got[i] != wantRows[i] {
+			t.Fatalf("restored row[%d]=%q, want %q (all=%v)", i, got[i], wantRows[i], got)
+		}
+	}
+}
+
+func openPageSizeTestDB(t *testing.T, dbPath string, client litestream.ReplicaClient) *litestream.DB {
+	t.Helper()
+	db := testingutil.NewDB(t, dbPath)
+	db.MonitorInterval = 0
+	db.ShutdownSyncTimeout = 0
+	db.Replica = litestream.NewReplicaWithClient(db, client)
+	db.Replica.MonitorEnabled = false
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+// TestDB_PageSizeChangeWhileStopped verifies issue #1767: changing a database's
+// SQLite page size while Litestream is stopped must force a fresh MinTXID=1
+// snapshot uploaded to L9 so restores and L1 compaction succeed immediately.
+func TestDB_PageSizeChangeWhileStopped(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "app.db")
+	replicaDir := filepath.Join(t.TempDir(), "backup")
+	client := file.NewReplicaClient(replicaDir)
+
+	// Step 1: Initialize a 4096-byte page database and replicate initial state.
+	sqldb := testingutil.MustOpenSQLDB(t, dbPath)
+	if _, err := sqldb.ExecContext(ctx, `PRAGMA page_size = 4096; PRAGMA journal_mode = wal; CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('before');`); err != nil {
+		t.Fatal(err)
+	}
+	testingutil.MustCloseSQLDB(t, sqldb)
+
+	db0 := openPageSizeTestDB(t, dbPath, client)
+	if err := db0.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db0.Replica.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db0.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Step 2: Change page size from 4096 -> 8192 while Litestream is stopped.
+	changeSQLitePageSize(t, dbPath, 8192)
+
+	// Step 3: Restart Litestream with existing local L0 state and sync.
+	db1 := openPageSizeTestDB(t, dbPath, client)
+	defer testingutil.MustCloseDB(t, db1)
+
+	if err := db1.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db1.Replica.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify a fresh MinTXID=1 snapshot was uploaded to L9 with page size 8192.
+	snapInfo, err := db1.Replica.MaxLTXFileInfo(ctx, litestream.SnapshotLevel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapInfo.MinTXID != 1 || snapInfo.MaxTXID != 2 {
+		t.Fatalf("L9 max snapshot = [%s, %s], want [0000000000000001, 0000000000000002]", snapInfo.MinTXID, snapInfo.MaxTXID)
+	}
+	snapInfo.Level = litestream.SnapshotLevel
+	snapHdr, err := litestream.FetchLTXHeader(ctx, client, &snapInfo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapHdr.PageSize != 8192 {
+		t.Fatalf("L9 snapshot page size = %d, want 8192", snapHdr.PageSize)
+	}
+
+	// Restore immediately after page-size change must work.
+	restoreAndVerifyPageSizeRows(t, db1.Replica, 0, 8192, []string{"before"})
+
+	// Step 4: Write a new row after the page-size change and sync again (incremental L0).
+	sqldb = testingutil.MustOpenSQLDB(t, dbPath)
+	if _, err := sqldb.ExecContext(ctx, `INSERT INTO t VALUES ('after');`); err != nil {
+		t.Fatal(err)
+	}
+	testingutil.MustCloseSQLDB(t, sqldb)
+
+	if err := db1.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db1.Replica.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Latest restore must include both rows with the new page size.
+	restoreAndVerifyPageSizeRows(t, db1.Replica, 0, 8192, []string{"before", "after"})
+	// Point-in-time restore to TXID 1 must still restore the 4096-byte snapshot.
+	restoreAndVerifyPageSizeRows(t, db1.Replica, 1, 4096, []string{"before"})
+
+	// Step 5: Run L1 compaction and verify restore still succeeds.
+	if _, err := db1.Compact(ctx, 1); err != nil {
+		t.Fatalf("Compact(1) error = %v", err)
+	}
+	restoreAndVerifyPageSizeRows(t, db1.Replica, 0, 8192, []string{"before", "after"})
+}
+
+// TestDB_PageSizeChangeAfterReset verifies that changing page size and resetting
+// local state (or starting fresh against a remote replica whose L9 snapshot has
+// an older page size, or whose durable head is at a compacted level L1-L8)
+// forces a fresh MinTXID=1 L9 snapshot so restore works.
+func TestDB_PageSizeChangeAfterReset(t *testing.T) {
+	t.Run("RemoteOldPageSize", func(t *testing.T) {
+		ctx := t.Context()
+		dbPath := filepath.Join(t.TempDir(), "app.db")
+		replicaDir := filepath.Join(t.TempDir(), "backup")
+		client := file.NewReplicaClient(replicaDir)
+
+		sqldb := testingutil.MustOpenSQLDB(t, dbPath)
+		if _, err := sqldb.ExecContext(ctx, `PRAGMA page_size = 4096; PRAGMA journal_mode = wal; CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('v1');`); err != nil {
+			t.Fatal(err)
+		}
+		testingutil.MustCloseSQLDB(t, sqldb)
+
+		// Sync initial L9 [1,1] (4096) and an incremental L0 [2,2] (4096).
+		db0 := openPageSizeTestDB(t, dbPath, client)
+		if err := db0.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := db0.Replica.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		sqldb = testingutil.MustOpenSQLDB(t, dbPath)
+		if _, err := sqldb.ExecContext(ctx, `INSERT INTO t VALUES ('v2');`); err != nil {
+			t.Fatal(err)
+		}
+		testingutil.MustCloseSQLDB(t, sqldb)
+		if err := db0.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := db0.Replica.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := db0.Close(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// Change page size while stopped and reset local state.
+		changeSQLitePageSize(t, dbPath, 8192)
+		if err := db0.ResetLocalState(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// Reopen with empty local L0; checkDatabaseBehindReplica stages remote L0 [2,2] (4096),
+		// and sync must detect 4096 != 8192 and write a full L9 snapshot [1,3] (8192).
+		db1 := openPageSizeTestDB(t, dbPath, client)
+		defer testingutil.MustCloseDB(t, db1)
+
+		if err := db1.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := db1.Replica.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		snapInfo, err := db1.Replica.MaxLTXFileInfo(ctx, litestream.SnapshotLevel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snapInfo.MinTXID != 1 || snapInfo.MaxTXID != 3 {
+			t.Fatalf("L9 max snapshot = [%s, %s], want [0000000000000001, 0000000000000003]", snapInfo.MinTXID, snapInfo.MaxTXID)
+		}
+
+		// Write another row, replicate, compact L1 across the snapshot boundary, and restore.
+		sqldb = testingutil.MustOpenSQLDB(t, dbPath)
+		if _, err := sqldb.ExecContext(ctx, `INSERT INTO t VALUES ('v3');`); err != nil {
+			t.Fatal(err)
+		}
+		testingutil.MustCloseSQLDB(t, sqldb)
+		if err := db1.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := db1.Replica.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// Compact L0 -> L1 twice (first compacts pre-snapshot [2,2], second bridges [1,3] to compact [4,4]).
+		if _, err := db1.Compact(ctx, 1); err != nil {
+			t.Fatalf("first Compact(1) error = %v", err)
+		}
+		if _, err := db1.Compact(ctx, 1); err != nil {
+			t.Fatalf("second Compact(1) error = %v", err)
+		}
+
+		restoreAndVerifyPageSizeRows(t, db1.Replica, 0, 8192, []string{"v1", "v2", "v3"})
+		restoreAndVerifyPageSizeRows(t, db1.Replica, 2, 4096, []string{"v1", "v2"})
+	})
+
+	for _, tc := range []struct {
+		name  string
+		level int
+	}{
+		{name: "CompactedL1HeadNoL0", level: 1},
+		{name: "CompactedL8HeadNoL0", level: 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			dbPath := filepath.Join(t.TempDir(), "app.db")
+			replicaDir := filepath.Join(t.TempDir(), "backup")
+			client := file.NewReplicaClient(replicaDir)
+
+			sqldb := testingutil.MustOpenSQLDB(t, dbPath)
+			if _, err := sqldb.ExecContext(ctx, `PRAGMA page_size = 4096; PRAGMA journal_mode = wal; CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('v1');`); err != nil {
+				t.Fatal(err)
+			}
+			testingutil.MustCloseSQLDB(t, sqldb)
+
+			// Sync L9 [1,1] and increments [2,2]..[5,5] (4096 bytes).
+			db0 := openPageSizeTestDB(t, dbPath, client)
+			if err := db0.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := db0.Replica.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			for _, v := range []string{"v2", "v3", "v4", "v5"} {
+				sqldb = testingutil.MustOpenSQLDB(t, dbPath)
+				if _, err := sqldb.ExecContext(ctx, `INSERT INTO t VALUES (?);`, v); err != nil {
+					t.Fatal(err)
+				}
+				testingutil.MustCloseSQLDB(t, sqldb)
+				if err := db0.Sync(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if err := db0.Replica.Sync(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Compact L0 [2,5] into L1 [2,5].
+			l1Info, err := db0.Compact(ctx, 1)
+			if err != nil {
+				t.Fatalf("Compact(1) error = %v", err)
+			}
+			if l1Info.MinTXID != 2 || l1Info.MaxTXID != 5 {
+				t.Fatalf("L1 compacted = [%s, %s], want [0000000000000002, 0000000000000005]", l1Info.MinTXID, l1Info.MaxTXID)
+			}
+
+			// For the L8 subtest, move [2,5] from L1 to L8 so only L9 [1,1] and L8 [2,5] exist.
+			if tc.level != 1 {
+				rc, err := client.OpenLTXFile(ctx, 1, 2, 5, 0, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := client.WriteLTXFile(ctx, tc.level, 2, 5, rc); err != nil {
+					_ = rc.Close()
+					t.Fatal(err)
+				}
+				if err := rc.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if err := client.DeleteLTXFiles(ctx, []*ltx.FileInfo{{Level: 1, MinTXID: 2, MaxTXID: 5}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Expire all remote L0 files so only L9 [1,1] and L<level> [2,5] remain.
+			var l0Delete []*ltx.FileInfo
+			for txID := ltx.TXID(2); txID <= 5; txID++ {
+				l0Delete = append(l0Delete, &ltx.FileInfo{Level: 0, MinTXID: txID, MaxTXID: txID})
+			}
+			if err := client.DeleteLTXFiles(ctx, l0Delete); err != nil {
+				t.Fatal(err)
+			}
+			if err := db0.Close(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			// Change page size to 8192 while stopped and reset local state.
+			changeSQLitePageSize(t, dbPath, 8192)
+			if err := db0.ResetLocalState(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			// Reopen with empty local state; must advance past compacted head TXID 5
+			// and upload L9 [1,6] (8192) instead of reusing TXID 2.
+			db1 := openPageSizeTestDB(t, dbPath, client)
+			defer testingutil.MustCloseDB(t, db1)
+
+			if err := db1.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := db1.Replica.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			snapInfo, err := db1.Replica.MaxLTXFileInfo(ctx, litestream.SnapshotLevel)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if snapInfo.MinTXID != 1 || snapInfo.MaxTXID != 6 {
+				t.Fatalf("L9 max snapshot = [%s, %s], want [0000000000000001, 0000000000000006]", snapInfo.MinTXID, snapInfo.MaxTXID)
+			}
+
+			// Verify latest restore (8192) and historical TXID 5 restore (4096).
+			restoreAndVerifyPageSizeRows(t, db1.Replica, 0, 8192, []string{"v1", "v2", "v3", "v4", "v5"})
+			restoreAndVerifyPageSizeRows(t, db1.Replica, 5, 4096, []string{"v1", "v2", "v3", "v4", "v5"})
+
+			// Write next increment [7,7] and verify latest restore still succeeds.
+			sqldb = testingutil.MustOpenSQLDB(t, dbPath)
+			if _, err := sqldb.ExecContext(ctx, `INSERT INTO t VALUES ('v6');`); err != nil {
+				t.Fatal(err)
+			}
+			testingutil.MustCloseSQLDB(t, sqldb)
+			if err := db1.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := db1.Replica.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			l0Info, err := db1.Replica.MaxLTXFileInfo(ctx, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if l0Info.MinTXID != 7 || l0Info.MaxTXID != 7 {
+				t.Fatalf("L0 max file = [%s, %s], want [0000000000000007, 0000000000000007]", l0Info.MinTXID, l0Info.MaxTXID)
+			}
+			restoreAndVerifyPageSizeRows(t, db1.Replica, 0, 8192, []string{"v1", "v2", "v3", "v4", "v5", "v6"})
+		})
+	}
+
+	t.Run("TiedL0AndL9HeadPrefersL0", func(t *testing.T) {
+		ctx := t.Context()
+		dbPath := filepath.Join(t.TempDir(), "app.db")
+		replicaDir := filepath.Join(t.TempDir(), "backup")
+		baseClient := file.NewReplicaClient(replicaDir)
+
+		sqldb := testingutil.MustOpenSQLDB(t, dbPath)
+		if _, err := sqldb.ExecContext(ctx, `PRAGMA page_size = 4096; PRAGMA journal_mode = wal; CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('v1');`); err != nil {
+			t.Fatal(err)
+		}
+		testingutil.MustCloseSQLDB(t, sqldb)
+
+		// Sync L9 [1,1], L0 [2,2], and a periodic L9 [1,2] so L0 and L9 tie at TXID 2.
+		db0 := openPageSizeTestDB(t, dbPath, baseClient)
+		if err := db0.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := db0.Replica.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		sqldb = testingutil.MustOpenSQLDB(t, dbPath)
+		if _, err := sqldb.ExecContext(ctx, `INSERT INTO t VALUES ('v2');`); err != nil {
+			t.Fatal(err)
+		}
+		testingutil.MustCloseSQLDB(t, sqldb)
+		if err := db0.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := db0.Replica.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db0.Snapshot(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := db0.Close(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		changeSQLitePageSize(t, dbPath, 8192)
+		if err := db0.ResetLocalState(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		type openCall struct {
+			level          int
+			minTXID        ltx.TXID
+			maxTXID        ltx.TXID
+			offset, length int64
+		}
+		var mu sync.Mutex
+		var opens []openCall
+		recordingClient := &mock.ReplicaClient{
+			LTXFilesFunc: func(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+				return baseClient.LTXFiles(ctx, level, seek, useMetadata)
+			},
+			OpenLTXFileFunc: func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+				mu.Lock()
+				opens = append(opens, openCall{level: level, minTXID: minTXID, maxTXID: maxTXID, offset: offset, length: size})
+				mu.Unlock()
+				return baseClient.OpenLTXFile(ctx, level, minTXID, maxTXID, offset, size)
+			},
+			WriteLTXFileFunc: func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+				return baseClient.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
+			},
+			DeleteLTXFilesFunc: func(ctx context.Context, a []*ltx.FileInfo) error {
+				return baseClient.DeleteLTXFiles(ctx, a)
+			},
+			DeleteAllFunc: func(ctx context.Context) error {
+				return baseClient.DeleteAll(ctx)
+			},
+		}
+
+		db1 := openPageSizeTestDB(t, dbPath, recordingClient)
+		defer testingutil.MustCloseDB(t, db1)
+
+		if err := db1.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := db1.Replica.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// Verify startup staged L0 [2,2] rather than downloading full L9 [1,2],
+		// and skipped any L9 GET because L0 [2,2]'s header already proved 4096 != 8192.
+		mu.Lock()
+		gotOpens := append([]openCall(nil), opens...)
+		mu.Unlock()
+		if len(gotOpens) != 1 {
+			t.Fatalf("OpenLTXFile calls = %+v, want exactly 1 call for L0 [2,2]", gotOpens)
+		}
+		if want := (openCall{level: 0, minTXID: 2, maxTXID: 2, offset: 0, length: 0}); gotOpens[0] != want {
+			t.Fatalf("OpenLTXFile[0] = %+v, want %+v", gotOpens[0], want)
+		}
+
+		snapInfo, err := db1.Replica.MaxLTXFileInfo(ctx, litestream.SnapshotLevel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snapInfo.MinTXID != 1 || snapInfo.MaxTXID != 3 {
+			t.Fatalf("L9 max snapshot = [%s, %s], want [0000000000000001, 0000000000000003]", snapInfo.MinTXID, snapInfo.MaxTXID)
+		}
+		restoreAndVerifyPageSizeRows(t, db1.Replica, 0, 8192, []string{"v1", "v2"})
+	})
+
+	t.Run("HealsPreexistingMismatchedRemoteL0AfterHeaderFailureAndReopen", func(t *testing.T) {
+		ctx := t.Context()
+		dbPath := filepath.Join(t.TempDir(), "app.db")
+		replicaDir := filepath.Join(t.TempDir(), "backup")
+		baseClient := file.NewReplicaClient(replicaDir)
+
+		sqldb := testingutil.MustOpenSQLDB(t, dbPath)
+		if _, err := sqldb.ExecContext(ctx, `PRAGMA page_size = 4096; PRAGMA journal_mode = wal; CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('before');`); err != nil {
+			t.Fatal(err)
+		}
+		testingutil.MustCloseSQLDB(t, sqldb)
+
+		// Sync initial L9 [1,1] (4096).
+		db0 := openPageSizeTestDB(t, dbPath, baseClient)
+		if err := db0.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := db0.Replica.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := db0.Close(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// Simulate a broken remote from an older Litestream release: L9 [1,1] has page size 4096,
+		// while L0 [2,2] already has page size 8192.
+		var buf bytes.Buffer
+		enc, err := ltx.NewEncoder(&buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := enc.EncodeHeader(ltx.Header{
+			Version:   ltx.Version,
+			Flags:     ltx.HeaderFlagNoChecksum,
+			PageSize:  8192,
+			Commit:    1,
+			MinTXID:   2,
+			MaxTXID:   2,
+			Timestamp: time.Now().UnixMilli(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := enc.EncodePage(ltx.PageHeader{Pgno: 1}, make([]byte, 8192)); err != nil {
+			t.Fatal(err)
+		}
+		if err := enc.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := baseClient.WriteLTXFile(ctx, 0, 2, 2, &buf); err != nil {
+			t.Fatal(err)
+		}
+
+		// Change DB to 8192 and reset local state.
+		changeSQLitePageSize(t, dbPath, 8192)
+		if err := db0.ResetLocalState(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// Inject a failure on the L9 snapshot header GET after L0 [2,2] is staged
+		// so both the first Sync() and Close() fail before any snapshot is captured.
+		var failSnapshotHeader atomic.Bool
+		failSnapshotHeader.Store(true)
+		flakyClient := &mock.ReplicaClient{
+			LTXFilesFunc: func(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+				return baseClient.LTXFiles(ctx, level, seek, useMetadata)
+			},
+			OpenLTXFileFunc: func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+				if level == litestream.SnapshotLevel && failSnapshotHeader.Load() {
+					return nil, errors.New("injected transient snapshot header error")
+				}
+				return baseClient.OpenLTXFile(ctx, level, minTXID, maxTXID, offset, size)
+			},
+			WriteLTXFileFunc: func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+				return baseClient.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
+			},
+			DeleteLTXFilesFunc: func(ctx context.Context, a []*ltx.FileInfo) error {
+				return baseClient.DeleteLTXFiles(ctx, a)
+			},
+			DeleteAllFunc: func(ctx context.Context) error {
+				return baseClient.DeleteAll(ctx)
+			},
+		}
+
+		// First attempt stages L0 [2,2] (8192) locally, then fails on the L9 header GET.
+		db1 := openPageSizeTestDB(t, dbPath, flakyClient)
+		if err := db1.Sync(ctx); err == nil || !strings.Contains(err.Error(), "injected transient snapshot header error") {
+			t.Fatalf("first Sync() err = %v, want injected transient snapshot header error", err)
+		}
+		_ = db1.Close(ctx)
+
+		// Verify no snapshot was captured yet and local head is now equal to remote L0 [2,2].
+		failSnapshotHeader.Store(false)
+		db2 := openPageSizeTestDB(t, dbPath, flakyClient)
+		defer testingutil.MustCloseDB(t, db2)
+
+		if pos, err := db2.Pos(); err != nil {
+			t.Fatal(err)
+		} else if pos.TXID != 2 {
+			t.Fatalf("reopened Pos().TXID = %d, want 2 (staged L0 anchor before repair)", pos.TXID)
+		}
+
+		// Reopen with equal head (local [2,2] 8192 == remote [2,2] 8192, remote L9 [1,1] 4096):
+		// startup must still detect the L9 page-size mismatch and force L9 [1,3] (8192).
+		if err := db2.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := db2.Replica.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		snapInfo, err := db2.Replica.MaxLTXFileInfo(ctx, litestream.SnapshotLevel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snapInfo.MinTXID != 1 || snapInfo.MaxTXID != 3 {
+			t.Fatalf("L9 max snapshot = [%s, %s], want [0000000000000001, 0000000000000003]", snapInfo.MinTXID, snapInfo.MaxTXID)
+		}
+
+		restoreAndVerifyPageSizeRows(t, db2.Replica, 0, 8192, []string{"before"})
+	})
+}
+
+// TestDB_PageSizeEqualHeadRestartDeduplicatesL1Listing verifies that on an
+// ordinary equal-head restart (including when L1 is empty), remoteHead caches
+// its L1 listing in db.maxLTXFileInfos so the first Replica.Sync/calcPos does
+// not issue a duplicate remote L1 LIST.
+func TestDB_PageSizeEqualHeadRestartDeduplicatesL1Listing(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "app.db")
+	replicaDir := filepath.Join(t.TempDir(), "backup")
+	baseClient := file.NewReplicaClient(replicaDir)
+
+	sqldb := testingutil.MustOpenSQLDB(t, dbPath)
+	if _, err := sqldb.ExecContext(ctx, `PRAGMA page_size = 4096; PRAGMA journal_mode = wal; CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('v1');`); err != nil {
+		t.Fatal(err)
+	}
+	testingutil.MustCloseSQLDB(t, sqldb)
+
+	// Seed L9 [1,1] and L0 [2,2] with L1 empty.
+	db0 := openPageSizeTestDB(t, dbPath, baseClient)
+	if err := db0.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db0.Replica.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	sqldb = testingutil.MustOpenSQLDB(t, dbPath)
+	if _, err := sqldb.ExecContext(ctx, `INSERT INTO t VALUES ('v2');`); err != nil {
+		t.Fatal(err)
+	}
+	testingutil.MustCloseSQLDB(t, sqldb)
+	if err := db0.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db0.Replica.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db0.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Restart at equal head (TXID 2) with a counting client and verify only one L1 LIST occurs
+	// through the first db.Sync + Replica.Sync.
+	var l1Lists atomic.Int32
+	countingClient := &mock.ReplicaClient{
+		LTXFilesFunc: func(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+			if level == 1 {
+				l1Lists.Add(1)
+			}
+			return baseClient.LTXFiles(ctx, level, seek, useMetadata)
+		},
+		OpenLTXFileFunc: func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+			return baseClient.OpenLTXFile(ctx, level, minTXID, maxTXID, offset, size)
+		},
+		WriteLTXFileFunc: func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+			return baseClient.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
+		},
+		DeleteLTXFilesFunc: func(ctx context.Context, a []*ltx.FileInfo) error {
+			return baseClient.DeleteLTXFiles(ctx, a)
+		},
+		DeleteAllFunc: func(ctx context.Context) error {
+			return baseClient.DeleteAll(ctx)
+		},
+	}
+
+	db1 := openPageSizeTestDB(t, dbPath, countingClient)
+	defer testingutil.MustCloseDB(t, db1)
+
+	if err := db1.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db1.Replica.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := l1Lists.Load(); got != 1 {
+		t.Fatalf("L1 LTXFiles calls across equal-head restart + first Replica.Sync = %d, want 1", got)
 	}
 }

@@ -248,6 +248,17 @@ type syncState struct {
 	truncatePassiveFailed bool
 	walContinuityVerified bool
 
+	// forceSnapshot forces the next sync to write a full snapshot (MinTXID=1)
+	// uploaded directly to L9, e.g. when the remote L9 snapshot has a different
+	// page size than the current database or when resuming past a compacted
+	// remote head (L1-L8) without staging a multi-TXID file as a local anchor.
+	forceSnapshot bool
+
+	// baseTXID is the minimum predecessor TXID for the next sync when resuming
+	// past a compacted remote head (L1-L8) without a local L0 anchor. Cleared
+	// once a MinTXID=1 snapshot advances the local position past it.
+	baseTXID ltx.TXID
+
 	// syncedSinceCheckpoint tracks whether any data has been synced since
 	// the last checkpoint. Used to prevent time-based checkpoints from
 	// triggering when there are no actual database changes, which would
@@ -2159,9 +2170,11 @@ func (db *DB) ensureWALExists(ctx context.Context) (err error) {
 }
 
 // checkDatabaseBehindReplica detects when local LTX state lags the replica's
-// durable head (e.g. after restoring to a fresh volume, issue #781). It stages
-// the remote head file (from L0 or L9) as the local L0 anchor and seeds the
-// replica position so the next sync continues the same lineage monotonically.
+// durable head across all levels L0-L9 (e.g. after restoring to a fresh volume,
+// issue #781) and verifies that the remote L9 snapshot's page size matches the
+// current database. For L0/L9 heads it stages the remote head as the local L0
+// anchor; for compacted L1-L8 heads it records baseTXID and forces a MinTXID=1
+// snapshot at MaxTXID+1 without staging a multi-TXID file in L0.
 func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 	// Get database position from local L0 files
 	dbPos, err := db.Pos()
@@ -2169,80 +2182,145 @@ func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 		return fmt.Errorf("get database position: %w", err)
 	}
 
-	// Check both L0 and L9 so a snapshot-only replica head is not treated as empty.
-	headInfo, headLevel, err := db.Replica.remoteHead(ctx)
+	// Check all levels L0-L9 so compacted or snapshot-only heads are not missed.
+	headInfo, headLevel, snapInfo, err := db.Replica.remoteHead(ctx)
 	if err != nil {
 		return fmt.Errorf("get replica head: %w", err)
 	} else if headInfo.MaxTXID == 0 {
 		return nil // No remote replica data yet
 	}
 
-	// Check if database is behind replica
-	if dbPos.TXID >= headInfo.MaxTXID {
-		return nil // Database is ahead or equal
+	// If local state is behind the replica's durable head, catch up the local
+	// anchor (for L0/L9) or advance baseTXID (for compacted L1-L8).
+	if dbPos.TXID < headInfo.MaxTXID {
+		db.Logger.Info("detected database behind replica",
+			"db_txid", dbPos.TXID,
+			"replica_txid", headInfo.MaxTXID,
+			"replica_level", headLevel)
+
+		// Clear local L0 files
+		l0Dir := db.LTXLevelDir(0)
+		if err := os.RemoveAll(l0Dir); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove L0 directory: %w", err)
+		}
+		db.invalidatePosCache()
+		if err := internal.MkdirAll(l0Dir, db.dirInfo); err != nil {
+			return fmt.Errorf("recreate L0 directory: %w", err)
+		}
+
+		// Compacted L1-L8 files have [m, n] ranges that openLevel0Anchor cannot
+		// open as ordinary L0 anchors. Advance baseTXID to headInfo.MaxTXID and
+		// force a full MinTXID=1 snapshot at MaxTXID+1 instead of staging [m, n].
+		if headLevel != 0 && headLevel != SnapshotLevel {
+			db.syncState.baseTXID = headInfo.MaxTXID
+			db.syncState.forceSnapshot = true
+			db.Replica.SetPos(ltx.Pos{TXID: headInfo.MaxTXID})
+			db.Logger.Info("remote head is compacted, forcing full snapshot after durable head",
+				"min_txid", headInfo.MinTXID,
+				"max_txid", headInfo.MaxTXID,
+				"ltx_level", headLevel)
+			return nil
+		}
+
+		minTXID, maxTXID := headInfo.MinTXID, headInfo.MaxTXID
+		reader, err := db.Replica.Client.OpenLTXFile(ctx, headLevel, minTXID, maxTXID, 0, 0)
+		if err != nil {
+			return fmt.Errorf("open remote head file: %w", err)
+		}
+		defer func() { _ = reader.Close() }()
+
+		// Write to temp file and atomically rename
+		localPath := db.LTXPath(0, minTXID, maxTXID)
+		tmpPath := localPath + ".tmp"
+
+		tmpFile, err := os.Create(tmpPath)
+		if err != nil {
+			return fmt.Errorf("create temp L0 file: %w", err)
+		}
+		defer func() { _ = os.Remove(tmpPath) }() // Clean up temp file on error
+
+		if _, err := io.Copy(tmpFile, reader); err != nil {
+			_ = tmpFile.Close()
+			return fmt.Errorf("copy head file: %w", err)
+		}
+
+		if err := tmpFile.Sync(); err != nil {
+			_ = tmpFile.Close()
+			return fmt.Errorf("sync L0 file: %w", err)
+		}
+
+		if err := tmpFile.Close(); err != nil {
+			return fmt.Errorf("close L0 file: %w", err)
+		}
+
+		// Atomically rename temp file to final path
+		if err := os.Rename(tmpPath, localPath); err != nil {
+			return fmt.Errorf("rename L0 file: %w", err)
+		}
+		db.invalidatePosCache()
+
+		// Seed replica position to the staged head; safe because L0 was just cleared
+		// down to this single anchor, avoiding re-uploading a snapshot head (k > 1).
+		db.Replica.SetPos(ltx.Pos{TXID: maxTXID})
+		dbPos = ltx.Pos{TXID: maxTXID}
+
+		db.Logger.Info("fetched replica head file",
+			"min_txid", minTXID,
+			"max_txid", maxTXID,
+			"ltx_level", headLevel)
 	}
 
-	db.Logger.Info("detected database behind replica",
-		"db_txid", dbPos.TXID,
-		"replica_txid", headInfo.MaxTXID,
-		"replica_level", headLevel)
+	// Ensure the remote L9 snapshot's page size matches the current database.
+	// This runs for both behind-replica and equal-head startups so that a
+	// transient header GET failure, restart before first capture, or upgrade
+	// with an already-staged mismatched chain still recovers.
+	return db.checkRemoteSnapshotPageSize(ctx, dbPos.TXID, snapInfo)
+}
 
-	// Clear local L0 files
-	l0Dir := db.LTXLevelDir(0)
-	if err := os.RemoveAll(l0Dir); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("remove L0 directory: %w", err)
-	}
-	db.invalidatePosCache()
-	if err := internal.MkdirAll(l0Dir, db.dirInfo); err != nil {
-		return fmt.Errorf("recreate L0 directory: %w", err)
+// checkRemoteSnapshotPageSize checks whether the latest remote L9 snapshot has
+// a different page size than the current database. It inspects the local L0
+// anchor first to avoid a remote GET when the local anchor already proves a
+// mismatch or is itself a matching MinTXID=1 snapshot at/ahead of snapInfo.
+func (db *DB) checkRemoteSnapshotPageSize(ctx context.Context, localTXID ltx.TXID, snapInfo ltx.FileInfo) error {
+	if snapInfo.MaxTXID == 0 {
+		return nil
 	}
 
-	minTXID, maxTXID := headInfo.MinTXID, headInfo.MaxTXID
-	reader, err := db.Replica.Client.OpenLTXFile(ctx, headLevel, minTXID, maxTXID, 0, 0)
+	if localTXID > 0 {
+		f, anchorMinTXID, err := db.openLevel0Anchor(localTXID)
+		if err == nil {
+			dec := ltx.NewDecoder(f)
+			decodeErr := dec.DecodeHeader()
+			_ = f.Close()
+			if decodeErr == nil {
+				// If the local anchor already has a different page size,
+				// verifyWithExecutor will force a MinTXID=1 snapshot without
+				// needing a remote GET.
+				if dec.Header().PageSize != uint32(db.pageSize) {
+					return nil
+				}
+				// If the local anchor is itself a MinTXID=1 snapshot covering
+				// at least snapInfo.MaxTXID with matching page size, no remote
+				// GET is needed.
+				if anchorMinTXID == 1 && localTXID >= snapInfo.MaxTXID {
+					return nil
+				}
+			}
+		}
+	}
+
+	snapInfo.Level = SnapshotLevel
+	snapHdr, err := FetchLTXHeader(ctx, db.Replica.Client, &snapInfo)
 	if err != nil {
-		return fmt.Errorf("open remote head file: %w", err)
+		return fmt.Errorf("fetch remote snapshot header: %w", err)
 	}
-	defer func() { _ = reader.Close() }()
-
-	// Write to temp file and atomically rename
-	localPath := db.LTXPath(0, minTXID, maxTXID)
-	tmpPath := localPath + ".tmp"
-
-	tmpFile, err := os.Create(tmpPath)
-	if err != nil {
-		return fmt.Errorf("create temp L0 file: %w", err)
+	if snapHdr.PageSize != uint32(db.pageSize) {
+		db.syncState.forceSnapshot = true
+		db.Logger.Info("remote snapshot page size differs from database, forcing full snapshot",
+			"snapshot_page_size", snapHdr.PageSize,
+			"page_size", db.pageSize,
+			"snapshot_max_txid", snapInfo.MaxTXID)
 	}
-	defer func() { _ = os.Remove(tmpPath) }() // Clean up temp file on error
-
-	if _, err := io.Copy(tmpFile, reader); err != nil {
-		_ = tmpFile.Close()
-		return fmt.Errorf("copy head file: %w", err)
-	}
-
-	if err := tmpFile.Sync(); err != nil {
-		_ = tmpFile.Close()
-		return fmt.Errorf("sync L0 file: %w", err)
-	}
-
-	if err := tmpFile.Close(); err != nil {
-		return fmt.Errorf("close L0 file: %w", err)
-	}
-
-	// Atomically rename temp file to final path
-	if err := os.Rename(tmpPath, localPath); err != nil {
-		return fmt.Errorf("rename L0 file: %w", err)
-	}
-	db.invalidatePosCache()
-
-	// Seed replica position to the staged head; safe because L0 was just cleared
-	// down to this single anchor, avoiding re-uploading a snapshot head (k > 1).
-	db.Replica.SetPos(ltx.Pos{TXID: maxTXID})
-
-	db.Logger.Info("fetched replica head file",
-		"min_txid", minTXID,
-		"max_txid", maxTXID,
-		"ltx_level", headLevel)
-
 	return nil
 }
 
@@ -2272,6 +2350,14 @@ func (db *DB) verifyWithExecutor(ctx context.Context, exec *syncExecutor, proof 
 	frameSize := int64(db.pageSize + WALFrameHeaderSize)
 	info.snapshotting = true
 
+	if exec.state.forceSnapshot {
+		info.offset = WALHeaderSize
+		info.forceSnapshot = true
+		info.resetWAL = true
+		info.reason = "remote snapshot page size mismatch"
+		return info, nil
+	}
+
 	if exec.pos.TXID == 0 {
 		info.offset = WALHeaderSize
 		exec.state.walContinuityVerified = true
@@ -2291,6 +2377,16 @@ func (db *DB) verifyWithExecutor(ctx context.Context, exec *syncExecutor, proof 
 		ltxPath := db.LTXPath(0, minTXID, exec.pos.TXID)
 		ltxErr := NewLTXError("decode", ltxPath, 0, uint64(minTXID), uint64(exec.pos.TXID), fmt.Errorf("%w: %w", ErrLTXCorrupted, err))
 		return info, ltxErr
+	}
+	if dec.Header().PageSize != uint32(db.pageSize) {
+		info.offset = WALHeaderSize
+		info.forceSnapshot = true
+		info.resetWAL = true
+		info.reason = fmt.Sprintf("page size changed: %d -> %d", dec.Header().PageSize, db.pageSize)
+		db.Logger.Info("database page size changed, forcing full snapshot",
+			"prev_page_size", dec.Header().PageSize,
+			"page_size", db.pageSize)
+		return info, nil
 	}
 	info.offset = dec.Header().WALOffset + dec.Header().WALSize
 	info.salt1 = dec.Header().WALSalt1
@@ -2485,13 +2581,14 @@ func (db *DB) lastPageMatch(ctx context.Context, dec *ltx.Decoder, prevWALOffset
 }
 
 type syncInfo struct {
-	offset       int64 // end of the previous LTX read
-	salt1        uint32
-	salt2        uint32
-	prevCommit   uint32
-	snapshotting bool   // if true, a full snapshot is required
-	reason       string // reason for snapshot
-	resetWAL     bool
+	offset        int64 // end of the previous LTX read
+	salt1         uint32
+	salt2         uint32
+	prevCommit    uint32
+	snapshotting  bool   // if true, a full snapshot is required
+	forceSnapshot bool   // if true, write MinTXID=1 snapshot for L9
+	reason        string // reason for snapshot
+	resetWAL      bool
 }
 
 type syncResult struct {
@@ -2508,6 +2605,10 @@ type syncResult struct {
 func (db *DB) applySyncResult(state *syncState, result syncResult) {
 	if result.resetWAL {
 		state.truncatePassiveFailed = false
+	}
+	if result.synced && result.pos != nil && result.l0FileInfo == nil {
+		state.forceSnapshot = false
+		state.baseTXID = 0
 	}
 	state.lastSyncedWALOffset = result.newWALSize
 	state.syncedToWALEnd = result.syncedToWALEnd
@@ -2577,6 +2678,10 @@ func (exec *syncExecutor) applySyncResult(result syncResult) {
 	if result.resetWAL {
 		exec.state.truncatePassiveFailed = false
 	}
+	if result.synced && result.pos != nil && result.l0FileInfo == nil {
+		exec.state.forceSnapshot = false
+		exec.state.baseTXID = 0
+	}
 	exec.state.lastSyncedWALOffset = result.newWALSize
 	exec.state.syncedToWALEnd = result.syncedToWALEnd
 	if result.pos != nil {
@@ -2601,7 +2706,7 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 	}
 
 	// Determine the next sequential transaction ID.
-	txID := exec.pos.TXID + 1
+	txID := max(exec.pos.TXID, exec.state.baseTXID) + 1
 	db.setSyncDiagPhase(diagPhaseSyncOpenLTX,
 		func(s *diagState) {
 			s.txID = txID
@@ -2610,6 +2715,9 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 		})
 
 	minTXID := txID
+	if info.forceSnapshot {
+		minTXID = 1
+	}
 	filename := db.LTXPath(0, minTXID, txID)
 
 	logArgs := []any{
@@ -2919,9 +3027,10 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 	}
 
 	result.synced = true
-	// The initial image goes directly to L9. All later files, including
+	// Sync-path snapshots ([1, txID], including the initial [1,1] base and
+	// page-size change snapshots) go directly to L9. All other files, including
 	// checkpoint-boundary images, advance the L0 compaction cache.
-	if txID > 1 {
+	if minTXID > 1 {
 		result.l0FileInfo = &ltx.FileInfo{
 			Level:     0,
 			MinTXID:   txID,
