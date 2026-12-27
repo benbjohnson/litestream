@@ -95,8 +95,8 @@ func CleanSourcePath(src *slog.Source) {
 	moduleName := strings.TrimSuffix(modulePrefix, "/")
 	if idx := strings.Index(src.File, moduleName+"@"); idx >= 0 {
 		rest := src.File[idx+len(moduleName):]
-		if slashIdx := strings.Index(rest, "/"); slashIdx >= 0 {
-			src.File = rest[slashIdx+1:]
+		if _, after, ok := strings.Cut(rest, "/"); ok {
+			src.File = after
 		}
 		return
 	}

@@ -279,8 +279,7 @@ func TestResumableReader(t *testing.T) {
 }
 
 func TestResumableReader_CloseWhileReopening(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	openStarted := make(chan struct{})
 	continueOpen := make(chan struct{})
@@ -712,8 +711,7 @@ func (s *silentAfterN) Read(p []byte) (int, error) {
 }
 
 func TestResumableReader_CloseUnblocksStalledRead(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	started, done := make(chan struct{}), make(chan struct{})
 	var opens atomic.Int32
 	stream := &blockedReadCloser{started: started, done: done}

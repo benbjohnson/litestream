@@ -212,7 +212,7 @@ func insertLargeRows(dbPath string, rows int, blobSize int) error {
 		return err
 	}
 
-	for i := 0; i < rows; i++ {
+	for range rows {
 		if _, err := sqlDB.Exec(`INSERT INTO drop_test(data) VALUES (randomblob(?));`, blobSize); err != nil {
 			return err
 		}
@@ -265,7 +265,7 @@ func (c *toxiproxyClient) createProxy(t *testing.T, name, listen, upstream strin
 
 func (c *toxiproxyClient) addResetPeerToxic(t *testing.T, proxy, name string, timeoutMS int) {
 	t.Helper()
-	payload := map[string]interface{}{
+	payload := map[string]any{
 		"name":     name,
 		"type":     "reset_peer",
 		"stream":   "downstream",
@@ -294,7 +294,7 @@ func (c *toxiproxyClient) removeToxic(t *testing.T, proxy, name string) {
 	}
 }
 
-func (c *toxiproxyClient) postJSON(t *testing.T, path string, payload interface{}, expectedStatus int) {
+func (c *toxiproxyClient) postJSON(t *testing.T, path string, payload any, expectedStatus int) {
 	t.Helper()
 	body, err := json.Marshal(payload)
 	if err != nil {

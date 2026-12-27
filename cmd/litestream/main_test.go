@@ -26,6 +26,7 @@ import (
 	"github.com/benbjohnson/litestream/nats"
 	"github.com/benbjohnson/litestream/s3"
 	"github.com/benbjohnson/litestream/sftp"
+	"github.com/benbjohnson/litestream/webdav"
 )
 
 func TestMain_RunHelp(t *testing.T) {
@@ -238,6 +239,63 @@ dbs:
 		}
 	})
 
+	// ${VAR:-default} uses VAR when it is set and non-empty, like a POSIX shell.
+	t.Run("ExpandEnvDefault", func(t *testing.T) {
+		t.Setenv("LITESTREAM_TEST_SET_0918", "/path/to/db")
+		t.Setenv("LITESTREAM_TEST_EMPTY_0918", "")
+		t.Setenv("LITESTREAM_TEST_UNSET_0918", "")
+		if err := os.Unsetenv("LITESTREAM_TEST_UNSET_0918"); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PID", "not-the-process-id")
+
+		pid := strconv.Itoa(os.Getpid())
+		filename := filepath.Join(t.TempDir(), "litestream.yml")
+		if err := os.WriteFile(filename, []byte(`
+dbs:
+  - path: ${LITESTREAM_TEST_SET_0918:-/fallback/db}
+    replicas:
+      - url: ${LITESTREAM_TEST_UNSET_0918:-file:///fallback}
+      - url: data/${LITESTREAM_TEST_UNSET_0918:-app}.db
+      - url: ${LITESTREAM_TEST_EMPTY_0918:-file:///empty-fallback}
+      - url: prefix/${LITESTREAM_TEST_UNSET_0918:-}/suffix
+      - url: ${LITESTREAM_TEST_UNSET_0918:-a:b:-c}
+      - url: file:///tmp/$PID/${PID}/${PID:-fallback}
+      - url: prefix/${:-default}/suffix
+`[1:]), 0666); err != nil {
+			t.Fatal(err)
+		}
+
+		config, err := main.ReadConfigFile(filename, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := config.DBs[0].Path, `/path/to/db`; got != want {
+			t.Errorf("DB.Path=%q, want %q", got, want)
+		}
+		if got, want := config.DBs[0].Replicas[0].URL, `file:///fallback`; got != want {
+			t.Errorf("Replica[0].URL=%q, want %q", got, want)
+		}
+		if got, want := config.DBs[0].Replicas[1].URL, `data/app.db`; got != want {
+			t.Errorf("Replica[1].URL=%q, want %q", got, want)
+		}
+		if got, want := config.DBs[0].Replicas[2].URL, `file:///empty-fallback`; got != want {
+			t.Errorf("Replica[2].URL=%q, want %q", got, want)
+		}
+		if got, want := config.DBs[0].Replicas[3].URL, `prefix//suffix`; got != want {
+			t.Errorf("Replica[3].URL=%q, want %q", got, want)
+		}
+		if got, want := config.DBs[0].Replicas[4].URL, `a:b:-c`; got != want {
+			t.Errorf("Replica[4].URL=%q, want %q", got, want)
+		}
+		if got, want := config.DBs[0].Replicas[5].URL, "file:///tmp/"+pid+"/"+pid+"/"+pid; got != want {
+			t.Errorf("Replica[5].URL=%q, want %q", got, want)
+		}
+		if got, want := config.DBs[0].Replicas[6].URL, "prefix/"+os.Getenv(":-default")+"/suffix"; got != want {
+			t.Errorf("Replica[6].URL=%q, want %q", got, want)
+		}
+	})
+
 	// Ensure environment variables are not expanded.
 	t.Run("NoExpandEnv", func(t *testing.T) {
 		os.Setenv("LITESTREAM_TEST_9847533", "s3://foo/bar")
@@ -411,7 +469,7 @@ dbs:
 			}
 
 			var got []string
-			for _, line := range strings.Split(output, "\n") {
+			for line := range strings.SplitSeq(output, "\n") {
 				if !strings.Contains(line, warnMsg) {
 					continue
 				}
@@ -701,6 +759,33 @@ func TestNewGSReplicaFromConfig(t *testing.T) {
 	}
 }
 
+func TestNewWebDAVReplicaFromConfig_Timeout(t *testing.T) {
+	config, err := main.ParseConfig(strings.NewReader(`
+dbs:
+  - path: /tmp/db
+    replica:
+      url: webdavs://example.com/db
+      timeout: 5m
+  - path: /tmp/db-default
+    replica:
+      url: webdavs://example.com/db-default
+`), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for i, want := range []time.Duration{5 * time.Minute, webdav.DefaultTimeout} {
+		r, err := main.NewReplicaFromConfig(config.DBs[i].Replica, nil)
+		if err != nil {
+			t.Fatal(err)
+		} else if client, ok := r.Client.(*webdav.ReplicaClient); !ok {
+			t.Fatal("unexpected replica type")
+		} else if got := client.Timeout; got != want {
+			t.Errorf("dbs[%d]: Timeout=%s, want %s", i, got, want)
+		}
+	}
+}
+
 func TestNewNATSReplicaFromConfig_TLS(t *testing.T) {
 	config, err := main.ParseConfig(strings.NewReader(`
 dbs:
@@ -915,6 +1000,58 @@ func TestNewReplicaFromConfig_AgeEncryption(t *testing.T) {
 			t.Fatalf("unexpected error when age configuration is not present: %v", err)
 		}
 	})
+}
+
+func TestConfig_SnapshotRetentionCompactionWarnings(t *testing.T) {
+	t.Setenv("LOG_LEVEL", "")
+	stderr, err := os.Create(filepath.Join(t.TempDir(), "stderr"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalStderr, originalLogger := os.Stderr, slog.Default()
+	t.Cleanup(func() {
+		os.Stderr = originalStderr
+		slog.SetDefault(originalLogger)
+		if err := stderr.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	os.Stderr = stderr
+
+	const config = `
+levels:
+  - interval: 1h
+  - interval: 2h
+  - interval: 3h
+snapshot:
+  interval: 1h
+  retention: 2h
+dbs:
+  - path: /tmp/test.db
+    snapshot:
+      retention: 1h
+`
+	if _, err := main.ParseConfig(strings.NewReader(config), false); err != nil {
+		t.Fatal(err)
+	}
+	output, err := os.ReadFile(stderr.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
+	wantFields := []string{
+		"field=snapshot.retention retention=2h0m0s ltx_level=3 interval=3h0m0s",
+		"field=dbs[/tmp/test.db].snapshot.retention retention=1h0m0s ltx_level=2 interval=2h0m0s",
+		"field=dbs[/tmp/test.db].snapshot.retention retention=1h0m0s ltx_level=3 interval=3h0m0s",
+	}
+	if len(lines) != len(wantFields) {
+		t.Fatalf("expected %d warnings, got %q", len(wantFields), output)
+	}
+	for i, fields := range wantFields {
+		if !strings.Contains(lines[i], `level=WARN msg="snapshot retention is shorter than compaction level interval" `+fields) {
+			t.Errorf("unexpected warning: %s", lines[i])
+		}
+	}
 }
 
 // TestConfig_Validate_SnapshotIntervals tests validation of snapshot intervals
@@ -3644,16 +3781,7 @@ func createSQLiteDB(t *testing.T, path string) {
 		t.Fatalf("failed to create directory %s: %v", dir, err)
 	}
 
-	file, err := os.Create(path)
-	if err != nil {
-		t.Fatalf("failed to create file %s: %v", path, err)
-	}
-	defer file.Close()
-
-	// Write SQLite header
-	if _, err := file.Write([]byte("SQLite format 3\x00")); err != nil {
-		t.Fatalf("failed to write SQLite header: %v", err)
-	}
+	createWALSQLiteDB(t, path, "initial")
 }
 
 func TestNewS3ReplicaClientFromConfig(t *testing.T) {
@@ -4158,6 +4286,12 @@ dbs:
       - type: s3
         bucket: my-bucket-3
         # Should inherit all other global settings
+
+  # Database 4: URL region is overridden by inherited global region
+  - path: /tmp/db4.sqlite
+    replica:
+      type: s3
+      url: s3://my-bucket-4?region=eu-west-1
 `[1:]), 0666); err != nil {
 			t.Fatal(err)
 		}
@@ -4271,6 +4405,22 @@ dbs:
 		}
 		if got, want := replica3.Bucket, "my-bucket-3"; got != want {
 			t.Errorf("replica3.Bucket=%v, want %v", got, want)
+		}
+
+		// Test Database 4: Inherited global YAML region overrides URL ?region=
+		db4 := config.DBs[3]
+		if db4.Replica == nil {
+			t.Fatal("db4.Replica is nil")
+		}
+		client4, err := main.NewS3ReplicaClientFromConfig(db4.Replica, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := client4.Region, "us-west-2"; got != want {
+			t.Errorf("client4.Region=%v, want %v from global config", got, want)
+		}
+		if got, want := client4.Bucket, "my-bucket-4"; got != want {
+			t.Errorf("client4.Bucket=%v, want %v", got, want)
 		}
 	})
 
@@ -4594,6 +4744,44 @@ func TestNewS3ReplicaFromConfig_PutObjectContentMD5(t *testing.T) {
 			}
 			if client.PutObjectContentMD5 != tt.want {
 				t.Errorf("PutObjectContentMD5 = %v, want %v", client.PutObjectContentMD5, tt.want)
+			}
+		})
+	}
+}
+
+func TestNewS3ReplicaFromConfig_CAFile(t *testing.T) {
+	u, err := user.Current()
+	if err != nil {
+		t.Fatalf("user.Current: %v", err)
+	}
+	homeDir := u.HomeDir
+
+	for _, tt := range []struct {
+		name    string
+		global  string
+		replica string
+		want    string
+	}{
+		{name: "Default", replica: "url: s3://bucket/db"},
+		{name: "ReplicaYAML", replica: "type: s3\n      bucket: bucket\n      ca-file: /etc/ssl/private-ca.pem", want: "/etc/ssl/private-ca.pem"},
+		{name: "GlobalInherited", global: "ca-file: /etc/ssl/global-ca.pem", replica: "url: s3://bucket/db", want: "/etc/ssl/global-ca.pem"},
+		{name: "ReplicaOverridesGlobal", global: "ca-file: /etc/ssl/global-ca.pem", replica: "url: s3://bucket/db\n      ca-file: /etc/ssl/replica-ca.pem", want: "/etc/ssl/replica-ca.pem"},
+		{name: "QueryHyphenated", replica: "url: s3://bucket/db?ca-file=/etc/ssl/query-ca.pem", want: "/etc/ssl/query-ca.pem"},
+		{name: "QueryCamelCase", replica: "url: s3://bucket/db?caFile=/etc/ssl/query-ca.pem", want: "/etc/ssl/query-ca.pem"},
+		{name: "ConfigOverridesQuery", replica: "url: s3://bucket/db?ca-file=/etc/ssl/query-ca.pem\n      ca-file: /etc/ssl/config-ca.pem", want: "/etc/ssl/config-ca.pem"},
+		{name: "HomeDirExpansion", replica: "type: s3\n      bucket: bucket\n      ca-file: ~/certs/ca.pem", want: filepath.Join(homeDir, "certs", "ca.pem")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			config, err := main.ParseConfig(strings.NewReader(tt.global+"\ndbs:\n  - path: /tmp/ca.db\n    replica:\n      "+tt.replica+"\n"), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client, err := main.NewS3ReplicaClientFromConfig(config.DBs[0].Replica, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if client.CAFile != tt.want {
+				t.Errorf("CAFile = %q, want %q", client.CAFile, tt.want)
 			}
 		})
 	}

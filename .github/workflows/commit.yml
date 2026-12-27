@@ -87,6 +87,14 @@ jobs:
 
       - run: go test -tags vfs -race -count=1 .
 
+      - name: Install SQLite CLI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y sqlite3
+
+      - name: Run VFS extension tests
+        run: go test -tags vfs -race -count=1 ./cmd/litestream-vfs
+
   build-windows:
     name: Build Windows
     runs-on: ubuntu-latest
@@ -210,9 +218,10 @@ jobs:
       - run: go test -v ./s3
       - run: go test -v ./sftp
       - run: go test -v ./cmd/litestream
+      - run: go test -race -count=1 ./cmd/s3lease
 
       - name: Test v0.3 WAL ordering on 32-bit
-        run: CGO_ENABLED=0 GOOS=linux GOARCH=386 go test -v ./file ./s3 -run '^TestReplicaClient_WALSegmentsV3$'
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=386 go test -v ./file ./s3 -run '^(TestReplicaClient_WALSegmentsV3|FuzzV3WALSegmentOrdering)$'
 
   ltx-behavioral-gate:
     name: LTX Behavioral Gate (short)
@@ -236,7 +245,7 @@ jobs:
           LOG_LEVEL: DEBUG
         run: |
           go test -tags 'integration,soak' \
-            -run '^TestLTXBehavior$' \
+            -run '^TestLTXBehavior($|_ProfileConfigIsolation$)' \
             -short -v -timeout 15m \
             ./tests/integration/
 

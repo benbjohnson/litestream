@@ -333,10 +333,3 @@ func TestDatabaseDeletion(t *testing.T) {
 // TestReplicaFailover was removed because Litestream no longer supports
 // multiple replicas on a single database (see cmd/litestream/main.go).
 // The bash script test-replica-failover.sh was also non-functional.
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}

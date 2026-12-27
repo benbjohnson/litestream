@@ -139,7 +139,7 @@ func CreateDatabaseWithData(t *testing.T, dbPath string, rowCount int) error {
 		return fmt.Errorf("prepare statement: %w", err)
 	}
 
-	for i := 0; i < rowCount; i++ {
+	for i := range rowCount {
 		if _, err := stmt.Exec(fmt.Sprintf("test data %d", i)); err != nil {
 			tx.Rollback()
 			return fmt.Errorf("insert row %d: %w", i, err)
@@ -185,20 +185,13 @@ func WaitForDatabaseInReplica(t *testing.T, replicaPath, dbPath string, timeout 
 			}
 
 			// Check if this directory matches the database name and has LTX files
+			// at any compaction level (see ltxFilesAllLevels).
 			if info.IsDir() && filepath.Base(path) == dbName {
-				ltxDir := filepath.Join(path, "ltx", "0")
-				if _, err := os.Stat(ltxDir); err == nil {
-					entries, err := os.ReadDir(ltxDir)
-					if err == nil {
-						for _, entry := range entries {
-							if strings.HasSuffix(entry.Name(), ".ltx") {
-								relPath, _ := filepath.Rel(replicaPath, path)
-								t.Logf("Database %s detected in replica at %s (found %s)", dbName, relPath, entry.Name())
-								found = true
-								return nil
-							}
-						}
-					}
+				if matches := ltxFilesAllLevels(path); len(matches) > 0 {
+					relPath, _ := filepath.Rel(replicaPath, path)
+					t.Logf("Database %s detected in replica at %s (found %s)", dbName, relPath, filepath.Base(matches[0]))
+					found = true
+					return nil
 				}
 			}
 			return nil
@@ -256,9 +249,8 @@ func CountDatabasesInReplica(replicaPath string) (int, error) {
 		if !entry.IsDir() {
 			continue
 		}
-		// Check if this database directory has LTX files
-		ltxDir := filepath.Join(replicaPath, entry.Name(), "ltx", "0")
-		if countLTXFiles(ltxDir) > 0 {
+		// Count a database as replicated if it has LTX files at any level.
+		if len(ltxFilesAllLevels(filepath.Join(replicaPath, entry.Name()))) > 0 {
 			count++
 		}
 	}
@@ -282,10 +274,8 @@ func StartContinuousWrites(ctx context.Context, t *testing.T, dbPath string, wri
 
 	ctx, cancel := context.WithCancel(ctx)
 	wg := &sync.WaitGroup{}
-	wg.Add(1)
 
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		defer sqlDB.Close()
 
 		ticker := time.NewTicker(time.Second / time.Duration(writesPerSec))
@@ -305,7 +295,7 @@ func StartContinuousWrites(ctx context.Context, t *testing.T, dbPath string, wri
 				}
 			}
 		}
-	}()
+	})
 
 	return wg, cancel, nil
 }
@@ -318,7 +308,7 @@ func CreateMultipleDatabasesConcurrently(t *testing.T, dirPath string, count int
 	var mu sync.Mutex
 	paths := make([]string, 0, count)
 
-	for i := 0; i < count; i++ {
+	for i := range count {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()

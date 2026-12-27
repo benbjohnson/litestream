@@ -37,7 +37,7 @@ func TestRestore_FormatConsistency(t *testing.T) {
 	if _, err := sqldb.ExecContext(ctx, `CREATE TABLE compat_test(id INTEGER PRIMARY KEY, data TEXT);`); err != nil {
 		t.Fatalf("create table: %v", err)
 	}
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		if _, err := sqldb.ExecContext(ctx, `INSERT INTO compat_test(data) VALUES(?);`, fmt.Sprintf("data-%d", i)); err != nil {
 			t.Fatalf("insert: %v", err)
 		}
@@ -134,8 +134,8 @@ func TestRestore_MultipleSyncs(t *testing.T) {
 
 	// Perform multiple sync cycles
 	const syncCycles = 50
-	for batch := 0; batch < syncCycles; batch++ {
-		for i := 0; i < 10; i++ {
+	for batch := range syncCycles {
+		for range 10 {
 			if _, err := sqldb.ExecContext(ctx, `INSERT INTO sync_test(batch, data) VALUES(?, randomblob(500));`, batch); err != nil {
 				t.Fatalf("insert: %v", err)
 			}
@@ -405,7 +405,7 @@ func TestBinaryCompatibility_CLIRestore(t *testing.T) {
 	if _, err := sqldb.ExecContext(ctx, `CREATE TABLE cli_test(id INTEGER PRIMARY KEY, value TEXT);`); err != nil {
 		t.Fatalf("create table: %v", err)
 	}
-	for i := 0; i < 50; i++ {
+	for i := range 50 {
 		if _, err := sqldb.ExecContext(ctx, `INSERT INTO cli_test(value) VALUES(?);`, fmt.Sprintf("value-%d", i)); err != nil {
 			t.Fatalf("insert: %v", err)
 		}
@@ -566,8 +566,8 @@ func TestCompaction_Compatibility(t *testing.T) {
 	}
 
 	// Generate many syncs to create L0 files
-	for batch := 0; batch < 20; batch++ {
-		for i := 0; i < 5; i++ {
+	for range 20 {
+		for range 5 {
 			if _, err := sqldb.ExecContext(ctx, `INSERT INTO compact_test(data) VALUES(randomblob(1000));`); err != nil {
 				t.Fatalf("insert: %v", err)
 			}

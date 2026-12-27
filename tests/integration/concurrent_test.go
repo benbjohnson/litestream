@@ -57,7 +57,7 @@ func TestRapidCheckpoints(t *testing.T) {
 	data := make([]byte, 4096)
 	checkpointCount := 0
 
-	for i := 0; i < 1000; i++ {
+	for i := range 1000 {
 		if _, err := sqlDB.Exec(
 			"INSERT INTO checkpoint_test (data, timestamp) VALUES (?, ?)",
 			data,
@@ -271,7 +271,7 @@ func TestConcurrentOperations(t *testing.T) {
 	dbCount := 3
 	dbs := make([]*TestDB, dbCount)
 
-	for i := 0; i < dbCount; i++ {
+	for i := range dbCount {
 		dbs[i] = SetupTestDB(t, fmt.Sprintf("concurrent-%d", i))
 		defer dbs[i].Cleanup()
 	}
@@ -318,7 +318,7 @@ func TestConcurrentOperations(t *testing.T) {
 		}(i, db)
 	}
 
-	for i := 0; i < dbCount; i++ {
+	for i := range dbCount {
 		if err := <-done; err != nil && ctx.Err() == nil {
 			t.Logf("Load generation %d had error: %v", i, err)
 		}
@@ -418,7 +418,7 @@ func TestBusyTimeout(t *testing.T) {
 		t.Fatalf("Failed to begin transaction: %v", err)
 	}
 
-	for i := 0; i < 500; i++ {
+	for i := range 500 {
 		if _, err := tx.Exec(
 			"INSERT INTO test_data (data, created_at) VALUES (?, ?)",
 			fmt.Sprintf("busy test %d", i),

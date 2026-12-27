@@ -1,5 +1,4 @@
 //go:build vfs && soak
-// +build vfs,soak
 
 package main_test
 
@@ -65,9 +64,7 @@ func TestVFS_LongRunningSoak(t *testing.T) {
 
 	// Writers continuously mutate the primary database.
 	startWriter := func(name string) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			rnd := time.NewTicker(7 * time.Millisecond)
 			defer rnd.Stop()
 			for {
@@ -86,13 +83,11 @@ func TestVFS_LongRunningSoak(t *testing.T) {
 					writeOps.Add(2)
 				}
 			}
-		}()
+		})
 	}
 
 	startReader := func(name string) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for {
 				select {
 				case <-ctx.Done():
@@ -110,13 +105,13 @@ func TestVFS_LongRunningSoak(t *testing.T) {
 				}
 				readOps.Add(1)
 			}
-		}()
+		})
 	}
 
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		startWriter(fmt.Sprintf("writer-%d", i))
 	}
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		startReader(fmt.Sprintf("reader-%d", i))
 	}
 

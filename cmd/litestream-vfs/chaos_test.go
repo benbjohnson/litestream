@@ -21,7 +21,7 @@ import (
 
 func TestVFS_ChaosEngineering(t *testing.T) {
 	client := file.NewReplicaClient(t.TempDir())
-	db, primary := openReplicatedPrimary(t, client, 15*time.Millisecond, 15*time.Millisecond)
+	_, primary := openReplicatedPrimary(t, client, 15*time.Millisecond, 15*time.Millisecond)
 	defer testingutil.MustCloseSQLDB(t, primary)
 
 	if _, err := primary.Exec(`CREATE TABLE chaos (

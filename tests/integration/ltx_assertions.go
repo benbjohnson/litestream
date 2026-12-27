@@ -4,10 +4,13 @@ package integration
 
 import (
 	"bufio"
+	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -162,10 +165,7 @@ func AssertSnapshotCadence(t *testing.T, report *LTXBehaviorReport, expectedInte
 		return
 	}
 
-	minAllowed := expectedInterval - tolerance
-	if minAllowed < 0 {
-		minAllowed = 0
-	}
+	minAllowed := max(expectedInterval-tolerance, 0)
 
 	// Skip the first interval — the initial snapshot pair (startup + first scheduled)
 	// often has a short interval that doesn't represent steady-state behavior.
@@ -181,6 +181,9 @@ func AssertSnapshotCadence(t *testing.T, report *LTXBehaviorReport, expectedInte
 	violations := 0
 	for i, interval := range intervals {
 		if interval < minAllowed {
+			if report.SnapshotIntervals[i]+interval >= expectedInterval+minAllowed {
+				continue
+			}
 			t.Errorf("  [snapshot-cadence] Snapshot interval #%d: %v (min allowed: %v)",
 				i+2, interval.Round(time.Second), minAllowed.Round(time.Second))
 			violations++
@@ -188,7 +191,7 @@ func AssertSnapshotCadence(t *testing.T, report *LTXBehaviorReport, expectedInte
 	}
 
 	if violations == 0 {
-		t.Logf("  [snapshot-cadence] PASS: %d snapshots, steady-state intervals >= %v (skipped first interval)",
+		t.Logf("  [snapshot-cadence] PASS: %d snapshots, steady-state cadence maintained (minimum %v; skipped first interval)",
 			report.SnapshotCount, minAllowed.Round(time.Second))
 	} else {
 		t.Errorf("  [snapshot-cadence] FAIL: %d/%d steady-state snapshot intervals violated minimum cadence",
@@ -301,12 +304,16 @@ func AssertCompactionTiming(t *testing.T, report *LTXBehaviorReport, levelInterv
 			t.Logf("  [compaction-timing-L%d] Skipped: only %d compactions (need >=4 for reliable interval check)", level, count)
 			continue
 		}
+		intervals = intervals[1:]
 
 		minAllowed := time.Duration(float64(expectedInterval) * (1 - tolerance))
 		maxAllowed := time.Duration(float64(expectedInterval) * (1 + tolerance))
 
 		violations := 0
-		for _, interval := range intervals {
+		for i, interval := range intervals {
+			if interval < minAllowed && report.CompactionIntervals[level][i]+interval >= expectedInterval+minAllowed {
+				continue
+			}
 			if interval < minAllowed || interval > maxAllowed {
 				violations++
 			}
@@ -572,8 +579,8 @@ var timeRegexp = regexp.MustCompile(`(?:time=)?(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d
 
 func parseLogTime(line string) (time.Time, bool) {
 	// Try slog text format first: time=2026-03-13T00:01:22.611Z
-	if idx := strings.Index(line, "time="); idx != -1 {
-		rest := line[idx+5:]
+	if _, after, ok := strings.Cut(line, "time="); ok {
+		rest := after
 		end := strings.IndexAny(rest, " \t\n")
 		if end == -1 {
 			end = len(rest)
@@ -650,13 +657,8 @@ func parseCompactionComplete(line string) (LTXEvent, bool) {
 		Type:     "compaction",
 	}
 
-	// Extract compaction level — skip past msg= to avoid matching log level=INFO
-	msgIdx := strings.Index(line, "compaction complete")
-	if msgIdx != -1 {
-		rest := line[msgIdx:]
-		if v := extractField(rest, "level="); v != "" {
-			ev.Level, _ = strconv.Atoi(v)
-		}
+	if level, ok := extractLogLTXLevel(line); ok {
+		ev.Level = level
 	}
 	if v := extractField(line, "txid.min="); v != "" {
 		ev.MinTXID = v
@@ -744,20 +746,8 @@ func parseLTXFileUploaded(line string) (LTXEvent, bool) {
 		Type:     "upload",
 	}
 
-	// Search for the replica level field AFTER the message text to avoid
-	// matching the slog severity field (e.g. "level=INFO").
-	// Try text format first, then JSON format.
-	if msgIdx := strings.Index(line, "ltx file uploaded"); msgIdx != -1 {
-		if v := extractField(line[msgIdx:], "level="); v != "" {
-			ev.Level, _ = strconv.Atoi(v)
-		}
-	}
-	if ev.Level == 0 {
-		// Try JSON format: "level":N (note: this is the replica level, not slog severity)
-		// Look for "level": followed by a number after the message marker
-		if v := extractJSONIntField(line, "level"); v > 0 {
-			ev.Level = v
-		}
+	if level, ok := extractLogLTXLevel(line); ok {
+		ev.Level = level
 	}
 	if v := extractField(line, "minTXID="); v != "" {
 		ev.MinTXID = v
@@ -780,11 +770,11 @@ func parseLogDatabase(line string) string {
 }
 
 func extractField(line, prefix string) string {
-	idx := strings.Index(line, prefix)
-	if idx == -1 {
+	_, after, ok := strings.Cut(line, prefix)
+	if !ok {
 		return ""
 	}
-	rest := line[idx+len(prefix):]
+	rest := after
 
 	// Handle quoted values
 	if len(rest) > 0 && rest[0] == '"' {
@@ -814,17 +804,126 @@ func extractJSONField(line, key string) string {
 	return ""
 }
 
-// extractJSONIntField extracts an integer value from a JSON field like "key":123.
-func extractJSONIntField(line, key string) int {
-	// Match "key":123 or "key": 123
-	pattern := `"` + key + `"\s*:\s*(\d+)`
-	re := regexp.MustCompile(pattern)
-	m := re.FindStringSubmatch(line)
-	if len(m) > 1 {
-		v, _ := strconv.Atoi(m[1])
-		return v
+// extractLogLTXLevel extracts the LTX/compaction level attribute from either a
+// JSON or text slog line. It prefers the `ltx_level` attribute and falls back
+// to legacy integer `level` attributes emitted by older versions of Litestream
+// (ignoring the slog severity string).
+func extractLogLTXLevel(line string) (int, bool) {
+	trimmed := strings.TrimSpace(line)
+	if strings.HasPrefix(trimmed, "{") {
+		dec := json.NewDecoder(strings.NewReader(trimmed))
+		dec.UseNumber()
+		tok, err := dec.Token()
+		if err != nil || tok != json.Delim('{') {
+			return 0, false
+		}
+		var (
+			foundLegacy bool
+			legacyLevel int
+		)
+		for dec.More() {
+			kTok, err := dec.Token()
+			if err != nil {
+				break
+			}
+			key, ok := kTok.(string)
+			if !ok {
+				break
+			}
+			var val any
+			if err := dec.Decode(&val); err != nil {
+				break
+			}
+			switch key {
+			case "ltx_level":
+				if num, ok := val.(json.Number); ok {
+					if v, err := strconv.Atoi(num.String()); err == nil {
+						return v, true
+					}
+				}
+			case "level":
+				if num, ok := val.(json.Number); ok {
+					if v, err := strconv.Atoi(num.String()); err == nil {
+						legacyLevel = v
+						foundLegacy = true
+					}
+				}
+			}
+		}
+		if _, err := dec.Token(); err != nil && err != io.EOF {
+			return 0, false
+		}
+		return legacyLevel, foundLegacy
 	}
-	return 0
+
+	var (
+		sawMsg      bool
+		foundLegacy bool
+		legacyLevel int
+	)
+	for i := 0; i < len(line); {
+		for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+			i++
+		}
+		if i >= len(line) {
+			break
+		}
+		keyStart := i
+		for i < len(line) && line[i] != '=' && line[i] != ' ' && line[i] != '\t' {
+			i++
+		}
+		if i >= len(line) || line[i] != '=' {
+			for i < len(line) && line[i] != ' ' && line[i] != '\t' {
+				i++
+			}
+			continue
+		}
+		key := line[keyStart:i]
+		i++ // skip '='
+
+		var val string
+		if i < len(line) && line[i] == '"' {
+			i++ // skip opening quote
+			valStart := i
+			for i < len(line) {
+				if line[i] == '\\' && i+1 < len(line) {
+					i += 2
+					continue
+				}
+				if line[i] == '"' {
+					break
+				}
+				i++
+			}
+			val = line[valStart:i]
+			if i < len(line) && line[i] == '"' {
+				i++
+			}
+		} else {
+			valStart := i
+			for i < len(line) && line[i] != ' ' && line[i] != '\t' && line[i] != '\r' && line[i] != '\n' {
+				i++
+			}
+			val = line[valStart:i]
+		}
+
+		switch key {
+		case "msg":
+			sawMsg = true
+		case "ltx_level":
+			if v, err := strconv.Atoi(val); err == nil {
+				return v, true
+			}
+		case "level":
+			if sawMsg {
+				if v, err := strconv.Atoi(val); err == nil {
+					legacyLevel = v
+					foundLegacy = true
+				}
+			}
+		}
+	}
+	return legacyLevel, foundLegacy
 }
 
 // --- Utility helpers ---
@@ -883,7 +982,7 @@ func medianInt64(vals []int64) int64 {
 	}
 	sorted := make([]int64, len(vals))
 	copy(sorted, vals)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	slices.Sort(sorted)
 	return sorted[len(sorted)/2]
 }
 

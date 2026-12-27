@@ -20,7 +20,6 @@ var dbCounts = []int{100, 250, 500, 1000, 2500}
 
 func TestDirectoryWatcher_PreCreated(t *testing.T) {
 	for _, count := range dbCounts {
-		count := count
 		t.Run(fmt.Sprintf("%d", count), func(t *testing.T) {
 			dbDir := t.TempDir()
 			replicaDir := t.TempDir()
@@ -49,12 +48,8 @@ func TestDirectoryWatcher_PreCreated(t *testing.T) {
 
 func TestDirectoryWatcher_DynamicScaling(t *testing.T) {
 	for _, finalCount := range dbCounts {
-		finalCount := finalCount
 		t.Run(fmt.Sprintf("%d", finalCount), func(t *testing.T) {
-			batchSize := finalCount / 10
-			if batchSize < 10 {
-				batchSize = 10
-			}
+			batchSize := max(finalCount/10, 10)
 			batchTimeout := 60*time.Second + time.Duration(batchSize/50)*30*time.Second
 
 			dbDir := t.TempDir()
@@ -109,7 +104,6 @@ func TestDirectoryWatcher_DynamicScaling(t *testing.T) {
 
 func TestDirectoryWatcher_ConcurrentWrites(t *testing.T) {
 	for _, count := range dbCounts {
-		count := count
 		t.Run(fmt.Sprintf("%d", count), func(t *testing.T) {
 			const writeDuration = 10 * time.Second
 			const writesPerDBPerSec = 5
@@ -179,7 +173,7 @@ func createTestDatabasesBatch(t *testing.T, dir string, startIdx, count int) []*
 	t.Helper()
 	dbs := make([]*sql.DB, 0, count)
 
-	for i := 0; i < count; i++ {
+	for i := range count {
 		idx := startIdx + i
 		dbPath := filepath.Join(dir, fmt.Sprintf("test_%04d.db", idx))
 

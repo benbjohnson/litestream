@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 
 	"github.com/benbjohnson/litestream/internal"
 )
@@ -19,13 +20,15 @@ import (
 type WALReader struct {
 	r      io.ReaderAt
 	frameN int
+	end    int64 // if non-zero, offset at which frames stop
 
 	bo       binary.ByteOrder
 	pageSize uint32
 	seq      uint32
 
-	salt1, salt2     uint32
-	chksum1, chksum2 uint32
+	salt1, salt2                 uint32
+	chksum1, chksum2             uint32
+	commitChksum1, commitChksum2 uint32
 
 	logger *slog.Logger
 }
@@ -74,12 +77,27 @@ func NewWALReaderWithOffset(ctx context.Context, rd io.ReaderAt, offset int64, s
 		}
 		return nil, &PrevFrameMismatchError{Err: err}
 	}
+	r.commitChksum1, r.commitChksum2 = r.chksum1, r.chksum2
 
 	return r, nil
 }
 
+// SetEnd makes the reader stop at offset end, as if the WAL file ended there.
+func (r *WALReader) SetEnd(end int64) { r.end = end }
+
 // PageSize returns the page size from the header. Must call ReadHeader() first.
 func (r *WALReader) PageSize() uint32 { return r.pageSize }
+
+// CommitChecksum returns the cumulative WAL checksum after the last committed
+// frame read by pageMap.
+func (r *WALReader) CommitChecksum() (uint32, uint32) {
+	return r.commitChksum1, r.commitChksum2
+}
+
+// Checksum returns the cumulative checksum after the last frame read.
+func (r *WALReader) Checksum() (uint32, uint32) {
+	return r.chksum1, r.chksum2
+}
 
 // Offset returns the file offset of the last read frame.
 // Returns zero if no frames have been read.
@@ -128,6 +146,7 @@ func (r *WALReader) readHeader() error {
 	r.salt1 = binary.BigEndian.Uint32(hdr[16:])
 	r.salt2 = binary.BigEndian.Uint32(hdr[20:])
 	r.chksum1, r.chksum2 = chksum1, chksum2
+	r.commitChksum1, r.commitChksum2 = chksum1, chksum2
 
 	return nil
 }
@@ -151,6 +170,9 @@ func (r *WALReader) readFrame(ctx context.Context, data []byte, verifyChecksum b
 
 	frameSize := r.pageSize + WALFrameHeaderSize
 	offset := WALHeaderSize + (int64(r.frameN) * int64(frameSize))
+	if r.end > 0 && offset+int64(frameSize) > r.end {
+		return 0, 0, io.EOF
+	}
 
 	// Read WAL frame header.
 	hdr := make([]byte, WALFrameHeaderSize)
@@ -200,17 +222,32 @@ func (r *WALReader) readFrame(ctx context.Context, data []byte, verifyChecksum b
 // map of pgno to offset of the latest version of each page. Also returns the
 // max offset of the wal segment read, and the final database size, in pages.
 func (r *WALReader) PageMap(ctx context.Context) (m map[uint32]int64, maxOffset int64, commit uint32, err error) {
-	m, maxOffset, commit, _, err = r.pageMap(ctx, 0)
+	m, maxOffset, commit, _, err = r.pageMap(ctx, 0, 0)
 	return m, maxOffset, commit, err
 }
 
-func (r *WALReader) pageMap(ctx context.Context, maxBytes int64) (m map[uint32]int64, maxOffset int64, commit uint32, limited bool, err error) {
+// pageMap maps pages to their latest committed WAL offsets and returns
+// the committed end offset and database size in pages.
+//
+// Limits:
+//   - maxBytes caps bytes scanned from the starting position, allowing
+//     the current transaction to finish.
+//   - endOffset is an absolute WAL boundary; transactions committing
+//     beyond it are excluded.
+//
+// Zero disables the corresponding limit.
+func (r *WALReader) pageMap(ctx context.Context, maxBytes, endOffset int64) (m map[uint32]int64, maxOffset int64, commit uint32, limited bool, err error) {
 	m = make(map[uint32]int64)
 	txMap := make(map[uint32]int64)
 	data := make([]byte, r.pageSize)
 	frameSize := int64(WALFrameHeaderSize + r.pageSize)
 	startOffset := WALHeaderSize + int64(r.frameN)*frameSize
 	for {
+		if endOffset > 0 && WALHeaderSize+(int64(r.frameN)+1)*frameSize > endOffset {
+			limited = true
+			break
+		}
+
 		pgno, fcommit, err := r.ReadFrame(ctx, data)
 		if errors.Is(err, io.EOF) {
 			break
@@ -225,9 +262,8 @@ func (r *WALReader) pageMap(ctx context.Context, maxBytes int64) (m map[uint32]i
 
 		// For commit records, transfer offsets to full map and update db size.
 		if fcommit != 0 {
-			for pgno, offset := range txMap {
-				m[pgno] = offset
-			}
+			r.commitChksum1, r.commitChksum2 = r.chksum1, r.chksum2
+			maps.Copy(m, txMap)
 			txMap = make(map[uint32]int64)
 			commit = fcommit
 

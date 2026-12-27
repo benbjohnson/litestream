@@ -144,9 +144,7 @@ func TestSoakReplicateRestore(t *testing.T) {
 	)
 
 	// Writer goroutine: ~writeRate rows/sec
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		ticker := time.NewTicker(time.Second / time.Duration(writeRate))
 		defer ticker.Stop()
 
@@ -179,7 +177,7 @@ func TestSoakReplicateRestore(t *testing.T) {
 				latencies.record(elapsed)
 			}
 		}
-	}()
+	})
 
 	// Periodic restore+integrity check loop
 	var (
@@ -221,11 +219,14 @@ loop:
 				elapsed.Round(time.Second), restoreCount, sourceRows, totalWrites.Load(), writeErrs.Load())
 
 			// Stop litestream for clean restore. A failed stop usually
-			// means the process died mid-soak, which is itself a failure.
+			// means the process died mid-soak or failed during shutdown.
 			// StopLitestream waits for the process to exit.
 			if err := db.StopLitestream(); err != nil {
 				restoreErrors = append(restoreErrors, fmt.Sprintf("cycle %d: stop litestream: %v", restoreCount, err))
 				t.Errorf("  STOP LITESTREAM FAILED: %v", err)
+				if tail := db.LitestreamLogTail(20); tail != "" {
+					t.Logf("  litestream.log tail (cycle %d):\n%s", restoreCount, tail)
+				}
 			}
 
 			// Restore to new path
@@ -233,6 +234,9 @@ loop:
 			if err := db.Restore(restoredPath); err != nil {
 				restoreErrors = append(restoreErrors, fmt.Sprintf("cycle %d: restore: %v", restoreCount, err))
 				t.Logf("  RESTORE FAILED: %v", err)
+				if savedLog, logErr := db.PreserveLitestreamLog(fmt.Sprintf("litestream-cycle-%d.log", restoreCount)); logErr == nil {
+					t.Logf("  preserved litestream log for post-mortem: %s", savedLog)
+				}
 				// Restart litestream and continue
 				if err := db.StartLitestreamWithConfig(configPath); err != nil {
 					t.Fatalf("restart litestream after failed restore: %v", err)
@@ -293,6 +297,9 @@ loop:
 			// disk use over long soaks.
 			if len(restoreErrors) > cycleErrsBefore {
 				t.Logf("  keeping restored DB for post-mortem: %s", restoredPath)
+				if savedLog, logErr := db.PreserveLitestreamLog(fmt.Sprintf("litestream-cycle-%d.log", restoreCount)); logErr == nil {
+					t.Logf("  preserved litestream log for post-mortem: %s", savedLog)
+				}
 			} else {
 				os.Remove(restoredPath)
 				os.Remove(restoredPath + "-wal")

@@ -4,15 +4,12 @@ package integration
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
-
-	_ "github.com/mattn/go-sqlite3"
 )
 
 // TestMinIOSoak runs a soak test against local MinIO S3-compatible server using Docker.
@@ -98,7 +95,7 @@ func TestMinIOSoak(t *testing.T) {
 		ForcePathStyle: true,
 		SkipVerify:     true,
 	}
-	configPath := CreateSoakConfig(db.Path, s3URL, s3Config, shortMode)
+	configPath := CreateSoakConfig(db.Path, s3URL, s3Config, shortMode, nil)
 	db.ConfigPath = configPath
 	t.Logf("✓ Configuration created: %s", configPath)
 	t.Logf("  S3 URL: %s", s3URL)
@@ -343,21 +340,4 @@ func countMinIOLTXFiles(t *testing.T, containerID, bucket string) int {
 	}
 
 	return ltxCount
-}
-
-// getRowCountFromPath gets row count from a database file path
-func getRowCountFromPath(dbPath, table string) (int, error) {
-	db, err := sql.Open("sqlite3", dbPath)
-	if err != nil {
-		return 0, err
-	}
-	defer db.Close()
-
-	var count int
-	query := fmt.Sprintf("SELECT COUNT(*) FROM %s", table)
-	if err := db.QueryRow(query).Scan(&count); err != nil {
-		return 0, err
-	}
-
-	return count, nil
 }

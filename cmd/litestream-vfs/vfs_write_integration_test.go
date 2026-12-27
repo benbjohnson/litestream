@@ -1,5 +1,4 @@
 //go:build vfs
-// +build vfs
 
 package main_test
 
@@ -52,7 +51,6 @@ func TestVFS_WriteAndSync_FileBackend(t *testing.T) {
 	require.NoError(t, err)
 
 	waitForLTXFiles(t, client, 10*time.Second, db.MonitorInterval)
-	require.NoError(t, db.Replica.Stop(false))
 	testingutil.MustCloseSQLDB(t, sqldb0)
 	require.NoError(t, db.Close(context.Background()))
 
@@ -601,9 +599,7 @@ func TestVFS_ReadWhileWriting(t *testing.T) {
 	errors := make(chan error, 10)
 
 	// Writer goroutine
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for i := 2; i <= 20; i++ {
 			if _, err := sqldb.Exec("INSERT INTO users (id, name) VALUES (?, ?)", i, fmt.Sprintf("User%d", i)); err != nil {
 				errors <- err
@@ -611,13 +607,11 @@ func TestVFS_ReadWhileWriting(t *testing.T) {
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
-	}()
+	})
 
 	// Reader goroutine
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 50; i++ {
+	wg.Go(func() {
+		for range 50 {
 			var count int
 			if err := sqldb.QueryRow("SELECT COUNT(*) FROM users").Scan(&count); err != nil {
 				errors <- err
@@ -625,7 +619,7 @@ func TestVFS_ReadWhileWriting(t *testing.T) {
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
-	}()
+	})
 
 	wg.Wait()
 	close(errors)
@@ -882,7 +876,7 @@ func TestVFS_MixedWorkload(t *testing.T) {
 	defer sqldb.Close()
 
 	// Mixed operations
-	for i := 0; i < 50; i++ {
+	for i := range 50 {
 		switch i % 5 {
 		case 0, 1, 2: // Write
 			_, err = sqldb.Exec("INSERT INTO users (id, name) VALUES (?, ?)", i+2, fmt.Sprintf("User%d", i))
@@ -953,7 +947,6 @@ func TestVFS_InvalidPageSize(t *testing.T) {
 	require.NoError(t, err)
 
 	waitForLTXFiles(t, client, 10*time.Second, db.MonitorInterval)
-	require.NoError(t, db.Replica.Stop(false))
 	testingutil.MustCloseSQLDB(t, sqldb0)
 	require.NoError(t, db.Close(context.Background()))
 
@@ -1252,7 +1245,6 @@ func setupInitialDB(t *testing.T, client litestream.ReplicaClient) {
 	db.Replica = litestream.NewReplica(db)
 	db.Replica.Client = client
 	db.Replica.SyncInterval = 50 * time.Millisecond
-	require.NoError(t, db.Open())
 
 	sqldb := testingutil.MustOpenSQLDB(t, db.Path())
 
@@ -1261,6 +1253,8 @@ func setupInitialDB(t *testing.T, client litestream.ReplicaClient) {
 	_, err = sqldb.Exec("INSERT INTO users (id, name) VALUES (1, 'Alice')")
 	require.NoError(t, err)
 
+	require.NoError(t, db.Open())
+
 	// Wait for initial LTX file
 	waitForLTXFiles(t, client, 10*time.Second, db.MonitorInterval)
 
@@ -1268,7 +1262,6 @@ func setupInitialDB(t *testing.T, client litestream.ReplicaClient) {
 	require.NoError(t, db.Sync(context.Background()))
 	require.NoError(t, db.Replica.Sync(context.Background()))
 
-	require.NoError(t, db.Replica.Stop(false))
 	testingutil.MustCloseSQLDB(t, sqldb)
 	require.NoError(t, db.Close(context.Background()))
 }
@@ -1293,16 +1286,17 @@ func addExternalLTXFile(t *testing.T, client litestream.ReplicaClient, replicaDi
 	t.Helper()
 
 	// Get current max TXID
-	itr, err := client.LTXFiles(context.Background(), 0, 0, false)
-	require.NoError(t, err)
-
 	var maxTXID ltx.TXID
-	for itr.Next() {
-		if itr.Item().MaxTXID > maxTXID {
-			maxTXID = itr.Item().MaxTXID
+	for _, level := range []int{0, litestream.SnapshotLevel} {
+		itr, err := client.LTXFiles(context.Background(), level, 0, false)
+		require.NoError(t, err)
+		for itr.Next() {
+			if itr.Item().MaxTXID > maxTXID {
+				maxTXID = itr.Item().MaxTXID
+			}
 		}
+		require.NoError(t, itr.Close())
 	}
-	itr.Close()
 
 	// Create a new LTX file with next TXID
 	nextTXID := maxTXID + 1

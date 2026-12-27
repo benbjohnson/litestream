@@ -6,16 +6,20 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"os/user"
 	"path"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -85,10 +89,12 @@ var _ litestream.ReplicaClientV3 = (*ReplicaClient)(nil)
 
 // ReplicaClient is a client for writing LTX files to S3.
 type ReplicaClient struct {
-	mu       sync.Mutex
-	s3       *s3.Client // s3 service
-	uploader *manager.Uploader
-	logger   *slog.Logger
+	mu         sync.Mutex
+	s3         *s3.Client // s3 service
+	uploader   *manager.Uploader
+	transport  *http.Transport
+	logger     *slog.Logger
+	rootPrefix internal.RootPrefixResolver
 
 	// AWS authentication keys.
 	AccessKeyID     string
@@ -102,6 +108,8 @@ type ReplicaClient struct {
 	Endpoint            string
 	ForcePathStyle      bool
 	SkipVerify          bool
+	CAFile              string      // Path to PEM-encoded CA certificate bundle
+	TLSConfig           *tls.Config // Optional custom TLS configuration (cloned on Init)
 	SignPayload         bool
 	SignAcceptEncoding  bool
 	RequireContentMD5   bool
@@ -142,6 +150,23 @@ func (c *ReplicaClient) SetLogger(logger *slog.Logger) {
 	c.logger = logger.WithGroup(ReplicaClientType)
 }
 
+// NewLeaser returns an initialized leaser for the replica client's bucket and path.
+func (c *ReplicaClient) NewLeaser(ctx context.Context) (*Leaser, error) {
+	if err := c.Init(ctx); err != nil {
+		return nil, err
+	}
+
+	leaser := NewLeaser()
+	leaser.Bucket = c.Bucket
+	leaser.Path = c.Path
+	leaser.isHetzner = litestream.IsHetznerEndpoint(c.Endpoint)
+	leaser.SetClient(c.s3)
+	if c.logger != nil {
+		leaser.SetLogger(c.logger)
+	}
+	return leaser, nil
+}
+
 // NewReplicaClientFromURL creates a new ReplicaClient from URL components.
 // This is used by the replica client factory registration.
 func NewReplicaClientFromURL(scheme, host, urlPath string, query url.Values, userinfo *url.Userinfo) (litestream.ReplicaClient, error) {
@@ -153,6 +178,7 @@ func NewReplicaClientFromURL(scheme, host, urlPath string, query url.Values, use
 		endpoint              string
 		forcePathStyle        bool
 		skipVerify            bool
+		caFile                string
 		signPayload           bool
 		signPayloadSet        bool
 		signAcceptEncoding    bool
@@ -194,6 +220,11 @@ func NewReplicaClientFromURL(scheme, host, urlPath string, query url.Values, use
 	}
 	if v, ok := litestream.BoolQueryValue(query, "skipVerify", "skip-verify"); ok {
 		skipVerify = v
+	}
+	if v := query.Get("caFile"); v != "" {
+		caFile = v
+	} else if v := query.Get("ca-file"); v != "" {
+		caFile = v
 	}
 	if v, ok := litestream.BoolQueryValue(query, "signPayload", "sign-payload"); ok {
 		signPayload = v
@@ -310,6 +341,14 @@ func NewReplicaClientFromURL(scheme, host, urlPath string, query url.Values, use
 	client.Endpoint = endpoint
 	client.ForcePathStyle = forcePathStyle
 	client.SkipVerify = skipVerify
+	if caFile != "" {
+		expanded, err := expandHomePath(caFile)
+		if err != nil {
+			return nil, fmt.Errorf("cannot expand ca-file path %q: %w", caFile, err)
+		}
+		caFile = expanded
+	}
+	client.CAFile = caFile
 
 	if signPayloadSet {
 		client.SignPayload = signPayload
@@ -379,13 +418,25 @@ func (c *ReplicaClient) Init(ctx context.Context) (err error) {
 		return err
 	}
 
+	// Build HTTP client (including TLS/CA configuration) before any network calls.
+	httpClient, err := c.newHTTPClient()
+	if err != nil {
+		return err
+	}
+	transport, _ := httpClient.Transport.(*http.Transport)
+	defer func() {
+		if err != nil && transport != nil {
+			transport.CloseIdleConnections()
+		}
+	}()
+
 	// Look up region if not specified and no endpoint is used.
 	// Endpoints are typically used for non-S3 object stores and do not
 	// necessarily require a region.
 	region := c.Region
 	if region == "" {
 		if c.Endpoint == "" {
-			if region, err = c.findBucketRegion(ctx, c.Bucket); err != nil {
+			if region, err = c.findBucketRegionWithHTTPClient(ctx, c.Bucket, httpClient); err != nil {
 				return fmt.Errorf("s3: cannot lookup bucket region: %w", err)
 			}
 		} else {
@@ -393,42 +444,13 @@ func (c *ReplicaClient) Init(ctx context.Context) (err error) {
 		}
 	}
 
-	// Create HTTP client with 24 hour timeout for long-running operations
-	httpClient := &http.Client{
-		Timeout: 24 * time.Hour,
-	}
-
-	// Always configure custom HTTP Transport with controlled keepalive settings
-	// to reduce idle CPU usage from default transport's aggressive keepalives.
-	// See: https://github.com/benbjohnson/litestream/issues/992
-	httpClient.Transport = &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   30 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          100,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-	}
-
-	// Configure TLS to skip verification if requested
-	if c.SkipVerify {
-		httpClient.Transport.(*http.Transport).TLSClientConfig = &tls.Config{
-			InsecureSkipVerify: true,
-		}
-	}
-
-	// Build configuration options
+	// Build configuration options. Do not attach the replica's custom HTTP/TLS
+	// client to the shared aws.Config so credential providers (STS/IMDS/SSO)
+	// keep default TLS verification while S3 service calls use the replica client.
 	configOpts := []func(*config.LoadOptions) error{
 		config.WithRegion(region),
 		config.WithRetryer(newTransportRetryer),
 	}
-
-	// Add HTTP client with proper timeout
-	configOpts = append(configOpts, config.WithHTTPClient(httpClient))
 
 	// Add static credentials if provided, otherwise use default credential chain
 	// Default credential chain includes:
@@ -460,6 +482,7 @@ func (c *ReplicaClient) Init(ctx context.Context) (err error) {
 	// Create S3 client options
 	s3Opts := []func(*s3.Options){
 		func(o *s3.Options) {
+			o.HTTPClient = httpClient
 			o.UsePathStyle = c.ForcePathStyle
 			o.UseARNRegion = true
 			// Add User-Agent and optional middleware.
@@ -511,7 +534,22 @@ func (c *ReplicaClient) Init(ctx context.Context) (err error) {
 		})
 	}
 	c.uploader = manager.NewUploader(c.s3, uploaderOpts...)
+	c.transport = transport
 
+	return nil
+}
+
+// Close releases idle HTTP connections owned by the S3 client.
+func (c *ReplicaClient) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.transport != nil {
+		c.transport.CloseIdleConnections()
+		c.transport = nil
+	}
+	c.s3 = nil
+	c.uploader = nil
 	return nil
 }
 
@@ -625,9 +663,126 @@ func newTransportRetryer() aws.Retryer {
 	})
 }
 
+// buildTLSConfig returns a cloned *tls.Config incorporating TLSConfig, CAFile,
+// and SkipVerify without mutating c.TLSConfig or its RootCAs pool.
+// Returns nil when none of those options are configured.
+func (c *ReplicaClient) buildTLSConfig() (*tls.Config, error) {
+	if c.TLSConfig == nil && c.CAFile == "" && !c.SkipVerify {
+		return nil, nil
+	}
+
+	var tlsCfg *tls.Config
+	if c.TLSConfig != nil {
+		tlsCfg = c.TLSConfig.Clone()
+	} else {
+		tlsCfg = &tls.Config{}
+	}
+
+	if c.CAFile != "" {
+		caFile, err := expandHomePath(c.CAFile)
+		if err != nil {
+			return nil, fmt.Errorf("s3: expand ca-file %q: %w", c.CAFile, err)
+		}
+		pemData, err := os.ReadFile(caFile)
+		if err != nil {
+			return nil, fmt.Errorf("s3: read ca-file %q: %w", c.CAFile, err)
+		}
+
+		var pool *x509.CertPool
+		if tlsCfg.RootCAs != nil {
+			pool = tlsCfg.RootCAs.Clone()
+		} else {
+			pool, err = x509.SystemCertPool()
+			if err != nil || pool == nil {
+				pool = x509.NewCertPool()
+			}
+		}
+
+		if !pool.AppendCertsFromPEM(pemData) {
+			return nil, fmt.Errorf("s3: no valid PEM certificates found in ca-file %q", c.CAFile)
+		}
+		tlsCfg.RootCAs = pool
+	}
+
+	if c.SkipVerify {
+		tlsCfg.InsecureSkipVerify = true
+	}
+
+	return tlsCfg, nil
+}
+
+// newHTTPClient constructs the HTTP client used for S3 requests.
+func (c *ReplicaClient) newHTTPClient() (*http.Client, error) {
+	tlsCfg, err := c.buildTLSConfig()
+	if err != nil {
+		return nil, err
+	}
+
+	// Always configure custom HTTP Transport with controlled keepalive settings
+	// to reduce idle CPU usage from default transport's aggressive keepalives.
+	// See: https://github.com/benbjohnson/litestream/issues/992
+	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			conn, err := dialer.DialContext(ctx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			return &writeTimeoutConn{Conn: conn}, nil
+		},
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		ResponseHeaderTimeout: responseHeaderTimeout,
+		TLSClientConfig:       tlsCfg,
+	}
+
+	// Create HTTP client with 24 hour timeout for long-running operations
+	return &http.Client{
+		Timeout:   24 * time.Hour,
+		Transport: transport,
+	}, nil
+}
+
+// expandHomePath expands a leading "~", "~/", or "~\" using the current OS user's
+// home directory, matching CLI config path expansion across Unix and Windows.
+func expandHomePath(s string) (string, error) {
+	rest, ok := strings.CutPrefix(s, "~")
+	if !ok || (rest != "" && !os.IsPathSeparator(rest[0])) {
+		return s, nil
+	}
+
+	u, err := user.Current()
+	if err != nil {
+		return "", err
+	} else if u.HomeDir == "" {
+		return "", fmt.Errorf("cannot expand path %s, no home directory available", s)
+	}
+
+	if rest == "" {
+		return u.HomeDir, nil
+	}
+	return filepath.Join(u.HomeDir, filepath.FromSlash(rest[1:])), nil
+}
+
 // findBucketRegion looks up the AWS region for a bucket. Returns blank if non-S3.
 func (c *ReplicaClient) findBucketRegion(ctx context.Context, bucket string) (string, error) {
-	// Build a config with credentials but no region
+	httpClient, err := c.newHTTPClient()
+	if err != nil {
+		return "", err
+	}
+	if transport, ok := httpClient.Transport.(*http.Transport); ok {
+		defer transport.CloseIdleConnections()
+	}
+	return c.findBucketRegionWithHTTPClient(ctx, bucket, httpClient)
+}
+
+func (c *ReplicaClient) findBucketRegionWithHTTPClient(ctx context.Context, bucket string, httpClient *http.Client) (string, error) {
+	// Build a config with credentials but no explicit region. Keep the replica's
+	// custom HTTP/TLS client scoped to S3 service options so STS/IMDS keep default TLS.
 	configOpts := []func(*config.LoadOptions) error{
 		config.WithRetryer(newTransportRetryer),
 	}
@@ -643,13 +798,19 @@ func (c *ReplicaClient) findBucketRegion(ctx context.Context, bucket string) (st
 	cfg, err := config.LoadDefaultConfig(ctx, configOpts...)
 	if err != nil {
 		return "", fmt.Errorf("s3: cannot load aws config for region lookup: %w", err)
+	} else if c.Endpoint == "" && cfg.Region != "" {
+		return cfg.Region, nil
 	}
 
 	// Use default region for initial region lookup
 	cfg.Region = DefaultRegion
 
 	// Create S3 client options
-	s3Opts := []func(*s3.Options){}
+	s3Opts := []func(*s3.Options){
+		func(o *s3.Options) {
+			o.HTTPClient = httpClient
+		},
+	}
 
 	// Configure custom endpoint for region lookup
 	c.configureEndpoint(&s3Opts)
@@ -671,22 +832,57 @@ func (c *ReplicaClient) findBucketRegion(ctx context.Context, bucket string) (st
 	return string(out.LocationConstraint), nil
 }
 
+func (c *ReplicaClient) initWithPrefix(ctx context.Context) (string, error) {
+	if err := c.Init(ctx); err != nil {
+		return "", err
+	}
+	return c.rootPrefix.Resolve(ctx, c.Path, c.logger, ReplicaClientType, c.Bucket, litestream.SnapshotLevel, c.listKeys)
+}
+
+func (c *ReplicaClient) listKeys(ctx context.Context, prefix string, maxKeys int32, fn func(key string) bool) error {
+	input := &s3.ListObjectsV2Input{
+		Bucket: aws.String(c.Bucket),
+		Prefix: aws.String(prefix),
+	}
+	if maxKeys > 0 {
+		input.MaxKeys = aws.Int32(maxKeys)
+	}
+	paginator := s3.NewListObjectsV2Paginator(c.s3, input)
+	for paginator.HasMorePages() {
+		page, err := paginator.NextPage(ctx)
+		if err != nil {
+			return fmt.Errorf("s3: list objects with prefix %q: %w", prefix, err)
+		}
+		for _, obj := range page.Contents {
+			if obj.Key != nil && !fn(*obj.Key) {
+				return nil
+			}
+		}
+		if maxKeys > 0 {
+			return nil
+		}
+	}
+	return nil
+}
+
 // LTXFiles returns an iterator over all LTX files on the replica for the given level.
 // When useMetadata is true, fetches accurate timestamps from S3 metadata via HeadObject.
 // This uses parallel batched requests (controlled by MetadataConcurrency) to avoid hangs
 // with large backup histories (see issue #930).
 // When false, uses fast LastModified timestamps from LIST operation.
 func (c *ReplicaClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
-	if err := c.Init(ctx); err != nil {
+	pathPrefix, err := c.initWithPrefix(ctx)
+	if err != nil {
 		return nil, err
 	}
-	return newFileIterator(ctx, c, level, seek, useMetadata), nil
+	return newFileIterator(ctx, c, pathPrefix, level, seek, useMetadata), nil
 }
 
 // OpenLTXFile returns a reader for an LTX file
 // Returns os.ErrNotExist if no matching index/offset is found.
 func (c *ReplicaClient) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
-	if err := c.Init(ctx); err != nil {
+	pathPrefix, err := c.initWithPrefix(ctx)
+	if err != nil {
 		return nil, err
 	}
 
@@ -699,7 +895,7 @@ func (c *ReplicaClient) OpenLTXFile(ctx context.Context, level int, minTXID, max
 
 	// Build the key from the file info
 	filename := ltx.FormatFilename(minTXID, maxTXID)
-	key := c.Path + "/" + fmt.Sprintf("%04x/%s", level, filename)
+	key := internal.LTXObjectKey(pathPrefix, level, filename)
 
 	input := &s3.GetObjectInput{
 		Bucket: aws.String(c.Bucket),
@@ -730,12 +926,13 @@ func (c *ReplicaClient) OpenLTXFile(ctx context.Context, level int, minTXID, max
 // Objects smaller than the part size are written with a single PutObject call
 // to avoid the multipart upload manager's 5 MiB part buffers (issue #1327).
 func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
-	if err := c.Init(ctx); err != nil {
+	pathPrefix, err := c.initWithPrefix(ctx)
+	if err != nil {
 		return nil, err
 	}
 
 	filename := ltx.FormatFilename(minTXID, maxTXID)
-	key := c.Path + "/" + fmt.Sprintf("%04x/%s", level, filename)
+	key := internal.LTXObjectKey(pathPrefix, level, filename)
 
 	partSize := int64(manager.DefaultUploadPartSize)
 	if c.PartSize > 0 {
@@ -1238,19 +1435,20 @@ func encodeObjectIdentifier(v *types.ObjectIdentifier, value smithyxml.Value) er
 
 // DeleteLTXFiles deletes one or more LTX files.
 func (c *ReplicaClient) DeleteLTXFiles(ctx context.Context, a []*ltx.FileInfo) error {
-	if err := c.Init(ctx); err != nil {
-		return err
+	if len(a) == 0 {
+		return c.Init(ctx)
 	}
 
-	if len(a) == 0 {
-		return nil
+	pathPrefix, err := c.initWithPrefix(ctx)
+	if err != nil {
+		return err
 	}
 
 	// Convert file infos to object identifiers
 	objIDs := make([]types.ObjectIdentifier, 0, len(a))
 	for _, info := range a {
 		filename := ltx.FormatFilename(info.MinTXID, info.MaxTXID)
-		key := c.Path + "/" + fmt.Sprintf("%04x/%s", info.Level, filename)
+		key := internal.LTXObjectKey(pathPrefix, info.Level, filename)
 		objIDs = append(objIDs, types.ObjectIdentifier{Key: aws.String(key)})
 
 		c.logger.Debug("deleting ltx file", "level", info.Level, "minTXID", info.MinTXID, "maxTXID", info.MaxTXID, "key", key)
@@ -1312,31 +1510,21 @@ func (c *ReplicaClient) DeleteLTXFiles(ctx context.Context, a []*ltx.FileInfo) e
 	return nil
 }
 
-// DeleteAll deletes all files.
+// DeleteAll deletes all files. Callers must ensure concurrent writers are stopped
+// before calling DeleteAll.
 func (c *ReplicaClient) DeleteAll(ctx context.Context) error {
-	if err := c.Init(ctx); err != nil {
+	pathPrefix, err := c.initWithPrefix(ctx)
+	if err != nil {
 		return err
 	}
 
-	var objIDs []types.ObjectIdentifier
-
-	// Create paginator for listing objects
-	paginator := s3.NewListObjectsV2Paginator(c.s3, &s3.ListObjectsV2Input{
-		Bucket: aws.String(c.Bucket),
-		Prefix: aws.String(c.Path + "/"),
-	})
-
-	// Iterate through all pages
-	for paginator.HasMorePages() {
-		page, err := paginator.NextPage(ctx)
-		if err != nil {
-			return fmt.Errorf("s3: list objects page: %w", err)
-		}
-
-		// Collect object identifiers
-		for _, obj := range page.Contents {
-			objIDs = append(objIDs, types.ObjectIdentifier{Key: obj.Key})
-		}
+	keys, err := internal.CollectDeleteAllKeys(ctx, c.Path, pathPrefix, litestream.SnapshotLevel, c.listKeys)
+	if err != nil {
+		return err
+	}
+	objIDs := make([]types.ObjectIdentifier, len(keys))
+	for i, key := range keys {
+		objIDs[i] = types.ObjectIdentifier{Key: aws.String(key)}
 	}
 
 	// Delete all collected objects in batches
@@ -1354,6 +1542,12 @@ func (c *ReplicaClient) DeleteAll(ctx context.Context) error {
 		}
 
 		objIDs = objIDs[n:]
+	}
+
+	// Invalidate cached root prefix so a reused bare-root client re-probes
+	// the now-empty bucket and writes to the canonical clean root.
+	if c.Path == "" {
+		c.rootPrefix.Invalidate()
 	}
 
 	return nil
@@ -1569,10 +1763,10 @@ type fileIterator struct {
 	info   *ltx.FileInfo
 }
 
-func newFileIterator(ctx context.Context, client *ReplicaClient, level int, seek ltx.TXID, useMetadata bool) *fileIterator {
+func newFileIterator(ctx context.Context, client *ReplicaClient, pathPrefix string, level int, seek ltx.TXID, useMetadata bool) *fileIterator {
 	ctx, cancel := context.WithCancel(ctx)
 
-	prefix := client.Path + "/" + fmt.Sprintf("%04x/", level)
+	prefix := internal.LTXObjectKey(pathPrefix, level, "")
 	itr := &fileIterator{
 		ctx:           ctx,
 		cancel:        cancel,
@@ -1584,11 +1778,20 @@ func newFileIterator(ctx context.Context, client *ReplicaClient, level int, seek
 		metadataCache: make(map[string]time.Time),
 	}
 
-	// Create paginator for listing objects with level prefix
-	itr.paginator = s3.NewListObjectsV2Paginator(client.s3, &s3.ListObjectsV2Input{
+	// Create paginator for listing objects with level prefix.
+	// When seek > 0, set StartAfter to prefix + seek.String() so S3 skips keys
+	// with MinTXID < seek server-side. Because LTX filenames are formatted as
+	// "<16-hex-minTXID>-<16-hex-maxTXID>.ltx", every valid key with MinTXID >= seek
+	// is strictly greater than prefix + seek.String() in UTF-8 lexicographical order,
+	// while every key with MinTXID < seek is strictly less.
+	input := &s3.ListObjectsV2Input{
 		Bucket: aws.String(client.Bucket),
 		Prefix: aws.String(prefix),
-	})
+	}
+	if seek != 0 {
+		input.StartAfter = aws.String(prefix + seek.String())
+	}
+	itr.paginator = s3.NewListObjectsV2Paginator(client.s3, input)
 
 	return itr
 }
@@ -1614,7 +1817,6 @@ func (itr *fileIterator) fetchMetadataBatch(keys []string) error {
 	g, ctx := errgroup.WithContext(itr.ctx)
 
 	for _, key := range keys {
-		key := key // capture for goroutine
 
 		g.Go(func() error {
 			// Acquire semaphore slot (blocking with context cancellation)
@@ -1660,9 +1862,7 @@ func (itr *fileIterator) fetchMetadataBatch(keys []string) error {
 	}
 
 	// Merge results into cache
-	for k, v := range results {
-		itr.metadataCache[k] = v
-	}
+	maps.Copy(itr.metadataCache, results)
 	return nil
 }
 
@@ -1704,13 +1904,16 @@ func (itr *fileIterator) Next() bool {
 				itr.client.logger.Debug("s3 LIST page", "prefix", itr.prefix, "keys", keys)
 			}
 
-			// Batch fetch metadata for the entire page when useMetadata is true.
+			// Batch fetch metadata for direct children on the page when useMetadata is true.
 			// This uses parallel HeadObject calls controlled by MetadataConcurrency
 			// to avoid the O(N) sequential calls that caused restore hangs (issue #930).
 			if itr.useMetadata && len(itr.page.Contents) > 0 {
 				keys := make([]string, 0, len(itr.page.Contents))
 				for _, obj := range itr.page.Contents {
-					keys = append(keys, aws.ToString(obj.Key))
+					fullKey := aws.ToString(obj.Key)
+					if rel, ok := strings.CutPrefix(fullKey, itr.prefix); ok && !strings.Contains(rel, "/") {
+						keys = append(keys, fullKey)
+					}
 				}
 				if err := itr.fetchMetadataBatch(keys); err != nil {
 					itr.err = err
@@ -1724,9 +1927,13 @@ func (itr *fileIterator) Next() bool {
 			obj := itr.page.Contents[itr.pageIndex]
 			itr.pageIndex++
 
-			// Extract file info from key
+			// Extract file info from direct child key only so nested prefixes
+			// (e.g. another replica under 0000/archive/...) are ignored.
 			fullKey := aws.ToString(obj.Key)
-			key := path.Base(fullKey)
+			key, ok := strings.CutPrefix(fullKey, itr.prefix)
+			if !ok || strings.Contains(key, "/") {
+				continue
+			}
 			minTXID, maxTXID, err := ltx.ParseFilename(key)
 			if err != nil {
 				continue // Skip non-LTX files
@@ -1880,8 +2087,7 @@ var (
 )
 
 func isNotExists(err error) bool {
-	var apiErr smithy.APIError
-	if errors.As(err, &apiErr) {
+	if apiErr, ok := errors.AsType[smithy.APIError](err); ok {
 		return apiErr.ErrorCode() == "NoSuchKey"
 	}
 	return false
@@ -1910,7 +2116,7 @@ func parseS3DebugEnv() aws.ClientLogMode {
 	}
 
 	var logMode aws.ClientLogMode
-	for _, mode := range strings.Split(v, ",") {
+	for mode := range strings.SplitSeq(v, ",") {
 		switch strings.ToLower(strings.TrimSpace(mode)) {
 		case "signing":
 			logMode |= aws.LogSigning

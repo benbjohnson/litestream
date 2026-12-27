@@ -10,6 +10,7 @@ import (
 	"path"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -93,7 +94,7 @@ func fileReplicaURLPaths(u *url.URL) (filePath, legacyPath string, err error) {
 	if err != nil {
 		return "", "", err
 	}
-	return path.Clean(decoded), path.Clean(escaped), nil
+	return cleanFileURLPath(decoded), cleanFileURLPath(escaped), nil
 }
 
 // ResolveLegacyFileReplicaPath chooses between the decoded file replica path
@@ -182,6 +183,9 @@ func ParseReplicaURLWithQuery(s string) (scheme, host, urlPath string, query url
 
 	case "":
 		return u.Scheme, u.Host, u.Path, nil, nil, fmt.Errorf("replica url scheme required: %s", s)
+
+	case "s3", "oss":
+		return u.Scheme, u.Host, CleanReplicaURLPath(u.Path), u.Query(), u.User, nil
 
 	default:
 		return u.Scheme, u.Host, strings.TrimPrefix(path.Clean(u.Path), "/"), u.Query(), u.User, nil
@@ -343,24 +347,15 @@ func IsGoogleCloudStorageEndpoint(endpoint string) bool {
 		labels[len(labels)-1] != "com" {
 		return false
 	}
-	for _, label := range labels {
-		if label == "" {
+	if slices.Contains(labels, "") {
+		return false
+	}
+	if len(labels) > 3 {
+		if slices.Contains(strings.Split(labels[1], "-"), "storage") {
 			return false
 		}
 	}
-	if len(labels) > 3 {
-		for _, segment := range strings.Split(labels[1], "-") {
-			if segment == "storage" {
-				return false
-			}
-		}
-	}
-	for _, segment := range strings.Split(labels[0], "-") {
-		if segment == "storage" {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(strings.Split(labels[0], "-"), "storage")
 }
 
 // IsDigitalOceanEndpoint returns true if the endpoint is Digital Ocean Spaces.
