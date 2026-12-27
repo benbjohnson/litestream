@@ -67,6 +67,9 @@ func (a CompactionLevels) Validate() error {
 	}
 
 	for i, lvl := range a {
+		if lvl == nil {
+			return fmt.Errorf("compaction level at index %d is nil", i)
+		}
 		if i != lvl.Level {
 			return fmt.Errorf("compaction level number out of order: %d, expected %d", lvl.Level, i)
 		} else if lvl.Level > SnapshotLevel-1 {
