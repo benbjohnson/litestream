@@ -141,7 +141,11 @@ func (r *WALReader) readHeader() error {
 		return fmt.Errorf("unsupported wal version: %d", version)
 	}
 
-	r.pageSize = binary.BigEndian.Uint32(hdr[8:])
+	pageSize := binary.BigEndian.Uint32(hdr[8:])
+	if pageSize < 512 || pageSize > 65536 || pageSize&(pageSize-1) != 0 {
+		return fmt.Errorf("invalid wal page size: %d", pageSize)
+	}
+	r.pageSize = pageSize
 	r.seq = binary.BigEndian.Uint32(hdr[12:])
 	r.salt1 = binary.BigEndian.Uint32(hdr[16:])
 	r.salt2 = binary.BigEndian.Uint32(hdr[20:])
