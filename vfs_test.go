@@ -6135,3 +6135,336 @@ func BenchmarkCompactPageData(b *testing.B) {
 		}
 	})
 }
+
+type writeFaultReplicaClient struct {
+	*writeTestReplicaClient
+	failRangeReads atomic.Bool
+	rangeReadErr   error
+	rangeReadCalls atomic.Uint64
+}
+
+func newWriteFaultReplicaClient(rangeReadErr error) *writeFaultReplicaClient {
+	return &writeFaultReplicaClient{
+		writeTestReplicaClient: newWriteTestReplicaClient(),
+		rangeReadErr:           rangeReadErr,
+	}
+}
+
+func (c *writeFaultReplicaClient) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+	if offset > 0 && size > 0 {
+		c.rangeReadCalls.Add(1)
+		if c.failRangeReads.Load() {
+			return nil, c.rangeReadErr
+		}
+	}
+	return c.writeTestReplicaClient.OpenLTXFile(ctx, level, minTXID, maxTXID, offset, size)
+}
+
+func TestVFSFile_WriteAt_FullPageSkipsReadAndPartialPropagatesErrors(t *testing.T) {
+	t.Run("full_page_write_skips_fetch_even_when_remote_unreadable", func(t *testing.T) {
+		injectedErr := errors.New("injected remote LTX read error")
+		client := newWriteFaultReplicaClient(injectedErr)
+		fx := buildLTXFixtureWithCommitAndPages(t, SnapshotLevel, 1, 1, 4096, 2, []uint32{1, 2}, 'a')
+		if _, err := client.WriteLTXFile(t.Context(), fx.info.Level, fx.info.MinTXID, fx.info.MaxTXID, bytes.NewReader(fx.data)); err != nil {
+			t.Fatalf("seed fixture: %v", err)
+		}
+
+		f := NewVFSFile(client, "fullpage-skip-fetch.db", slog.Default())
+		f.PollInterval = time.Hour
+		f.writeEnabled = true
+		f.dirty = make(map[uint32]int64)
+		f.bufferPath = filepath.Join(t.TempDir(), "write-buffer")
+		if err := f.Open(); err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer f.Close()
+
+		// Ensure page 2 is not cached and make all remote page fetches fail.
+		f.cache.Purge()
+		client.rangeReadCalls.Store(0)
+		client.failRangeReads.Store(true)
+
+		// Exact page-aligned full-page overwrite of existing uncached page 2.
+		payload := bytes.Repeat([]byte{'z'}, 4096)
+		n, err := f.WriteAt(payload, 4096)
+		if err != nil {
+			t.Fatalf("full-page WriteAt failed: %v", err)
+		}
+		if n != 4096 {
+			t.Fatalf("n = %d, want 4096", n)
+		}
+		if got := client.rangeReadCalls.Load(); got != 0 {
+			t.Fatalf("rangeReadCalls = %d, want 0", got)
+		}
+
+		got := make([]byte, 4096)
+		if _, err := f.ReadAt(got, 4096); err != nil {
+			t.Fatalf("read back page 2: %v", err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("page 2 data mismatch after full-page write")
+		}
+
+		// Exact page-aligned full-page write extending past f.commit updates f.commit.
+		extPayload := bytes.Repeat([]byte{'w'}, 4096)
+		n, err = f.WriteAt(extPayload, 2*4096)
+		if err != nil {
+			t.Fatalf("extending full-page WriteAt failed: %v", err)
+		}
+		if n != 4096 {
+			t.Fatalf("extending n = %d, want 4096", n)
+		}
+		if got := client.rangeReadCalls.Load(); got != 0 {
+			t.Fatalf("rangeReadCalls after extend = %d, want 0", got)
+		}
+		f.mu.Lock()
+		commit := f.commit
+		_, dirty2 := f.dirty[2]
+		_, dirty3 := f.dirty[3]
+		f.mu.Unlock()
+		if commit != 3 || !dirty2 || !dirty3 {
+			t.Fatalf("state after full-page writes: commit=%d dirty2=%t dirty3=%t, want 3/true/true", commit, dirty2, dirty3)
+		}
+	})
+
+	t.Run("partial_page_write_returns_wrapped_error_without_mutating_state", func(t *testing.T) {
+		injectedErr := errors.New("injected remote fetch failure")
+		client := newWriteFaultReplicaClient(injectedErr)
+		fx := buildLTXFixtureWithCommitAndPages(t, SnapshotLevel, 1, 1, 4096, 2, []uint32{1, 2}, 'a')
+		if _, err := client.WriteLTXFile(t.Context(), fx.info.Level, fx.info.MinTXID, fx.info.MaxTXID, bytes.NewReader(fx.data)); err != nil {
+			t.Fatalf("seed fixture: %v", err)
+		}
+
+		f := NewVFSFile(client, "partial-page-error.db", slog.Default())
+		f.PollInterval = time.Hour
+		f.writeEnabled = true
+		f.dirty = make(map[uint32]int64)
+		f.bufferPath = filepath.Join(t.TempDir(), "write-buffer")
+		if err := f.Open(); err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer f.Close()
+
+		f.cache.Purge()
+		client.failRangeReads.Store(true)
+
+		for _, tc := range []struct {
+			name string
+			off  int64
+			data []byte
+		}{
+			{name: "short_at_page_start", off: 4096, data: []byte("partial")},
+			{name: "non_zero_page_offset", off: 4096 + 128, data: []byte("partial")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				n, err := f.WriteAt(tc.data, tc.off)
+				if n != 0 {
+					t.Fatalf("n = %d, want 0", n)
+				}
+				if !errors.Is(err, injectedErr) {
+					t.Fatalf("err = %v, want errors.Is(_, %v)", err, injectedErr)
+				}
+
+				f.mu.Lock()
+				dirtyLen := len(f.dirty)
+				commit := f.commit
+				f.mu.Unlock()
+				if dirtyLen != 0 {
+					t.Fatalf("len(f.dirty) = %d, want 0", dirtyLen)
+				}
+				if commit != 2 {
+					t.Fatalf("f.commit = %d, want 2", commit)
+				}
+			})
+		}
+
+		// Clear fault and verify existing page 2 bytes are completely preserved.
+		client.failRangeReads.Store(false)
+		got := make([]byte, 4096)
+		if _, err := f.ReadAt(got, 4096); err != nil {
+			t.Fatalf("read page 2 after failed partial writes: %v", err)
+		}
+		if !bytes.Equal(got, bytes.Repeat([]byte{'a'}, 4096)) {
+			t.Fatalf("existing page 2 bytes were corrupted after failed partial write")
+		}
+
+		// Partial write to a missing page (not in index) still zero-fills and succeeds.
+		client.failRangeReads.Store(true)
+		n, err := f.WriteAt([]byte("new"), 4*4096+16)
+		if err != nil {
+			t.Fatalf("partial write to missing page failed: %v", err)
+		}
+		if n != 3 {
+			t.Fatalf("n = %d, want 3", n)
+		}
+		f.mu.Lock()
+		commit := f.commit
+		_, dirty5 := f.dirty[5]
+		f.mu.Unlock()
+		if commit != 5 || !dirty5 {
+			t.Fatalf("missing-page partial write state: commit=%d dirty5=%t, want 5/true", commit, dirty5)
+		}
+	})
+
+	t.Run("hydrated_multi_page_sqlite_tx_commits_with_read_fault_and_reads_back", func(t *testing.T) {
+		injectedErr := errors.New("injected readPageForWrite fault")
+		client := newWriteFaultReplicaClient(injectedErr)
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+		// Seed an initial multi-page SQLite database with two tables.
+		seedVFS := &snapshotTestVFS{VFS: NewVFS(client, logger)}
+		seedVFS.WriteEnabled = true
+		seedVFS.WriteSyncInterval = 0
+		seedVFS.PollInterval = time.Hour
+		seedVFS.WriteBufferPath = filepath.Join(t.TempDir(), "seed-buffer")
+		seedName := fmt.Sprintf("issue1777-seed-%d", time.Now().UnixNano())
+		if err := sqlite3vfs.RegisterVFS(seedName, seedVFS); err != nil {
+			t.Fatalf("register seed vfs: %v", err)
+		}
+
+		seedDB, err := sql.Open("sqlite3", "file:db.sqlite?vfs="+seedName)
+		if err != nil {
+			t.Fatalf("open seed db: %v", err)
+		}
+		seedDB.SetMaxOpenConns(1)
+		if _, err := seedDB.Exec(`
+			CREATE TABLE alpha (id INTEGER PRIMARY KEY, body TEXT);
+			CREATE TABLE beta  (id INTEGER PRIMARY KEY, body TEXT);
+		`); err != nil {
+			_ = seedDB.Close()
+			t.Fatalf("create tables: %v", err)
+		}
+		for i := 1; i <= 20; i++ {
+			if _, err := seedDB.Exec(`INSERT INTO alpha (id, body) VALUES (?, ?)`, i, fmt.Sprintf("a-%02d-%s", i, strings.Repeat("x", 900))); err != nil {
+				_ = seedDB.Close()
+				t.Fatalf("seed alpha %d: %v", i, err)
+			}
+			if _, err := seedDB.Exec(`INSERT INTO beta (id, body) VALUES (?, ?)`, i, fmt.Sprintf("b-%02d-%s", i, strings.Repeat("y", 900))); err != nil {
+				_ = seedDB.Close()
+				t.Fatalf("seed beta %d: %v", i, err)
+			}
+		}
+		if err := seedVFS.file.Sync(0); err != nil {
+			_ = seedDB.Close()
+			t.Fatalf("sync seed db: %v", err)
+		}
+		if err := seedDB.Close(); err != nil {
+			t.Fatalf("close seed db: %v", err)
+		}
+
+		// Open hydrated writable VFS and wait for hydration to complete.
+		writerVFS := &snapshotTestVFS{VFS: NewVFS(client, logger)}
+		writerVFS.WriteEnabled = true
+		writerVFS.WriteSyncInterval = 0
+		writerVFS.PollInterval = time.Hour
+		writerVFS.HydrationEnabled = true
+		writerVFS.HydrationPath = filepath.Join(t.TempDir(), "hydrated.db")
+		writerVFS.WriteBufferPath = filepath.Join(t.TempDir(), "writer-buffer")
+		writerName := fmt.Sprintf("issue1777-writer-%d", time.Now().UnixNano())
+		if err := sqlite3vfs.RegisterVFS(writerName, writerVFS); err != nil {
+			t.Fatalf("register writer vfs: %v", err)
+		}
+
+		writerDB, err := sql.Open("sqlite3", "file:db.sqlite?vfs="+writerName)
+		if err != nil {
+			t.Fatalf("open writer db: %v", err)
+		}
+		writerDB.SetMaxOpenConns(1)
+		t.Cleanup(func() { _ = writerDB.Close() })
+
+		if _, err := writerDB.Exec("PRAGMA cache_size=-1024; PRAGMA mmap_size=0;"); err != nil {
+			t.Fatalf("writer pragmas: %v", err)
+		}
+		waitForHydration(t, writerVFS.file)
+
+		// Purge page cache and inject a remote range-read fault so any
+		// readPageForWrite remote fetch would fail.
+		writerVFS.file.cache.Purge()
+		client.rangeReadCalls.Store(0)
+		client.failRangeReads.Store(true)
+
+		// Run a multi-page transaction updating and inserting into both tables.
+		tx, err := writerDB.Begin()
+		if err != nil {
+			t.Fatalf("begin tx: %v", err)
+		}
+		for i := 1; i <= 20; i++ {
+			if _, err := tx.Exec(`UPDATE alpha SET body = ? WHERE id = ?`, fmt.Sprintf("a-upd-%02d-%s", i, strings.Repeat("A", 900)), i); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("update alpha %d: %v", i, err)
+			}
+			if _, err := tx.Exec(`UPDATE beta SET body = ? WHERE id = ?`, fmt.Sprintf("b-upd-%02d-%s", i, strings.Repeat("B", 900)), i); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("update beta %d: %v", i, err)
+			}
+		}
+		for i := 21; i <= 25; i++ {
+			if _, err := tx.Exec(`INSERT INTO alpha (id, body) VALUES (?, ?)`, i, fmt.Sprintf("a-new-%02d-%s", i, strings.Repeat("N", 900))); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("insert alpha %d: %v", i, err)
+			}
+			if _, err := tx.Exec(`INSERT INTO beta (id, body) VALUES (?, ?)`, i, fmt.Sprintf("b-new-%02d-%s", i, strings.Repeat("M", 900))); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("insert beta %d: %v", i, err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("commit multi-page tx under readPageForWrite fault: %v", err)
+		}
+		if got := client.rangeReadCalls.Load(); got != 0 {
+			t.Fatalf("rangeReadCalls during hydrated multi-page commit = %d, want 0", got)
+		}
+		if err := writerVFS.file.Sync(0); err != nil {
+			t.Fatalf("sync committed tx: %v", err)
+		}
+
+		// Clear fault and verify both tables read back intact from a fresh VFS.
+		client.failRangeReads.Store(false)
+
+		freshVFS := NewVFS(client, logger)
+		freshVFS.PollInterval = time.Hour
+		freshName := fmt.Sprintf("issue1777-fresh-%d", time.Now().UnixNano())
+		if err := sqlite3vfs.RegisterVFS(freshName, freshVFS); err != nil {
+			t.Fatalf("register fresh vfs: %v", err)
+		}
+		freshDB, err := sql.Open("sqlite3", "file:db.sqlite?vfs="+freshName+"&mode=ro")
+		if err != nil {
+			t.Fatalf("open fresh db: %v", err)
+		}
+		freshDB.SetMaxOpenConns(1)
+		t.Cleanup(func() { _ = freshDB.Close() })
+
+		var integrity string
+		if err := freshDB.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil {
+			t.Fatalf("integrity_check: %v", err)
+		}
+		if integrity != "ok" {
+			t.Fatalf("integrity_check = %q, want ok", integrity)
+		}
+
+		var alphaCount, betaCount int
+		if err := freshDB.QueryRow(`SELECT count(*) FROM alpha`).Scan(&alphaCount); err != nil {
+			t.Fatalf("count alpha: %v", err)
+		}
+		if err := freshDB.QueryRow(`SELECT count(*) FROM beta`).Scan(&betaCount); err != nil {
+			t.Fatalf("count beta: %v", err)
+		}
+		if alphaCount != 25 || betaCount != 25 {
+			t.Fatalf("counts: alpha=%d beta=%d, want 25/25", alphaCount, betaCount)
+		}
+
+		var body string
+		if err := freshDB.QueryRow(`SELECT body FROM alpha WHERE id = 1`).Scan(&body); err != nil {
+			t.Fatalf("read alpha id=1: %v", err)
+		}
+		if want := fmt.Sprintf("a-upd-01-%s", strings.Repeat("A", 900)); body != want {
+			t.Fatalf("alpha id=1 mismatch: got len=%d prefix=%q", len(body), body[:16])
+		}
+		if err := freshDB.QueryRow(`SELECT body FROM beta WHERE id = 25`).Scan(&body); err != nil {
+			t.Fatalf("read beta id=25: %v", err)
+		}
+		if want := fmt.Sprintf("b-new-25-%s", strings.Repeat("M", 900)); body != want {
+			t.Fatalf("beta id=25 mismatch: got len=%d prefix=%q", len(body), body[:16])
+		}
+	})
+}
