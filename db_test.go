@@ -3157,6 +3157,103 @@ func TestDB_ResetLocalState_DrainsInFlightUpload(t *testing.T) {
 	}
 }
 
+// TestDB_Snapshot_DoesNotBlockReplicaSync verifies that an in-flight streaming
+// DB.Snapshot upload holds snapshotGate rather than Replica.syncSem, so
+// concurrent writes and Replica.Sync (L0 uploads) complete promptly while the
+// snapshot upload is still open.
+func TestDB_Snapshot_DoesNotBlockReplicaSync(t *testing.T) {
+	ctx := t.Context()
+	db, sqldb := testingutil.MustOpenDBs(t)
+	defer testingutil.MustCloseDBs(t, db, sqldb)
+
+	if _, err := sqldb.ExecContext(ctx, `CREATE TABLE t (id INTEGER PRIMARY KEY, x BLOB)`); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		if _, err := sqldb.ExecContext(ctx, `INSERT INTO t (id, x) VALUES (?, randomblob(4000))`, i); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.SyncAndWait(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	beforePos := db.Replica.Pos()
+
+	baseClient := db.Replica.Client
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var blockOnce sync.Once
+	db.Replica.Client = &mock.ReplicaClient{
+		LTXFilesFunc:       baseClient.LTXFiles,
+		OpenLTXFileFunc:    baseClient.OpenLTXFile,
+		DeleteLTXFilesFunc: baseClient.DeleteLTXFiles,
+		WriteLTXFileFunc: func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+			if level == litestream.SnapshotLevel {
+				blockOnce.Do(func() {
+					close(entered)
+					<-release
+				})
+			}
+			return baseClient.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
+		},
+	}
+
+	snapErrCh := make(chan error, 1)
+	go func() {
+		_, err := db.Snapshot(ctx)
+		snapErrCh <- err
+	}()
+	<-entered
+
+	// While Snapshot's WriteLTXFile is blocked in-flight, write a new row and
+	// replicate it via DB.Sync + Replica.Sync. This must complete promptly
+	// without waiting for the snapshot upload to finish.
+	if _, err := sqldb.ExecContext(ctx, `INSERT INTO t (id, x) VALUES (99, randomblob(4000))`); err != nil {
+		close(release)
+		t.Fatal(err)
+	}
+	syncCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := db.Sync(syncCtx); err != nil {
+		close(release)
+		t.Fatalf("DB.Sync blocked while snapshot in flight: %v", err)
+	}
+	if err := db.Replica.Sync(syncCtx); err != nil {
+		close(release)
+		t.Fatalf("Replica.Sync blocked while snapshot in flight: %v", err)
+	}
+	if pos := db.Replica.Pos(); pos.TXID <= beforePos.TXID {
+		close(release)
+		t.Fatalf("replica position %s did not advance past %s while snapshot in flight", pos.TXID, beforePos.TXID)
+	}
+
+	// Snapshot must still be blocked on release (proving Replica.Sync ran concurrently).
+	select {
+	case err := <-snapErrCh:
+		t.Fatalf("Snapshot finished unexpectedly before release: err=%v", err)
+	default:
+	}
+
+	close(release)
+	if err := <-snapErrCh; err != nil {
+		t.Fatalf("Snapshot failed: %v", err)
+	}
+
+	db.Replica.Client = baseClient
+	opt := litestream.NewRestoreOptions()
+	opt.OutputPath = filepath.Join(t.TempDir(), "restored")
+	if err := db.Replica.Restore(ctx, opt); err != nil {
+		t.Fatal(err)
+	}
+	got, want := dumpBlobs(t, opt.OutputPath), dumpBlobs(t, db.Path())
+	if _, ok := got[99]; !ok {
+		t.Fatalf("restored database missing concurrent row 99 (rows=%d, want %d)", len(got), len(want))
+	}
+	if !maps.Equal(got, want) {
+		t.Fatalf("restored database differs from source: rows=%d, want %d", len(got), len(want))
+	}
+}
+
 // TestDB_ResetLocalState_CompactedHeadWithPrunedL0 verifies that when L0 is
 // externally pruned and a compacted level (L1) holds a higher TXID than L9,
 // ResetLocalState resumes above the compacted head via a covering L9 snapshot

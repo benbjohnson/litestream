@@ -284,7 +284,10 @@ func (r *Replica) syncOnce(ctx context.Context, maxSyncLTXFiles int) (result rep
 			r.Logger().Warn("local L0 file missing during gap heal, forcing snapshot",
 				"gap_min_txid", txID.String(),
 				"gap_max_txid", gapMaxTXID.String())
-			info, err := r.db.Snapshot(withSyncHeld(ctx))
+			// syncOnce already holds syncSem; Snapshot takes snapshotGate
+			// (unless already held by Close) then execSem, preserving
+			// syncSem -> snapshotGate -> execSem.
+			info, err := r.db.Snapshot(ctx)
 			if err != nil {
 				return result, fmt.Errorf("snapshot for missing local L0 gap %s-%s: %w", txID, gapMaxTXID, err)
 			}

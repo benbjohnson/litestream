@@ -8381,8 +8381,9 @@ func TestDB_CloseSync_ConcurrentResetAndSnapshot(t *testing.T) {
 			<-gate.entered
 
 			// Launch concurrent ResetLocalState or Snapshot while Close is
-			// paused inside final DB sync. Both must queue on syncSem behind
-			// Close rather than holding syncSem while waiting on execSem.
+			// paused inside final DB sync. ResetLocalState queues on syncSem
+			// and Snapshot queues on snapshotGate behind Close rather than
+			// inverting the lock order against execSem.
 			opErrCh := make(chan error, 1)
 			go func() {
 				if op == "ResetLocalState" {
@@ -8393,11 +8394,17 @@ func TestDB_CloseSync_ConcurrentResetAndSnapshot(t *testing.T) {
 				opErrCh <- err
 			}()
 
+			waiterCount := func() int64 {
+				if op == "ResetLocalState" {
+					return db.Replica.syncWaiters.Load()
+				}
+				return db.snapshotGateWaiters.Load()
+			}
 			deadline := time.Now().Add(2 * time.Second)
-			for db.Replica.syncWaiters.Load() < 1 {
+			for waiterCount() < 1 {
 				if time.Now().After(deadline) {
 					close(gate.release)
-					t.Fatalf("%s did not queue on syncSem while Close was paused", op)
+					t.Fatalf("%s did not queue behind Close while Close was paused", op)
 				}
 				time.Sleep(time.Millisecond)
 			}

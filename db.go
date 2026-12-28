@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -70,16 +71,18 @@ const (
 // with indefinite write blocking (issue #724). All checkpoints now use either
 // PASSIVE (non-blocking) or TRUNCATE (emergency only) modes.
 type DB struct {
-	mu       sync.RWMutex
-	execSem  *semaphore.Weighted
-	path     string        // part to database
-	metaPath string        // Path to the database metadata.
-	db       *sql.DB       // target database
-	f        *os.File      // long-running db file descriptor
-	rtx      *sql.Tx       // long running read transaction
-	pageSize int           // page size, in bytes
-	notify   chan struct{} // closes on WAL change
-	chkMu    sync.RWMutex  // checkpoint lock
+	mu                  sync.RWMutex
+	execSem             *semaphore.Weighted
+	snapshotGate        *semaphore.Weighted
+	snapshotGateWaiters atomic.Int64  // diagnostic instrumentation: goroutines queued on snapshotGate
+	path                string        // part to database
+	metaPath            string        // Path to the database metadata.
+	db                  *sql.DB       // target database
+	f                   *os.File      // long-running db file descriptor
+	rtx                 *sql.Tx       // long running read transaction
+	pageSize            int           // page size, in bytes
+	notify              chan struct{} // closes on WAL change
+	chkMu               sync.RWMutex  // checkpoint lock
 	// maintenanceMu serializes snapshots & compactions per database; held via
 	// TryLock by Store.CompactDB so overlapping maintenance is refused with
 	// ErrMaintenanceBusy rather than queued (issue #1477).
@@ -358,10 +361,11 @@ func NewDB(path string) *DB {
 	dir, file := filepath.Split(path)
 
 	db := &DB{
-		path:     path,
-		metaPath: filepath.Join(dir, "."+file+MetaDirSuffix),
-		execSem:  semaphore.NewWeighted(1),
-		notify:   make(chan struct{}),
+		path:         path,
+		metaPath:     filepath.Join(dir, "."+file+MetaDirSuffix),
+		execSem:      semaphore.NewWeighted(1),
+		snapshotGate: semaphore.NewWeighted(1),
+		notify:       make(chan struct{}),
 
 		MinCheckpointPageN:   DefaultMinCheckpointPageN,
 		TruncatePageN:        DefaultTruncatePageN,
@@ -650,13 +654,18 @@ func (db *DB) LTXDir() string {
 // The database file itself is not modified.
 func (db *DB) ResetLocalState(ctx context.Context) error {
 	// Drain outstanding replica uploads and snapshots before deleting local
-	// state. Acquire syncSem before execSem to match gap-repair lock order.
+	// state. Acquire locks in global order: syncSem -> snapshotGate -> execSem.
 	if db.Replica != nil {
 		if err := db.Replica.lockSync(ctx); err != nil {
 			return err
 		}
 		defer db.Replica.syncSem.Release(1)
 	}
+
+	if err := db.lockSnapshotGate(ctx); err != nil {
+		return err
+	}
+	defer db.snapshotGate.Release(1)
 
 	// Exclude in-flight syncs, which would otherwise write back stale state.
 	if err := db.lockExec(ctx); err != nil {
@@ -1233,9 +1242,9 @@ func (db *DB) Close(ctx context.Context) (err error) {
 		}
 	}
 
-	// Acquire syncSem before execSem to match the global lock order used by
-	// ResetLocalState, Snapshot, and Replica.syncOnce (gap repair). Acquire
-	// without honoring caller cancellation: the cleanup below (read lock
+	// Acquire syncSem -> snapshotGate -> execSem to match the global lock order
+	// used by ResetLocalState, Snapshot, and Replica.syncOnce (gap repair).
+	// Acquire without honoring caller cancellation: the cleanup below (read lock
 	// release, handle closes, state reset) must always run or the DB is left
 	// half-closed with its read lock held. Semaphore acquisition fails
 	// immediately on an already-done context even when the semaphore is free.
@@ -1245,6 +1254,10 @@ func (db *DB) Close(ctx context.Context) (err error) {
 		}
 		defer db.Replica.syncSem.Release(1)
 	}
+	if err := db.snapshotGate.Acquire(context.WithoutCancel(ctx), 1); err != nil {
+		return err
+	}
+	defer db.snapshotGate.Release(1)
 	if err := db.execSem.Acquire(context.WithoutCancel(ctx), 1); err != nil {
 		return err
 	}
@@ -1266,7 +1279,7 @@ func (db *DB) Close(ctx context.Context) (err error) {
 	// Ensure replicas perform a final sync and stop replicating.
 	if db.Replica != nil {
 		if db.db != nil {
-			if e := db.syncReplicaWithRetry(withSyncHeld(withExecHeld(ctx))); e != nil && err == nil {
+			if e := db.syncReplicaWithRetry(withSnapshotGateHeld(withSyncHeld(withExecHeld(ctx)))); e != nil && err == nil {
 				err = e
 			}
 		}
@@ -3607,6 +3620,26 @@ func isSyncHeld(ctx context.Context) bool {
 	return held
 }
 
+type snapshotGateHeldContextKey struct{}
+
+func withSnapshotGateHeld(ctx context.Context) context.Context {
+	return context.WithValue(ctx, snapshotGateHeldContextKey{}, true)
+}
+
+func isSnapshotGateHeld(ctx context.Context) bool {
+	held, _ := ctx.Value(snapshotGateHeldContextKey{}).(bool)
+	return held
+}
+
+func (db *DB) lockSnapshotGate(ctx context.Context) error {
+	if db.snapshotGate.TryAcquire(1) {
+		return nil
+	}
+	db.snapshotGateWaiters.Add(1)
+	defer db.snapshotGateWaiters.Add(-1)
+	return db.snapshotGate.Acquire(ctx, 1)
+}
+
 func (db *DB) snapshotPosition(ctx context.Context) (*snapshotReadPosition, error) {
 	if !isExecHeld(ctx) {
 		if err := db.lockExec(ctx); err != nil {
@@ -3869,11 +3902,11 @@ func (db *DB) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, error) 
 // position, so operators can force a re-upload (replicate -force-snapshot).
 // Callers that want to skip duplicates check first, as Store.CompactDB does.
 func (db *DB) Snapshot(ctx context.Context) (info *ltx.FileInfo, err error) {
-	if db.Replica != nil && !isSyncHeld(ctx) {
-		if err := db.Replica.lockSync(ctx); err != nil {
+	if !isSnapshotGateHeld(ctx) {
+		if err := db.lockSnapshotGate(ctx); err != nil {
 			return nil, err
 		}
-		defer db.Replica.syncSem.Release(1)
+		defer db.snapshotGate.Release(1)
 	}
 
 	pos, r, err := db.SnapshotReader(ctx)
