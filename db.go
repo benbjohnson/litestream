@@ -1279,7 +1279,7 @@ func (db *DB) Close(ctx context.Context) (err error) {
 	// Ensure replicas perform a final sync and stop replicating.
 	if db.Replica != nil {
 		if db.db != nil {
-			if e := db.syncReplicaWithRetry(withSnapshotGateHeld(withSyncHeld(withExecHeld(ctx)))); e != nil && err == nil {
+			if e := db.syncReplicaWithRetry(db.withShutdownLocks(ctx)); e != nil && err == nil {
 				err = e
 			}
 		}
@@ -3598,37 +3598,28 @@ func (db *DB) SnapshotReader(ctx context.Context) (ltx.Pos, io.ReadCloser, error
 	return pos.pos, r, nil
 }
 
-type execHeldContextKey struct{}
+type shutdownLocksContextKey struct{}
 
-func withExecHeld(ctx context.Context) context.Context {
-	return context.WithValue(ctx, execHeldContextKey{}, true)
+type shutdownLocksOwner struct {
+	db      *DB
+	replica *Replica
 }
 
-func isExecHeld(ctx context.Context) bool {
-	held, _ := ctx.Value(execHeldContextKey{}).(bool)
-	return held
+func (db *DB) withShutdownLocks(ctx context.Context) context.Context {
+	return context.WithValue(ctx, shutdownLocksContextKey{}, shutdownLocksOwner{
+		db:      db,
+		replica: db.Replica,
+	})
 }
 
-type syncHeldContextKey struct{}
-
-func withSyncHeld(ctx context.Context) context.Context {
-	return context.WithValue(ctx, syncHeldContextKey{}, true)
+func (db *DB) holdsShutdownLocks(ctx context.Context) bool {
+	owner, ok := ctx.Value(shutdownLocksContextKey{}).(shutdownLocksOwner)
+	return ok && owner.db == db
 }
 
-func isSyncHeld(ctx context.Context) bool {
-	held, _ := ctx.Value(syncHeldContextKey{}).(bool)
-	return held
-}
-
-type snapshotGateHeldContextKey struct{}
-
-func withSnapshotGateHeld(ctx context.Context) context.Context {
-	return context.WithValue(ctx, snapshotGateHeldContextKey{}, true)
-}
-
-func isSnapshotGateHeld(ctx context.Context) bool {
-	held, _ := ctx.Value(snapshotGateHeldContextKey{}).(bool)
-	return held
+func (r *Replica) holdsShutdownLocks(ctx context.Context) bool {
+	owner, ok := ctx.Value(shutdownLocksContextKey{}).(shutdownLocksOwner)
+	return ok && owner.replica == r
 }
 
 func (db *DB) lockSnapshotGate(ctx context.Context) error {
@@ -3641,7 +3632,7 @@ func (db *DB) lockSnapshotGate(ctx context.Context) error {
 }
 
 func (db *DB) snapshotPosition(ctx context.Context) (*snapshotReadPosition, error) {
-	if !isExecHeld(ctx) {
+	if !db.holdsShutdownLocks(ctx) {
 		if err := db.lockExec(ctx); err != nil {
 			return nil, err
 		}
@@ -3902,7 +3893,7 @@ func (db *DB) Compact(ctx context.Context, dstLevel int) (*ltx.FileInfo, error) 
 // position, so operators can force a re-upload (replicate -force-snapshot).
 // Callers that want to skip duplicates check first, as Store.CompactDB does.
 func (db *DB) Snapshot(ctx context.Context) (info *ltx.FileInfo, err error) {
-	if !isSnapshotGateHeld(ctx) {
+	if !db.holdsShutdownLocks(ctx) {
 		if err := db.lockSnapshotGate(ctx); err != nil {
 			return nil, err
 		}

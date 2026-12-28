@@ -3203,7 +3203,13 @@ func TestDB_Snapshot_DoesNotBlockReplicaSync(t *testing.T) {
 		_, err := db.Snapshot(ctx)
 		snapErrCh <- err
 	}()
-	<-entered
+	select {
+	case <-entered:
+	case err := <-snapErrCh:
+		t.Fatalf("Snapshot exited before entering WriteLTXFile: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Snapshot to enter WriteLTXFile")
+	}
 
 	// While Snapshot's WriteLTXFile is blocked in-flight, write a new row and
 	// replicate it via DB.Sync + Replica.Sync. This must complete promptly
@@ -3248,6 +3254,156 @@ func TestDB_Snapshot_DoesNotBlockReplicaSync(t *testing.T) {
 	got, want := dumpBlobs(t, opt.OutputPath), dumpBlobs(t, db.Path())
 	if _, ok := got[99]; !ok {
 		t.Fatalf("restored database missing concurrent row 99 (rows=%d, want %d)", len(got), len(want))
+	}
+	if !maps.Equal(got, want) {
+		t.Fatalf("restored database differs from source: rows=%d, want %d", len(got), len(want))
+	}
+}
+
+type pauseAfterBytesReader struct {
+	r         io.Reader
+	remaining int
+	entered   chan struct{}
+	release   chan struct{}
+	once      sync.Once
+}
+
+func (p *pauseAfterBytesReader) Read(b []byte) (int, error) {
+	if p.remaining > 0 {
+		if len(b) > p.remaining {
+			b = b[:p.remaining]
+		}
+		n, err := p.r.Read(b)
+		p.remaining -= n
+		return n, err
+	}
+	p.once.Do(func() {
+		close(p.entered)
+		<-p.release
+	})
+	return p.r.Read(b)
+}
+
+// TestDB_Snapshot_SerializesSameKeyL9WithReplicaSync verifies that a staged
+// L9 snapshot upload in Replica.syncOnce serializes with DB.Snapshot via
+// snapshotGate rather than racing on the same L9 key (which on the file
+// backend truncates the shared temp file and corrupts the published LTX file).
+func TestDB_Snapshot_SerializesSameKeyL9WithReplicaSync(t *testing.T) {
+	ctx := t.Context()
+	db, sqldb := testingutil.MustOpenDBs(t)
+	defer testingutil.MustCloseDBs(t, db, sqldb)
+
+	if _, err := sqldb.ExecContext(ctx, `CREATE TABLE t (id INTEGER PRIMARY KEY, x BLOB)`); err != nil {
+		t.Fatal(err)
+	}
+	// Sync through TXID 4, compact to L1, and prune remote L0 so the next
+	// post-reset sync stages a covering L9 snapshot [1, 5].
+	for i := range 4 {
+		if _, err := sqldb.ExecContext(ctx, `INSERT INTO t (id, x) VALUES (?, randomblob(4000))`, i); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.SyncAndWait(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Compact(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	deleteRemoteLevel(t, ctx, db.Replica.Client, 0)
+
+	if err := db.ResetLocalState(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqldb.ExecContext(ctx, `INSERT INTO t (id, x) VALUES (99, randomblob(4000))`); err != nil {
+		t.Fatal(err)
+	}
+	// Stage local covering snapshot [1, 5] without uploading yet.
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	baseClient := db.Replica.Client
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var pauseOnce sync.Once
+	db.Replica.Client = &mock.ReplicaClient{
+		LTXFilesFunc:       baseClient.LTXFiles,
+		OpenLTXFileFunc:    baseClient.OpenLTXFile,
+		DeleteLTXFilesFunc: baseClient.DeleteLTXFiles,
+		WriteLTXFileFunc: func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+			if level == litestream.SnapshotLevel {
+				pauseOnce.Do(func() {
+					// Pause immediately after the LTX header has been read into
+					// the backend's temporary file.
+					r = &pauseAfterBytesReader{
+						r:         r,
+						remaining: ltx.HeaderSize,
+						entered:   entered,
+						release:   release,
+					}
+				})
+			}
+			return baseClient.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
+		},
+	}
+
+	// Start DB.Snapshot targeting [1, 5] and wait until the backend has opened
+	// the temp file and written the LTX header.
+	snapErrCh := make(chan error, 1)
+	go func() {
+		_, err := db.Snapshot(ctx)
+		snapErrCh <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-snapErrCh:
+		t.Fatalf("Snapshot exited before pausing after header: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Snapshot to pause after header")
+	}
+
+	// Launch Replica.Sync, which routes staged [1, 5] to the same L9 key.
+	// It must queue on snapshotGate rather than opening the same temp file.
+	syncErrCh := make(chan error, 1)
+	go func() {
+		syncErrCh <- db.Replica.Sync(ctx)
+	}()
+
+	select {
+	case err := <-syncErrCh:
+		close(release)
+		t.Fatalf("Replica.Sync completed while Snapshot held L9 key: err=%v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+
+	select {
+	case err := <-snapErrCh:
+		if err != nil {
+			t.Fatalf("Snapshot failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Snapshot to complete")
+	}
+	select {
+	case err := <-syncErrCh:
+		if err != nil {
+			t.Fatalf("Replica.Sync failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Replica.Sync to complete")
+	}
+
+	db.Replica.Client = baseClient
+	opt := litestream.NewRestoreOptions()
+	opt.OutputPath = filepath.Join(t.TempDir(), "restored")
+	if err := db.Replica.Restore(ctx, opt); err != nil {
+		t.Fatalf("restore after serialized same-key L9 writes failed: %v", err)
+	}
+	got, want := dumpBlobs(t, opt.OutputPath), dumpBlobs(t, db.Path())
+	if _, ok := got[99]; !ok {
+		t.Fatalf("restored database missing post-reset row 99 (rows=%d, want %d)", len(got), len(want))
 	}
 	if !maps.Equal(got, want) {
 		t.Fatalf("restored database differs from source: rows=%d, want %d", len(got), len(want))

@@ -175,7 +175,7 @@ type replicaSyncResult struct {
 }
 
 func (r *Replica) syncOnce(ctx context.Context, maxSyncLTXFiles int) (result replicaSyncResult, err error) {
-	if !isSyncHeld(ctx) {
+	if !r.holdsShutdownLocks(ctx) {
 		if err := r.lockSync(ctx); err != nil {
 			return result, err
 		}
@@ -265,7 +265,17 @@ func (r *Replica) syncOnce(ctx context.Context, maxSyncLTXFiles int) (result rep
 		prevTXID := r.Pos().TXID
 		minTXID, maxTXID, remoteLevel, err := r.db.uploadTarget(txID)
 		if err == nil {
-			err = r.uploadLTXFile(ctx, 0, remoteLevel, minTXID, maxTXID)
+			if remoteLevel == SnapshotLevel && !r.db.holdsShutdownLocks(ctx) {
+				// Serialize staged L9 publication with DB.Snapshot under
+				// syncSem -> snapshotGate while keeping ordinary L0 uploads
+				// outside snapshotGate.
+				if err = r.db.lockSnapshotGate(ctx); err == nil {
+					err = r.uploadLTXFile(ctx, 0, remoteLevel, minTXID, maxTXID)
+					r.db.snapshotGate.Release(1)
+				}
+			} else {
+				err = r.uploadLTXFile(ctx, 0, remoteLevel, minTXID, maxTXID)
+			}
 		}
 		if err != nil {
 			ltxErr, ok := errors.AsType[*LTXError](err)
