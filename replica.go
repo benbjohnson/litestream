@@ -42,8 +42,11 @@ type Replica struct {
 	db                  *DB
 	snapshotTransitions snapshotTransitionLog
 
-	mu  sync.RWMutex
-	pos ltx.Pos // current replicated position
+	mu                 sync.RWMutex
+	pos                ltx.Pos   // current replicated position
+	lastSyncContactAt  time.Time // last confirmed remote sync contact (calcPos or upload)
+	lastReadContactAt  time.Time // last confirmed remote read contact (probe or L0 retention)
+	lastProbeAttemptAt time.Time // last heartbeat reachability probe attempt
 
 	syncSem       *semaphore.Weighted
 	syncWaiters   atomic.Int64   // diagnostic instrumentation: goroutines queued on syncSem
@@ -187,6 +190,8 @@ func (r *Replica) syncOnce(ctx context.Context, maxSyncLTXFiles int) (result rep
 		if err != nil {
 			r.mu.Lock()
 			r.pos = ltx.Pos{}
+			r.lastSyncContactAt = time.Time{}
+			r.lastReadContactAt = time.Time{}
 			r.mu.Unlock()
 			r.remoteL0Files = nil
 		}
@@ -256,6 +261,7 @@ func (r *Replica) syncOnce(ctx context.Context, maxSyncLTXFiles int) (result rep
 			// Uploads succeeded, so record sync health; otherwise a
 			// sustained backlog reads as unhealthy while progressing.
 			r.db.RecordSuccessfulSync()
+			r.recordSyncContact()
 			r.Logger().Debug("replica sync limited",
 				"synced_files", syncedFileN,
 				"db_txid", dpos.TXID.String(),
@@ -325,6 +331,9 @@ func (r *Replica) syncOnce(ctx context.Context, maxSyncLTXFiles int) (result rep
 
 	// Record successful sync for heartbeat monitoring.
 	r.db.RecordSuccessfulSync()
+	if resume || result.synced {
+		r.recordSyncContact()
+	}
 
 	return result, nil
 }
@@ -665,6 +674,41 @@ func (r *Replica) SetPos(pos ltx.Pos) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.pos = pos
+}
+
+func (r *Replica) remoteContactTimes() (syncAt, readAt time.Time) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.lastSyncContactAt, r.lastReadContactAt
+}
+
+func (r *Replica) recordSyncContact() {
+	r.mu.Lock()
+	r.lastSyncContactAt = time.Now()
+	r.mu.Unlock()
+}
+
+func (r *Replica) recordReadContact(now time.Time) {
+	r.mu.Lock()
+	if now.After(r.lastReadContactAt) {
+		r.lastReadContactAt = now
+	}
+	r.mu.Unlock()
+}
+
+func (r *Replica) lastProbeAttempt() time.Time {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.lastProbeAttemptAt
+}
+
+func (r *Replica) recordProbeAttempt(now time.Time, ok bool) {
+	r.mu.Lock()
+	r.lastProbeAttemptAt = now
+	if ok && now.After(r.lastReadContactAt) {
+		r.lastReadContactAt = now
+	}
+	r.mu.Unlock()
 }
 
 // EnforceRetention forces a new snapshot once the retention interval has passed.

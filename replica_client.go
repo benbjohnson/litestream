@@ -50,6 +50,47 @@ type ReplicaClient interface {
 	SetLogger(logger *slog.Logger)
 }
 
+// replicaProber is optionally implemented by ReplicaClient implementations
+// that provide a lightweight, context-cancellable destination reachability check.
+type replicaProber interface {
+	Probe(context.Context) error
+}
+
+// heartbeatGrouper is optionally implemented by ReplicaClient implementations
+// whose instances share an equivalent remote destination (e.g. bucket, endpoint,
+// transport, and credentials) so idle heartbeat probes and recent sync evidence
+// can be shared across caught-up databases.
+type heartbeatGrouper interface {
+	HeartbeatGroup() string
+}
+
+type heartbeatGroupKey struct {
+	backend string
+	group   string
+}
+
+func replicaHeartbeatGroup(client ReplicaClient) (heartbeatGroupKey, bool) {
+	if g, ok := client.(heartbeatGrouper); ok {
+		if group := g.HeartbeatGroup(); group != "" {
+			return heartbeatGroupKey{backend: client.Type(), group: group}, true
+		}
+	}
+	return heartbeatGroupKey{}, false
+}
+
+func probeReplicaClient(ctx context.Context, client ReplicaClient) error {
+	if p, ok := client.(replicaProber); ok {
+		return p.Probe(ctx)
+	}
+	itr, err := client.LTXFiles(ctx, 0, 0, false)
+	if err != nil {
+		return err
+	}
+	// Advance once so lazy iterators perform their initial remote list request.
+	_ = itr.Next()
+	return errors.Join(itr.Err(), itr.Close())
+}
+
 // FindLTXFiles returns a list of files that match filter.
 // The useMetadata parameter is passed through to LTXFiles to control whether accurate timestamps
 // are fetched from metadata. When true (timestamp-based restore), accurate timestamps are required.

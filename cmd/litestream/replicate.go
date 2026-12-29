@@ -381,7 +381,9 @@ func (c *ReplicateCommand) Run(ctx context.Context) (err error) {
 		if c.Config.HeartbeatInterval != nil {
 			interval = *c.Config.HeartbeatInterval
 		}
-		c.Store.Heartbeat = litestream.NewHeartbeatClient(c.Config.HeartbeatURL, interval)
+		hb := litestream.NewHeartbeatClient(c.Config.HeartbeatURL, interval)
+		hb.ProbeInterval = c.Config.HeartbeatProbeInterval
+		c.Store.Heartbeat = hb
 	}
 
 	// Disable all background monitors when running once.

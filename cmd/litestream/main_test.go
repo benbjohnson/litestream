@@ -4786,3 +4786,49 @@ func TestNewS3ReplicaFromConfig_CAFile(t *testing.T) {
 		})
 	}
 }
+
+func TestConfig_Validate_HeartbeatProbeInterval(t *testing.T) {
+	t.Run("DefaultDisabled", func(t *testing.T) {
+		cfg, err := main.ParseConfig(strings.NewReader("heartbeat-url: https://hc-ping.com/abc\n"), false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.HeartbeatProbeInterval != 0 {
+			t.Fatalf("expected 0 HeartbeatProbeInterval by default, got %v", cfg.HeartbeatProbeInterval)
+		}
+	})
+
+	t.Run("ExplicitZeroDisabled", func(t *testing.T) {
+		cfg, err := main.ParseConfig(strings.NewReader("heartbeat-url: https://hc-ping.com/abc\nheartbeat-probe-interval: 0s\n"), false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.HeartbeatProbeInterval != 0 {
+			t.Fatalf("expected 0 HeartbeatProbeInterval, got %v", cfg.HeartbeatProbeInterval)
+		}
+	})
+
+	t.Run("ValidDuration", func(t *testing.T) {
+		cfg, err := main.ParseConfig(strings.NewReader("heartbeat-url: https://hc-ping.com/abc\nheartbeat-probe-interval: 15m\n"), false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.HeartbeatProbeInterval != 15*time.Minute {
+			t.Fatalf("expected 15m HeartbeatProbeInterval, got %v", cfg.HeartbeatProbeInterval)
+		}
+	})
+
+	t.Run("TooShort", func(t *testing.T) {
+		_, err := main.ParseConfig(strings.NewReader("heartbeat-url: https://hc-ping.com/abc\nheartbeat-probe-interval: 30s\n"), false)
+		if !errors.Is(err, main.ErrInvalidHeartbeatProbeInterval) {
+			t.Fatalf("expected ErrInvalidHeartbeatProbeInterval, got %v", err)
+		}
+	})
+
+	t.Run("Negative", func(t *testing.T) {
+		_, err := main.ParseConfig(strings.NewReader("heartbeat-url: https://hc-ping.com/abc\nheartbeat-probe-interval: -5m\n"), false)
+		if !errors.Is(err, main.ErrInvalidHeartbeatProbeInterval) {
+			t.Fatalf("expected ErrInvalidHeartbeatProbeInterval, got %v", err)
+		}
+	})
+}

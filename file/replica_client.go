@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/url"
 	"os"
@@ -90,6 +92,37 @@ func (c *ReplicaClient) LTXLevelDir(level int) string {
 // LTXFilePath returns the path to an LTX file.
 func (c *ReplicaClient) LTXFilePath(level int, minTXID, maxTXID ltx.TXID) string {
 	return filepath.FromSlash(litestream.LTXFilePath(c.path, level, minTXID, maxTXID))
+}
+
+// Probe verifies that the replica root directory exists and is readable, and
+// that the L0 subdirectory is readable when it exists. An absent or empty L0
+// subdirectory is valid while the replica root is accessible.
+func (c *ReplicaClient) Probe(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := probeDirReadable(c.path); err != nil {
+		return fmt.Errorf("file: probe replica path %q: %w", c.path, err)
+	}
+	l0Dir := c.LTXLevelDir(0)
+	if err := probeDirReadable(l0Dir); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("file: probe l0 path %q: %w", l0Dir, err)
+	}
+	return nil
+}
+
+func probeDirReadable(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	_, err = f.Readdirnames(1)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	return nil
 }
 
 // LTXFiles returns an iterator over all LTX files on the replica for the given level.
