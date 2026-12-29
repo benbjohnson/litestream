@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -5456,11 +5457,12 @@ func TestDB_LastPageMatch_ReusesVerifiedPage(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, input := range [][]byte{buf.Bytes(), buf.Bytes()[:ltx.HeaderSize]} {
-		dec := ltx.NewDecoder(bytes.NewReader(input))
+		r := bytes.NewReader(input)
+		dec := ltx.NewDecoder(r)
 		if err := dec.DecodeHeader(); err != nil {
 			t.Fatal(err)
 		}
-		if match, err := db.lastPageMatch(t.Context(), dec, WALHeaderSize+frameSize, frameSize); err != nil || !match {
+		if match, err := db.lastPageMatch(t.Context(), dec, r, WALHeaderSize+frameSize, frameSize); err != nil || !match {
 			t.Fatalf("lastPageMatch = %v, %v", match, err)
 		}
 	}
@@ -5501,11 +5503,12 @@ func TestDB_LastPageMatch_RejectsChangedWAL(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			dec := ltx.NewDecoder(bytes.NewReader(b))
+			r := bytes.NewReader(b)
+			dec := ltx.NewDecoder(r)
 			if err := dec.DecodeHeader(); err != nil {
 				t.Fatal(err)
 			}
-			if match, err := db.lastPageMatch(t.Context(), dec, WALHeaderSize+frameSize, frameSize); err != nil || match {
+			if match, err := db.lastPageMatch(t.Context(), dec, r, WALHeaderSize+frameSize, frameSize); err != nil || match {
 				t.Fatalf("lastPageMatch = %v, %v", match, err)
 			}
 		})
@@ -5578,7 +5581,7 @@ func TestDB_CheckpointPassive_CachesLastLTXPage(t *testing.T) {
 				}
 				frameSize := int64(WALFrameHeaderSize + db.pageSize)
 				offset := page.header.WALOffset + page.header.WALSize - frameSize
-				if match, err := db.lastPageMatch(ctx, dec, offset, frameSize); err != nil || !match {
+				if match, err := db.lastPageMatch(ctx, dec, nil, offset, frameSize); err != nil || !match {
 					t.Fatalf("cached match = %v, %v", match, err)
 				}
 			}
@@ -5618,6 +5621,399 @@ func TestDB_CheckpointPassive_CachesLastLTXPage(t *testing.T) {
 			assertCached()
 		})
 	}
+}
+
+type countingLTXReader struct {
+	r         *bytes.Reader
+	bytesRead int64
+}
+
+func (c *countingLTXReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.bytesRead += int64(n)
+	return n, err
+}
+
+func (c *countingLTXReader) ReadAt(p []byte, off int64) (int, error) {
+	n, err := c.r.ReadAt(p, off)
+	c.bytesRead += int64(n)
+	return n, err
+}
+
+func (c *countingLTXReader) Size() int64 {
+	return c.r.Size()
+}
+
+func buildTestLTXForLastPageMatch(tb testing.TB, pageSize uint32, pgnos []uint32, commit uint32, targetPgno uint32, targetData []byte) ([]byte, []byte, int64) {
+	tb.Helper()
+	frameSize := int64(WALFrameHeaderSize + pageSize)
+	const salt1, salt2 = uint32(11), uint32(22)
+
+	var buf bytes.Buffer
+	enc, err := ltx.NewEncoder(&buf)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	minTXID := ltx.TXID(1)
+	if len(pgnos) == 0 || pgnos[0] != 1 {
+		minTXID = 2
+	}
+	hdr := ltx.Header{
+		Version:   ltx.Version,
+		Flags:     ltx.HeaderFlagNoChecksum,
+		PageSize:  pageSize,
+		Commit:    commit,
+		MinTXID:   minTXID,
+		MaxTXID:   minTXID,
+		WALOffset: WALHeaderSize,
+		WALSize:   2 * frameSize,
+		WALSalt1:  salt1,
+		WALSalt2:  salt2,
+	}
+	if err := enc.EncodeHeader(hdr); err != nil {
+		tb.Fatal(err)
+	}
+
+	rng := rand.New(rand.NewPCG(42, 99))
+	page := make([]byte, pageSize)
+	for _, pgno := range pgnos {
+		if pgno == targetPgno && targetData != nil {
+			copy(page, targetData)
+		} else {
+			for i := 0; i < len(page); i += 8 {
+				binary.LittleEndian.PutUint64(page[i:], rng.Uint64())
+			}
+		}
+		if err := enc.EncodePage(ltx.PageHeader{Pgno: pgno}, page); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	if err := enc.Close(); err != nil {
+		tb.Fatal(err)
+	}
+
+	wal := make([]byte, WALHeaderSize+2*frameSize)
+	frame := wal[WALHeaderSize+frameSize:]
+	binary.BigEndian.PutUint32(frame[0:], targetPgno)
+	binary.BigEndian.PutUint32(frame[8:], salt1)
+	binary.BigEndian.PutUint32(frame[12:], salt2)
+	if targetData != nil {
+		copy(frame[WALFrameHeaderSize:], targetData)
+	}
+	return buf.Bytes(), wal, frameSize
+}
+
+func makeLargeTestLTXSnapshot(tb testing.TB) (ltxBytes, wal, targetData []byte, frameSize int64, pageN uint32) {
+	tb.Helper()
+	const pageSize = 4096
+	pageN = 2000
+	pgnos := make([]uint32, pageN)
+	for i := range pgnos {
+		pgnos[i] = uint32(i + 1)
+	}
+	targetData = make([]byte, pageSize)
+	rng := rand.New(rand.NewPCG(7, 13))
+	for i := 0; i < len(targetData); i += 8 {
+		binary.LittleEndian.PutUint64(targetData[i:], rng.Uint64())
+	}
+	ltxBytes, wal, frameSize = buildTestLTXForLastPageMatch(tb, pageSize, pgnos, pageN, pageN, targetData)
+	return ltxBytes, wal, targetData, frameSize, pageN
+}
+
+func TestDB_LastPageMatch_UsesPageIndexOnColdRestart(t *testing.T) {
+	runMatch := func(t *testing.T, ctx context.Context, ltxBytes, wal []byte, frameSize int64) (*DB, bool, int64, error) {
+		t.Helper()
+		db := NewDB(filepath.Join(t.TempDir(), "db"))
+		if err := os.WriteFile(db.WALPath(), wal, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cr := &countingLTXReader{r: bytes.NewReader(ltxBytes)}
+		dec := ltx.NewDecoder(cr)
+		if err := dec.DecodeHeader(); err != nil {
+			t.Fatal(err)
+		}
+		match, err := db.lastPageMatch(ctx, dec, cr, WALHeaderSize+frameSize, frameSize)
+		return db, match, cr.bytesRead, err
+	}
+
+	t.Run("MatchLatePage", func(t *testing.T) {
+		ltxBytes, wal, targetData, frameSize, pageN := makeLargeTestLTXSnapshot(t)
+		db, match, bytesRead, err := runMatch(t, t.Context(), ltxBytes, wal, frameSize)
+		if err != nil || !match {
+			t.Fatalf("lastPageMatch = %v, %v; want true, nil", match, err)
+		}
+		if maxExpected := int64(len(ltxBytes)) / 10; bytesRead >= maxExpected {
+			t.Fatalf("cold-restart lastPageMatch read %d / %d bytes (%.1f%%); want < %d bytes",
+				bytesRead, len(ltxBytes), float64(bytesRead)*100/float64(len(ltxBytes)), maxExpected)
+		}
+		if db.lastLTXPage == nil || db.lastLTXPage.pgno != pageN || !bytes.Equal(db.lastLTXPage.data, targetData) {
+			t.Fatalf("lastLTXPage cache not populated correctly")
+		}
+		if cap(db.lastLTXPage.data) != len(targetData) {
+			t.Fatalf("cached page capacity=%d, want %d (must not pin 64 KiB decode buffer)", cap(db.lastLTXPage.data), len(targetData))
+		}
+	})
+
+	t.Run("MismatchLatePage", func(t *testing.T) {
+		ltxBytes, wal, _, frameSize, _ := makeLargeTestLTXSnapshot(t)
+		wal[WALHeaderSize+frameSize+WALFrameHeaderSize] ^= 0xff // flip 1 byte in WAL frame data
+		db, match, bytesRead, err := runMatch(t, t.Context(), ltxBytes, wal, frameSize)
+		if err != nil || match {
+			t.Fatalf("lastPageMatch = %v, %v; want false, nil", match, err)
+		}
+		if db.lastLTXPage != nil {
+			t.Fatal("expected lastLTXPage to remain nil on mismatch")
+		}
+		if bytesRead >= int64(len(ltxBytes))/10 {
+			t.Fatalf("mismatch read %d / %d bytes; expected page index lookup", bytesRead, len(ltxBytes))
+		}
+	})
+
+	t.Run("MissingPage", func(t *testing.T) {
+		const pageSize = 4096
+		pgnos := make([]uint32, 500)
+		for i := range pgnos {
+			pgnos[i] = uint32((i + 1) * 2) // even pages 2..1000
+		}
+		targetData := bytes.Repeat([]byte{0xab}, pageSize)
+		ltxBytes, wal, frameSize := buildTestLTXForLastPageMatch(t, pageSize, pgnos, 1000, 1, targetData)
+		for _, targetPgno := range []uint32{0, 1, 501, 1200} {
+			walCopy := bytes.Clone(wal)
+			binary.BigEndian.PutUint32(walCopy[WALHeaderSize+frameSize:], targetPgno)
+			_, match, bytesRead, err := runMatch(t, t.Context(), ltxBytes, walCopy, frameSize)
+			if err != nil || match {
+				t.Fatalf("targetPgno=%d: lastPageMatch = %v, %v; want false, nil", targetPgno, match, err)
+			}
+			if maxExpected := int64(len(ltxBytes)) / 10; bytesRead >= maxExpected {
+				t.Fatalf("targetPgno=%d: read %d / %d bytes; want < %d bytes via page index", targetPgno, bytesRead, len(ltxBytes), maxExpected)
+			}
+		}
+	})
+
+	t.Run("PageSizes", func(t *testing.T) {
+		for _, pageSize := range []uint32{512, 4096, 8192, 16384, 65536} {
+			t.Run(fmt.Sprintf("%d", pageSize), func(t *testing.T) {
+				targetData := bytes.Repeat([]byte{byte(pageSize >> 8)}, int(pageSize))
+				ltxBytes, wal, frameSize := buildTestLTXForLastPageMatch(t, pageSize, []uint32{1, 2, 3, 4}, 4, 4, targetData)
+				_, match, _, err := runMatch(t, t.Context(), ltxBytes, wal, frameSize)
+				if err != nil || !match {
+					t.Fatalf("pageSize=%d: lastPageMatch = %v, %v; want true, nil", pageSize, match, err)
+				}
+			})
+		}
+	})
+
+	t.Run("LockPageBoundary", func(t *testing.T) {
+		const pageSize = 4096
+		lockPgno := ltx.LockPgno(pageSize)
+		targetData := bytes.Repeat([]byte{0x5a}, pageSize)
+		ltxBytes, wal, frameSize := buildTestLTXForLastPageMatch(t, pageSize, []uint32{2, lockPgno - 1, lockPgno + 1}, lockPgno+1, lockPgno+1, targetData)
+
+		// Matching page immediately after the 1 GiB lock page.
+		if _, match, _, err := runMatch(t, t.Context(), ltxBytes, wal, frameSize); err != nil || !match {
+			t.Fatalf("after lock page: lastPageMatch = %v, %v; want true, nil", match, err)
+		}
+
+		// Querying the lock page itself returns false, nil.
+		binary.BigEndian.PutUint32(wal[WALHeaderSize+frameSize:], lockPgno)
+		if _, match, _, err := runMatch(t, t.Context(), ltxBytes, wal, frameSize); err != nil || match {
+			t.Fatalf("lock page query: lastPageMatch = %v, %v; want false, nil", match, err)
+		}
+	})
+
+	t.Run("CorruptIndexFallsBackToSequentialDecode", func(t *testing.T) {
+		const pageSize = 4096
+		targetData := bytes.Repeat([]byte{0x33}, pageSize)
+		ltxBytes, wal, frameSize := buildTestLTXForLastPageMatch(t, pageSize, []uint32{1, 2, 3, 4}, 4, 4, targetData)
+
+		// Corrupt only the page index size footer: fallback sequential decode still finds the page.
+		corruptIdx := bytes.Clone(ltxBytes)
+		binary.BigEndian.PutUint64(corruptIdx[len(corruptIdx)-ltx.TrailerSize-8:], ^uint64(0))
+		if _, match, _, err := runMatch(t, t.Context(), corruptIdx, wal, frameSize); err != nil || !match {
+			t.Fatalf("corrupt index fallback: lastPageMatch = %v, %v; want true, nil", match, err)
+		}
+
+		// Corrupt the target page frame: readLTXPageByIndex must reject 32-bit-overflowing
+		// compressed sizes and legacy LZ4 frame flags (Flags == 0) cleanly without panicking,
+		// signaling fallback via (nil, false, nil).
+		verifyDec := ltx.NewDecoder(bytes.NewReader(ltxBytes))
+		if err := verifyDec.Verify(); err != nil {
+			t.Fatal(err)
+		}
+		elem := verifyDec.PageIndex()[4]
+		for _, badSize := range []uint32{0x80000000, 0xffffffff} {
+			corruptPage := bytes.Clone(ltxBytes)
+			binary.BigEndian.PutUint32(corruptPage[elem.Offset+ltx.PageHeaderSize:], badSize)
+			if data, ok, err := readLTXPageByIndex(t.Context(), bytes.NewReader(corruptPage), verifyDec.Header(), 4); data != nil || ok || err != nil {
+				t.Fatalf("badSize=0x%x: readLTXPageByIndex = (%v, %v, %v); want (nil, false, nil)", badSize, data != nil, ok, err)
+			}
+		}
+		legacyFrame := bytes.Clone(ltxBytes)
+		binary.BigEndian.PutUint16(legacyFrame[elem.Offset+4:], 0) // clear PageHeaderFlagSize
+		if data, ok, err := readLTXPageByIndex(t.Context(), bytes.NewReader(legacyFrame), verifyDec.Header(), 4); data != nil || ok || err != nil {
+			t.Fatalf("legacy frame: readLTXPageByIndex = (%v, %v, %v); want (nil, false, nil)", data != nil, ok, err)
+		}
+
+		// Corrupt the target page frame with a bounded out-of-frame size: lastPageMatch
+		// falls back to dec.DecodePage and surfaces the real decode error.
+		corruptPage := bytes.Clone(ltxBytes)
+		binary.BigEndian.PutUint32(corruptPage[elem.Offset+ltx.PageHeaderSize:], uint32(pageSize))
+		if _, _, _, err := runMatch(t, t.Context(), corruptPage, wal, frameSize); err == nil {
+			t.Fatal("expected decode error on corrupted LTX page frame")
+		}
+	})
+
+	t.Run("ContextCanceled", func(t *testing.T) {
+		const pageSize = 4096
+		ltxBytes, wal, frameSize := buildTestLTXForLastPageMatch(t, pageSize, []uint32{1, 2, 3}, 3, 3, bytes.Repeat([]byte{0x11}, pageSize))
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, _, _, err := runMatch(t, ctx, ltxBytes, wal, frameSize); !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("SQLiteColdRestartIncrementalSync", func(t *testing.T) {
+		ctx := t.Context()
+		path := filepath.Join(t.TempDir(), "db")
+		replicaDir := t.TempDir()
+
+		sqldb, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sqldb.Close()
+		sqldb.SetMaxOpenConns(1)
+		if _, err := sqldb.ExecContext(ctx, `PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t (id INTEGER PRIMARY KEY, data BLOB);`); err != nil {
+			t.Fatal(err)
+		}
+		payload := bytes.Repeat([]byte("abcd1234"), 512)
+		tx, err := sqldb.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range 50 {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO t (id, data) VALUES (?, ?)`, i, payload); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+
+		openDB := func() *DB {
+			d := NewDB(path)
+			d.MonitorInterval = 0
+			d.CheckpointInterval = 0
+			d.MinCheckpointPageN = 1 << 30
+			d.TruncatePageN = 1 << 30
+			d.Replica = NewReplica(d)
+			d.Replica.Client = &testReplicaClient{dir: replicaDir}
+			d.Replica.MonitorEnabled = false
+			if err := d.Open(); err != nil {
+				t.Fatal(err)
+			}
+			return d
+		}
+
+		db1 := openDB()
+		if err := db1.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := db1.Close(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// Reopen fresh DB (simulates cold restart with nil lastLTXPage) and write more data.
+		db2 := openDB()
+		defer func() {
+			if err := db2.Close(context.Background()); err != nil {
+				t.Error(err)
+			}
+		}()
+		if db2.lastLTXPage != nil {
+			t.Fatal("expected cold DB to have nil lastLTXPage")
+		}
+		if _, err := sqldb.ExecContext(ctx, `INSERT INTO t (id, data) VALUES (999, ?)`, payload); err != nil {
+			t.Fatal(err)
+		}
+		if err := db2.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		pos, err := db2.Pos()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pos.TXID != 2 {
+			t.Fatalf("pos.TXID = %d, want 2", pos.TXID)
+		}
+		// Incremental LTX [2, 2] must exist (proving cold verification matched without resnapshotting).
+		if _, err := os.Stat(db2.LTXPath(0, 2, 2)); err != nil {
+			t.Fatalf("expected incremental L0 [2,2] after cold-restart sync: %v", err)
+		}
+		if db2.lastLTXPage == nil {
+			t.Fatal("expected lastLTXPage to be populated after cold-restart sync")
+		}
+	})
+}
+
+func BenchmarkDB_LastPageMatch(b *testing.B) {
+	ltxBytes, wal, _, frameSize, _ := makeLargeTestLTXSnapshot(b)
+	db := NewDB(filepath.Join(b.TempDir(), "db"))
+	if err := os.WriteFile(db.WALPath(), wal, 0o600); err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("Cold", func(b *testing.B) {
+		ctx := b.Context()
+		var totalBytes int64
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			db.lastLTXPage = nil
+			cr := &countingLTXReader{r: bytes.NewReader(ltxBytes)}
+			dec := ltx.NewDecoder(cr)
+			if err := dec.DecodeHeader(); err != nil {
+				b.Fatal(err)
+			}
+			match, err := db.lastPageMatch(ctx, dec, cr, WALHeaderSize+frameSize, frameSize)
+			if err != nil || !match {
+				b.Fatalf("lastPageMatch = %v, %v", match, err)
+			}
+			totalBytes += cr.bytesRead
+		}
+		b.ReportMetric(float64(totalBytes)/float64(b.N), "bytes-read/op")
+	})
+
+	b.Run("Warm", func(b *testing.B) {
+		ctx := b.Context()
+		// Prime cache once.
+		cr0 := &countingLTXReader{r: bytes.NewReader(ltxBytes)}
+		dec0 := ltx.NewDecoder(cr0)
+		if err := dec0.DecodeHeader(); err != nil {
+			b.Fatal(err)
+		}
+		if match, err := db.lastPageMatch(ctx, dec0, cr0, WALHeaderSize+frameSize, frameSize); err != nil || !match {
+			b.Fatalf("prime lastPageMatch = %v, %v", match, err)
+		}
+
+		var totalBytes int64
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			cr := &countingLTXReader{r: bytes.NewReader(ltxBytes)}
+			dec := ltx.NewDecoder(cr)
+			if err := dec.DecodeHeader(); err != nil {
+				b.Fatal(err)
+			}
+			match, err := db.lastPageMatch(ctx, dec, cr, WALHeaderSize+frameSize, frameSize)
+			if err != nil || !match {
+				b.Fatalf("lastPageMatch = %v, %v", match, err)
+			}
+			totalBytes += cr.bytesRead
+		}
+		b.ReportMetric(float64(totalBytes)/float64(b.N), "bytes-read/op")
+	})
 }
 
 func TestDB_WALIndexMaxFrame(t *testing.T) {
