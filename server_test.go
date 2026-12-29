@@ -8,10 +8,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -21,6 +23,7 @@ import (
 	"github.com/superfly/ltx"
 
 	"github.com/benbjohnson/litestream"
+	"github.com/benbjohnson/litestream/file"
 	"github.com/benbjohnson/litestream/internal/testingutil"
 )
 
@@ -505,6 +508,105 @@ func TestServer_HandleUnregister(t *testing.T) {
 		// Verify database was unregistered from store.
 		require.Empty(t, store.DBs())
 	})
+}
+
+// TestServer_StopUnregisterRetryAfterFailedFinalSync ensures that when the
+// final sync of a stop/unregister fails (e.g. the replica is unwritable),
+// the database stays open/registered so a retry re-runs the final sync
+// instead of reporting already_stopped/already_unregistered while the last
+// writes are missing from the backup. See issue #1782.
+func TestServer_StopUnregisterRetryAfterFailedFinalSync(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod does not make directories unwritable on Windows")
+	}
+	if os.Getuid() == 0 {
+		t.Skip("test requires non-root (chmod has no effect as root)")
+	}
+
+	for _, endpoint := range []string{"stop", "unregister"} {
+		t.Run(endpoint, func(t *testing.T) {
+			db, sqldb := testingutil.MustOpenDBs(t)
+			defer testingutil.MustCloseDBs(t, db, sqldb)
+
+			store := litestream.NewStore([]*litestream.DB{db}, litestream.CompactionLevels{{Level: 0}})
+			store.CompactionMonitorEnabled = false
+			require.NoError(t, store.Open(t.Context()))
+			defer store.Close(t.Context())
+			db.ShutdownSyncTimeout = 0 // fail fast instead of retrying for 30s
+
+			server := litestream.NewServer(store)
+			server.SocketPath = testSocketPath(t)
+			require.NoError(t, server.Start())
+			defer server.Close()
+
+			_, err := sqldb.ExecContext(t.Context(), `CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('old')`)
+			require.NoError(t, err)
+			require.NoError(t, db.SyncAndWait(t.Context()))
+
+			_, err = sqldb.ExecContext(t.Context(), `INSERT INTO t VALUES ('important')`)
+			require.NoError(t, err)
+
+			replicaDir := db.Replica.Client.(*file.ReplicaClient).Path()
+			chmodReplica := func(dirMode, fileMode fs.FileMode) {
+				require.NoError(t, filepath.WalkDir(replicaDir, func(path string, d fs.DirEntry, err error) error {
+					if err != nil {
+						return err
+					}
+					if d.IsDir() {
+						return os.Chmod(path, dirMode)
+					}
+					return os.Chmod(path, fileMode)
+				}))
+			}
+			chmodReplica(0o555, 0o444)
+			t.Cleanup(func() { chmodReplica(0o755, 0o644) })
+
+			post := func() (int, map[string]any) {
+				client := newSocketClient(t, server.SocketPath)
+				body := fmt.Sprintf(`{"path": %q, "timeout": 5}`, db.Path())
+				resp, err := client.Post("http://localhost/"+endpoint, "application/json", stringReader(body))
+				require.NoError(t, err)
+				defer resp.Body.Close()
+				var result map[string]any
+				require.NoError(t, json.NewDecoder(resp.Body).Decode(&result))
+				return resp.StatusCode, result
+			}
+
+			// First attempt fails: the replica cannot be written.
+			code, _ := post()
+			require.Equal(t, http.StatusInternalServerError, code)
+			require.True(t, db.IsOpen(), "database must stay open after a failed final sync")
+			require.Len(t, store.DBs(), 1, "database must stay registered after a failed final sync")
+
+			// Storage recovers; the retry must run the final sync for real.
+			chmodReplica(0o755, 0o644)
+			code, result := post()
+			require.Equal(t, http.StatusOK, code)
+			require.NotContains(t, fmt.Sprint(result["status"]), "already_")
+
+			// The pending row must now be in the backup.
+			restoredPath := filepath.Join(t.TempDir(), "restored.db")
+			require.NoError(t, db.Replica.Restore(t.Context(), litestream.RestoreOptions{OutputPath: restoredPath}))
+			restored := testingutil.MustOpenSQLDB(t, restoredPath)
+			defer testingutil.MustCloseSQLDB(t, restored)
+			var values []string
+			rows, err := restored.QueryContext(t.Context(), `SELECT v FROM t ORDER BY rowid`)
+			require.NoError(t, err)
+			defer rows.Close()
+			for rows.Next() {
+				var v string
+				require.NoError(t, rows.Scan(&v))
+				values = append(values, v)
+			}
+			require.NoError(t, rows.Err())
+			require.Equal(t, []string{"old", "important"}, values)
+
+			// A further call is idempotent again.
+			code, result = post()
+			require.Equal(t, http.StatusOK, code)
+			require.Contains(t, fmt.Sprint(result["status"]), "already_")
+		})
+	}
 }
 
 func TestServer_HandleSync(t *testing.T) {
