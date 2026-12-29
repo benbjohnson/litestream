@@ -1105,6 +1105,62 @@ func TestStore_Validate(t *testing.T) {
 	})
 }
 
+func TestStore_ValidateConcurrentUnregister(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+
+	db0 := litestream.NewDB(filepath.Join(t.TempDir(), "db0"))
+	db0.Replica = litestream.NewReplicaWithClient(db0, &mock.ReplicaClient{
+		LTXFilesFunc: func(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+			close(started)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return ltx.NewFileInfoSliceIterator(nil), nil
+		},
+	})
+
+	var db1Validated bool
+	db1 := litestream.NewDB(filepath.Join(t.TempDir(), "db1"))
+	db1.Replica = litestream.NewReplicaWithClient(db1, &mock.ReplicaClient{
+		LTXFilesFunc: func(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+			db1Validated = true
+			return ltx.NewFileInfoSliceIterator(nil), nil
+		},
+	})
+
+	store := litestream.NewStore([]*litestream.DB{db0, db1}, litestream.CompactionLevels{{Level: 0}})
+
+	done := make(chan struct{})
+	var result *litestream.ValidationResult
+	var validateErr error
+	go func() {
+		defer close(done)
+		result, validateErr = store.Validate(t.Context())
+	}()
+	t.Cleanup(func() {
+		releaseOnce()
+		<-done
+	})
+
+	select {
+	case <-started:
+	case <-done:
+		t.Fatalf("Validate returned before visiting db0: %v", validateErr)
+	}
+	require.NoError(t, store.UnregisterDB(t.Context(), db0.Path()))
+	releaseOnce()
+	<-done
+
+	require.NoError(t, validateErr)
+	require.NotNil(t, result)
+	require.True(t, result.Valid)
+	require.True(t, db1Validated)
+}
+
 func TestStore_ValidationMonitor(t *testing.T) {
 	t.Run("RunsPeriodically", func(t *testing.T) {
 		db, sqldb := testingutil.MustOpenDBs(t)
