@@ -1248,19 +1248,64 @@ func newRestoreCompactor(w io.Writer, rdrs []io.Reader, spillDir string) (*ltx.C
 	return c, nil
 }
 
+const (
+	// restorePipeBufferSize is the buffer size for each side of the
+	// compactor-to-decoder io.Pipe in restorePlan.
+	restorePipeBufferSize = 256 * 1024
+
+	// restoreOutputBufferSize is the buffer size for writes to the temporary
+	// database file in restorePlan.
+	restoreOutputBufferSize = 256 * 1024
+
+	// restoreInputMaxBufferSize is the maximum per-input read buffer size in
+	// restorePlan.
+	restoreInputMaxBufferSize = 64 * 1024
+
+	// restoreInputBufferBudget caps the total memory allocated to per-input
+	// read buffers across all files in a restore plan.
+	restoreInputBufferBudget = 4 * 1024 * 1024
+)
+
+// restoreInputBufferSizes computes per-input bufio.Reader sizes for a restore
+// plan while capping total allocated input buffer memory to
+// restoreInputBufferBudget. Each input is capped at restoreInputMaxBufferSize
+// and its file size; when the sum exceeds the budget, sizes are scaled
+// proportionally. A returned size of 0 skips extra buffering.
+func restoreInputBufferSizes(infos []*ltx.FileInfo) []int {
+	sizes := make([]int, len(infos))
+	var totalWant int64
+	for i, info := range infos {
+		want := int(min(info.Size, int64(restoreInputMaxBufferSize)))
+		sizes[i] = want
+		totalWant += int64(want)
+	}
+
+	if totalWant <= restoreInputBufferBudget {
+		return sizes
+	}
+
+	for i, want := range sizes {
+		scaled := int(int64(want) * restoreInputBufferBudget / totalWant)
+		if scaled < 16 {
+			scaled = 0
+		}
+		sizes[i] = scaled
+	}
+	return sizes
+}
+
 func (r *Replica) restorePlan(ctx context.Context, f *os.File, infos []*ltx.FileInfo) error {
+	return r.restorePlanTo(ctx, f, filepath.Dir(f.Name()), infos)
+}
+
+func (r *Replica) restorePlanTo(ctx context.Context, w io.Writer, spillDir string, infos []*ltx.FileInfo) error {
+	if len(infos) == 0 {
+		return fmt.Errorf("no matching backup files available")
+	}
+
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	r.Logger().Debug("restore plan", "n", len(infos), "txid", infos[len(infos)-1].MaxTXID, "timestamp", infos[len(infos)-1].CreatedAt)
-
-	rdrs := make([]io.Reader, 0, len(infos))
-	defer func() {
-		for _, rd := range rdrs {
-			if closer, ok := rd.(io.Closer); ok {
-				_ = closer.Close()
-			}
-		}
-	}()
 
 	for _, info := range infos {
 		// Validate file size - must be at least header size to be readable
@@ -1274,12 +1319,20 @@ func (r *Replica) restorePlan(ctx context.Context, f *os.File, infos []*ltx.File
 	if err != nil {
 		return err
 	}
-	for _, rd := range readers {
-		rdrs = append(rdrs, rd)
-	}
+	defer func() {
+		for _, rd := range readers {
+			_ = rd.Close()
+		}
+	}()
 
-	if len(rdrs) == 0 {
-		return fmt.Errorf("no matching backup files available")
+	bufSizes := restoreInputBufferSizes(infos)
+	rdrs := make([]io.Reader, len(readers))
+	for i, rd := range readers {
+		if bufSizes[i] > 0 {
+			rdrs[i] = bufio.NewReaderSize(rd, bufSizes[i])
+		} else {
+			rdrs[i] = rd
+		}
 	}
 
 	pr, pw := io.Pipe()
@@ -1291,19 +1344,30 @@ func (r *Replica) restorePlan(ctx context.Context, f *os.File, infos []*ltx.File
 	}()
 	go func() {
 		defer close(done)
-		c, err := newRestoreCompactor(pw, rdrs, filepath.Dir(f.Name()))
+		bw := bufio.NewWriterSize(pw, restorePipeBufferSize)
+		c, err := newRestoreCompactor(bw, rdrs, spillDir)
 		if err != nil {
 			_ = pw.CloseWithError(fmt.Errorf("new ltx compactor: %w", err))
 			return
 		}
 		err = c.Compact(ctx)
+		if err == nil {
+			if flushErr := bw.Flush(); flushErr != nil {
+				err = fmt.Errorf("flush compactor output: %w", flushErr)
+			}
+		}
 		if cleanupErr := c.Cleanup(); cleanupErr != nil {
 			err = errors.Join(err, fmt.Errorf("cleanup compactor: %w", cleanupErr))
 		}
 		_ = pw.CloseWithError(err)
 	}()
-	if err := newRestoreDecoder(pr).DecodeDatabaseTo(f); err != nil {
+
+	out := bufio.NewWriterSize(w, restoreOutputBufferSize)
+	if err := newRestoreDecoder(bufio.NewReaderSize(pr, restorePipeBufferSize)).DecodeDatabaseTo(out); err != nil {
 		return fmt.Errorf("decode database: %w", err)
+	}
+	if err := out.Flush(); err != nil {
+		return fmt.Errorf("flush restored database: %w", err)
 	}
 	return nil
 }
