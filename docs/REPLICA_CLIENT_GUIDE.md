@@ -29,7 +29,7 @@ For timestamp-based restore, `LTXFiles` receives `useMetadata=true` and must ret
 
 ## Transfers and Errors
 
-Stream uploads and range reads where the backend allows. File and SFTP clients stage writes before renaming. S3 uses the AWS SDK v2 and chooses single-part or multipart upload according to object and part size. Check backend-specific listing, range, and consistency semantics before relying on them in restore or retention. See [`file/replica_client.go`](../file/replica_client.go), [`sftp/replica_client.go`](../sftp/replica_client.go), and [`s3/replica_client.go`](../s3/replica_client.go).
+Stream uploads and range reads where the backend allows. File, SFTP, and WebDAV clients stage writes before renaming. WebDAV uses a temporary remote name followed by a same-collection MOVE so interrupted uploads cannot appear as valid LTX files. S3 uses the AWS SDK v2 and chooses single-part or multipart upload according to object and part size. Check backend-specific listing, range, and consistency semantics before relying on them in restore or retention. See [`file/replica_client.go`](../file/replica_client.go), [`sftp/replica_client.go`](../sftp/replica_client.go), and [`s3/replica_client.go`](../s3/replica_client.go).
 
 Pass the caller's context to storage requests and preserve underlying errors with `%w`. Return an error matching `os.ErrNotExist` for a missing file. Surface iteration errors and release iterator resources. Paginate remote listings when supported and preserve TXID order across pages. See [`replica_client.go`](../replica_client.go) and [`s3/replica_client.go`](../s3/replica_client.go).
 

@@ -3,6 +3,7 @@ package webdav
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"fmt"
 	"io"
 	"log/slog"
@@ -260,13 +261,14 @@ func (c *ReplicaClient) fetchTimestamps(ctx context.Context, infos []*ltx.FileIn
 //  2. Stream full contents to temporary file on disk
 //  3. Seek back to start of temp file (now seekable + known size)
 //  4. Upload using WriteStreamWithLength() with Content-Length header
-//  5. Clean up temp file
+//  5. Publish completed upload with a WebDAV MOVE
+//  6. Clean up temp file
 //
 // Trade-offs:
 //   - Universal compatibility with all WebDAV server configurations
-//   - No risk of silent data loss or failed uploads
+//   - Interrupted PUTs cannot expose a partial LTX file under its final name
 //   - Predictable, reliable behavior
-//   - Additional disk I/O overhead
+//   - Additional disk I/O overhead and one MOVE request per upload
 //   - Requires local disk space proportional to LTX file size
 //   - Diverges from streaming pattern used by other backends
 //
@@ -323,12 +325,29 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 	// WriteStreamWithLength requires both a seekable reader and known size,
 	// which we now have from the temp file. This avoids chunked encoding
 	// and ensures reliable uploads across all WebDAV server configurations.
-	if err := client.WriteStreamWithLength(filename, tmpFile, size, 0644); err != nil {
-		return nil, fmt.Errorf("webdav: cannot write file %q: %w", filename, err)
+	// A failed PUT can leave truncated bytes on the server. Stage under a
+	// unique name which LTXFiles will ignore, even if cleanup cannot run.
+	remoteTemp := filename + ".tmp-" + rand.Text()
+	defer func() {
+		if err != nil {
+			// Best-effort cleanup of this upload only. Never remove the final
+			// name, since a successful MOVE response could have been lost.
+			_ = client.Remove(remoteTemp)
+		}
+	}()
+	if err := client.WriteStreamWithLength(remoteTemp, tmpFile, size, 0644); err != nil {
+		return nil, fmt.Errorf("webdav: cannot write file %q: %w", remoteTemp, err)
 	}
 
 	internal.OperationTotalCounterVec.WithLabelValues(ReplicaClientType, "PUT").Inc()
 	internal.OperationBytesCounterVec.WithLabelValues(ReplicaClientType, "PUT").Add(float64(size))
+
+	// Preserve existing replacement semantics, but publish only a complete
+	// upload. MOVE within the same collection avoids copying the LTX body.
+	if err := client.Rename(remoteTemp, filename, true); err != nil {
+		return nil, fmt.Errorf("webdav: cannot publish file %q: %w", filename, err)
+	}
+	internal.OperationTotalCounterVec.WithLabelValues(ReplicaClientType, "MOVE").Inc()
 
 	return &ltx.FileInfo{
 		Level:     level,
