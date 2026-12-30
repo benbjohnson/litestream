@@ -473,26 +473,34 @@ func (h *Harness) RunPacedWriter(ctx context.Context, round int) RunResult {
 
 	// Compute exact commit-to-L0-file visibility lag outside the timer by
 	// resolving the max commit seq covered by each observed L0 TXID.
+	var probeErr error
 	if replicaDir != "" && len(l0Files) > 0 && len(commitTimes) > 0 {
-		coveredFiles := h.resolveL0CommitCoverage(valCtx, roundDir, replicaURL, l0Files)
-		medLag, p95Lag, maxLag, uncovered, measured := computeCommitVisibilityLag(commitTimes, coveredFiles)
-		res.VisibilityLagMeasured = measured
-		res.VisibilityLagMedian = medLag
-		res.VisibilityLagP95 = p95Lag
-		res.VisibilityLagMax = maxLag
-		res.UncoveredCommits = uncovered
+		coveredFiles, err := h.resolveL0CommitCoverage(valCtx, roundDir, replicaURL, l0Files)
+		if err != nil {
+			probeErr = fmt.Errorf("resolve visibility lag: %w", err)
+		} else {
+			medLag, p95Lag, maxLag, uncovered, measured := computeCommitVisibilityLag(commitTimes, coveredFiles)
+			res.VisibilityLagMeasured = measured
+			res.VisibilityLagMedian = medLag
+			res.VisibilityLagP95 = p95Lag
+			res.VisibilityLagMax = maxLag
+			res.UncoveredCommits = uncovered
+		}
 	} else if len(commitTimes) > 0 && replicaDir != "" {
 		res.UncoveredCommits = len(commitTimes)
 	}
 
 	// If not all commits were published at the cutoff, record whether restarting
 	// Litestream with the source DB and WAL available recovers the remainder.
+	var restartErr error
 	if lastCommit < res.WriterCommits {
 		restartDir := filepath.Join(roundDir, "restart-recovery")
-		if err := os.MkdirAll(restartDir, 0o755); err == nil {
-			if rec, err := h.VerifyRestartRecovery(valCtx, fix.DBPath, replicaURL, restartDir); err == nil {
-				res.RestartRecoverableCommit = rec
-			}
+		if err := os.MkdirAll(restartDir, 0o755); err != nil {
+			restartErr = fmt.Errorf("mkdir restart-recovery: %w", err)
+		} else if rec, err := h.VerifyRestartRecovery(valCtx, fix.DBPath, replicaURL, restartDir); err != nil {
+			restartErr = fmt.Errorf("verify restart recovery: %w", err)
+		} else {
+			res.RestartRecoverableCommit = rec
 		}
 	}
 
@@ -504,6 +512,12 @@ func (h *Harness) RunPacedWriter(ctx context.Context, round int) RunResult {
 	if interrupted {
 		res.Status = StatusInterrupted
 		res.Error = fmt.Sprintf("interrupted at cutoff: recovered %d/%d commits", lastCommit, res.ExpectedCommits)
+		if restartErr != nil {
+			res.Error += "; " + restartErr.Error()
+		}
+		if probeErr != nil {
+			res.Error += "; " + probeErr.Error()
+		}
 		return res
 	}
 	if stopErr != nil {
@@ -514,6 +528,17 @@ func (h *Harness) RunPacedWriter(ctx context.Context, round int) RunResult {
 	if lastCommit < res.ExpectedCommits {
 		res.Status = StatusInterrupted
 		res.Error = fmt.Sprintf("cutoff reached before full catch-up: recovered %d/%d commits", lastCommit, res.ExpectedCommits)
+		if restartErr != nil {
+			res.Error += "; " + restartErr.Error()
+		}
+		if probeErr != nil {
+			res.Error += "; " + probeErr.Error()
+		}
+		return res
+	}
+	if probeErr != nil {
+		res.Status = StatusFailed
+		res.Error = probeErr.Error()
 		return res
 	}
 
@@ -958,7 +983,7 @@ func (o *l0Observer) stop() []observedL0File {
 
 // resolveL0CommitCoverage restores each observed L0 TXID (outside timers) to
 // determine the exact highest bench_commits.seq covered by that L0 file.
-func (h *Harness) resolveL0CommitCoverage(ctx context.Context, roundDir, replicaURL string, files []observedL0File) []coveredL0File {
+func (h *Harness) resolveL0CommitCoverage(ctx context.Context, roundDir, replicaURL string, files []observedL0File) ([]coveredL0File, error) {
 	sorted := slices.Clone(files)
 	slices.SortFunc(sorted, func(a, b observedL0File) int {
 		if a.MaxTXID < b.MaxTXID {
@@ -972,7 +997,7 @@ func (h *Harness) resolveL0CommitCoverage(ctx context.Context, roundDir, replica
 
 	probeDir := filepath.Join(roundDir, "vis-probe")
 	if err := os.MkdirAll(probeDir, 0o755); err != nil {
-		return nil
+		return nil, fmt.Errorf("mkdir vis-probe: %w", err)
 	}
 	defer os.RemoveAll(probeDir)
 
@@ -980,12 +1005,15 @@ func (h *Harness) resolveL0CommitCoverage(ctx context.Context, roundDir, replica
 	for _, f := range sorted {
 		txidHex := fmt.Sprintf("%016x", f.MaxTXID)
 		outPath := filepath.Join(probeDir, txidHex+".db")
-		if _, _, _, _, err := h.runLitestream(ctx, nil, "restore", "-txid", txidHex, "-o", outPath, replicaURL); err != nil {
-			continue
+		if _, _, _, out, err := h.runLitestream(ctx, nil, "restore", "-txid", txidHex, "-o", outPath, replicaURL); err != nil {
+			return nil, fmt.Errorf("restore txid %s: %w (%s)", txidHex, err, trimLog(out))
 		}
 		maxSeq, err := QueryMaxCommit(outPath)
 		_ = os.Remove(outPath)
-		if err != nil || maxSeq <= 0 {
+		if err != nil {
+			return nil, fmt.Errorf("query max commit for txid %s: %w", txidHex, err)
+		}
+		if maxSeq <= 0 {
 			continue
 		}
 		covered = append(covered, coveredL0File{
@@ -993,7 +1021,7 @@ func (h *Harness) resolveL0CommitCoverage(ctx context.Context, roundDir, replica
 			FirstSeen: f.FirstSeen,
 		})
 	}
-	return covered
+	return covered, nil
 }
 
 // computeCommitVisibilityLag maps each commit seq (1-based) to the earliest

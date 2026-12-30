@@ -203,9 +203,10 @@ func CreateFixture(dir string, cfg FixtureConfig) (*Fixture, error) {
 			_ = utx.Rollback()
 			return nil, fmt.Errorf("prepare wal update: %w", err)
 		}
-		zeroPayload := make([]byte, defaultBlobSize)
+		updatePayload := make([]byte, defaultBlobSize)
 		for id := 1; id <= updateCount; id++ {
-			if _, err := ustmt.Exec(zeroPayload, id); err != nil {
+			fillPayload(rng, cfg.Compressibility, updatePayload)
+			if _, err := ustmt.Exec(updatePayload, id); err != nil {
 				_ = ustmt.Close()
 				_ = utx.Rollback()
 				return nil, fmt.Errorf("wal update row %d: %w", id, err)
