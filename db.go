@@ -1,6 +1,7 @@
 package litestream
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
@@ -44,6 +45,9 @@ const (
 
 	// Minimum interval between idle local LTX directory scans for metrics.
 	defaultLocalLTXMetricsInterval = 15 * time.Second
+
+	// Buffer size for staged LTX writes during full snapshot capture.
+	snapshotLTXWriteBufferSize = 1 << 20
 
 	// Sync error backoff configuration.
 	// When sync errors occur repeatedly (e.g., disk full), backoff doubles each time.
@@ -2942,8 +2946,13 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 		"salt1", rd.salt1,
 		"salt2", rd.salt2)
 
+	var ltxWriter io.Writer = ltxFile
+	if info.snapshotting {
+		ltxWriter = bufio.NewWriterSize(ltxFile, snapshotLTXWriteBufferSize)
+	}
+
 	timestamp := time.Now()
-	enc, err := db.newEncoder(ltxFile)
+	enc, err := db.newEncoder(ltxWriter)
 	if err != nil {
 		return result, fmt.Errorf("new ltx encoder: %w", err)
 	}
@@ -3024,6 +3033,14 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 			return result, NewLTXError("stage-write", tmpFilename, 0, uint64(txID), uint64(txID), fmt.Errorf("%w: %w", ErrDiskFull, err))
 		}
 		return result, fmt.Errorf("close ltx encoder: %w", err)
+	}
+	if bw, ok := ltxWriter.(*bufio.Writer); ok {
+		if err := bw.Flush(); err != nil {
+			if isDiskFullError(err) {
+				return result, NewLTXError("stage-write", tmpFilename, 0, uint64(txID), uint64(txID), fmt.Errorf("%w: %w", ErrDiskFull, err))
+			}
+			return result, fmt.Errorf("flush ltx file: %w", err)
+		}
 	}
 
 	hdr, err := readWALHeader(db.WALPath())
