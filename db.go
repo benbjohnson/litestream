@@ -3128,12 +3128,19 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 	return result, nil
 }
 
-func (db *DB) writeLTXFromDB(ctx context.Context, enc ltxPageEncoder, dbFile, walFile *os.File, commit uint32, pageMap map[uint32]int64) error {
-	lockPgno := ltx.LockPgno(uint32(db.pageSize))
-	data := make([]byte, db.pageSize)
+const maxDBReadBatchSize = 1 << 20
 
-	for pgno := uint32(1); pgno <= commit; pgno++ {
+func (db *DB) writeLTXFromDB(ctx context.Context, enc ltxPageEncoder, dbFile, walFile io.ReaderAt, commit uint32, pageMap map[uint32]int64) error {
+	lockPgno := ltx.LockPgno(uint32(db.pageSize))
+	maxBatchPages := uint32(max(1, maxDBReadBatchSize/db.pageSize))
+	maxBatchBytes := int(maxBatchPages) * db.pageSize
+
+	var walData []byte
+	var dbBuf []byte
+
+	for pgno := uint32(1); pgno <= commit; {
 		if pgno == lockPgno {
+			pgno++
 			continue
 		}
 
@@ -3146,30 +3153,70 @@ func (db *DB) writeLTXFromDB(ctx context.Context, enc ltxPageEncoder, dbFile, wa
 
 		// If page exists in the WAL, read from there.
 		if offset, ok := pageMap[pgno]; ok {
+			if walData == nil {
+				walData = make([]byte, db.pageSize)
+			}
 			db.Logger.Log(ctx, internal.LevelTrace, "encode page from wal", "txid", enc.Header().MinTXID, "offset", offset, "pgno", pgno, "type", "db+wal")
 
-			if n, err := walFile.ReadAt(data, offset+WALFrameHeaderSize); err != nil {
+			if n, err := walFile.ReadAt(walData, offset+WALFrameHeaderSize); err != nil && !(errors.Is(err, io.EOF) && n == len(walData)) {
 				return fmt.Errorf("read page %d @ %d: %w", pgno, offset, err)
-			} else if n != len(data) {
+			} else if n != len(walData) {
 				return fmt.Errorf("short read page %d @ %d", pgno, offset)
 			}
 
-			if err := enc.EncodePage(ltx.PageHeader{Pgno: pgno}, data); err != nil {
+			if err := enc.EncodePage(ltx.PageHeader{Pgno: pgno}, walData); err != nil {
 				return fmt.Errorf("encode ltx frame (pgno=%d): %w", pgno, err)
 			}
+			pgno++
 			continue
 		}
 
-		offset := int64(pgno-1) * int64(db.pageSize)
-		db.Logger.Log(ctx, internal.LevelTrace, "encode page from database", "offset", offset, "pgno", pgno)
+		runLimit := uint32(min(uint64(pgno)+uint64(maxBatchPages)-1, uint64(commit)))
+		endPgno := pgno
+		for endPgno < runLimit {
+			next := endPgno + 1
+			if next == lockPgno {
+				break
+			}
+			if _, ok := pageMap[next]; ok {
+				break
+			}
+			endPgno = next
+		}
 
-		// Otherwise read directly from the database file.
-		if _, err := dbFile.ReadAt(data, offset); err != nil {
-			return fmt.Errorf("read database page %d: %w", pgno, err)
+		runPages := int(endPgno - pgno + 1)
+		readLen := runPages * db.pageSize
+		if len(dbBuf) < readLen {
+			size := min(max(readLen, len(dbBuf)*2), maxBatchBytes)
+			dbBuf = make([]byte, size)
 		}
-		if err := enc.EncodePage(ltx.PageHeader{Pgno: pgno}, data); err != nil {
-			return fmt.Errorf("encode ltx frame (pgno=%d): %w", pgno, err)
+
+		startOffset := int64(pgno-1) * int64(db.pageSize)
+		batch := dbBuf[:readLen]
+		if n, err := dbFile.ReadAt(batch, startOffset); err != nil && !(errors.Is(err, io.EOF) && n == len(batch)) {
+			return fmt.Errorf("read database pages %d-%d: %w", pgno, endPgno, err)
+		} else if n != len(batch) {
+			return fmt.Errorf("short read database pages %d-%d: got %d, want %d", pgno, endPgno, n, len(batch))
 		}
+
+		for i := range runPages {
+			select {
+			case <-ctx.Done():
+				return context.Cause(ctx)
+			default:
+			}
+
+			curPgno := pgno + uint32(i)
+			pageOffset := startOffset + int64(i)*int64(db.pageSize)
+			db.Logger.Log(ctx, internal.LevelTrace, "encode page from database", "offset", pageOffset, "pgno", curPgno)
+
+			pageData := batch[i*db.pageSize : (i+1)*db.pageSize]
+			if err := enc.EncodePage(ltx.PageHeader{Pgno: curPgno}, pageData); err != nil {
+				return fmt.Errorf("encode ltx frame (pgno=%d): %w", curPgno, err)
+			}
+		}
+
+		pgno = endPgno + 1
 	}
 
 	return nil
