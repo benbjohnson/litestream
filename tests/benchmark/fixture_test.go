@@ -75,7 +75,6 @@ func TestCreateFixture_CommittedWALState(t *testing.T) {
 		Rows:            300,
 		PageSize:        4096,
 		Compressibility: benchmark.CompressibilityMixed,
-		WALUpdateRows:   100,
 	}
 
 	ckptCfg := baseCfg

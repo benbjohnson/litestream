@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,6 +31,24 @@ const (
 	StatusInterrupted RunStatus = "interrupted"
 )
 
+// Provenance records the binary, toolchain, platform, and configuration used
+// to produce a benchmark report.
+type Provenance struct {
+	LitestreamVersion string        `json:"litestream_version"`
+	GoVersion         string        `json:"go_version"`
+	GOOS              string        `json:"goos"`
+	GOARCH            string        `json:"goarch"`
+	Timestamp         string        `json:"timestamp"`
+	Rows              int           `json:"rows,omitempty"`
+	PageSize          int           `json:"page_size,omitempty"`
+	Seed              int64         `json:"seed,omitempty"`
+	Rounds            int           `json:"rounds,omitempty"`
+	SyncInterval      time.Duration `json:"sync_interval_ns,omitempty"`
+	CutoffDelay       time.Duration `json:"cutoff_delay_ns,omitempty"`
+	PacedCommits      int           `json:"paced_commits,omitempty"`
+	PacedInterval     time.Duration `json:"paced_interval_ns,omitempty"`
+}
+
 // RunResult stores per-run measurements for a single benchmark round.
 // Failed and interrupted rounds are retained alongside completed rounds.
 type RunResult struct {
@@ -41,20 +60,28 @@ type RunResult struct {
 	Status          RunStatus       `json:"status"`
 	Error           string          `json:"error,omitempty"`
 
+	// Elapsed is process launch through exit for one-shot scenarios, or copier
+	// lifetime through cutoff stop for paced_writer.
 	Elapsed      time.Duration `json:"elapsed_ns"`
 	CPUTime      time.Duration `json:"cpu_time_ns"`
 	PeakRSSBytes int64         `json:"peak_rss_bytes"`
 
-	DBSizeBytes  int64 `json:"db_size_bytes"`
-	WALSizeBytes int64 `json:"wal_size_bytes"`
+	DBSizeBytes     int64 `json:"db_size_bytes"`
+	WALSizeBytes    int64 `json:"wal_size_bytes"`
+	ReplicaLTXFiles int   `json:"replica_ltx_files,omitempty"`
+	ReplicaLTXBytes int64 `json:"replica_ltx_bytes,omitempty"`
 
-	WriterCommits         int           `json:"writer_commits,omitempty"`
-	ExpectedCommits       int           `json:"expected_commits,omitempty"`
-	WriterThroughput      float64       `json:"writer_throughput_cps,omitempty"`
-	VisibilityLagMedian   time.Duration `json:"visibility_lag_median_ns,omitempty"`
-	VisibilityLagP95      time.Duration `json:"visibility_lag_p95_ns,omitempty"`
-	VisibilityLagMax      time.Duration `json:"visibility_lag_max_ns,omitempty"`
-	LastRecoverableCommit int           `json:"last_recoverable_commit,omitempty"`
+	WriterCommits            int           `json:"writer_commits,omitempty"`
+	ExpectedCommits          int           `json:"expected_commits,omitempty"`
+	TargetThroughput         float64       `json:"target_throughput_cps,omitempty"`
+	WriterThroughput         float64       `json:"writer_throughput_cps,omitempty"`
+	VisibilityLagMeasured    bool          `json:"visibility_lag_measured,omitempty"`
+	VisibilityLagMedian      time.Duration `json:"visibility_lag_median_ns,omitempty"`
+	VisibilityLagP95         time.Duration `json:"visibility_lag_p95_ns,omitempty"`
+	VisibilityLagMax         time.Duration `json:"visibility_lag_max_ns,omitempty"`
+	UncoveredCommits         int           `json:"uncovered_commits,omitempty"`
+	LastRecoverableCommit    int           `json:"last_recoverable_commit,omitempty"`
+	RestartRecoverableCommit int           `json:"restart_recoverable_commit,omitempty"`
 
 	Validated bool `json:"validated"`
 
@@ -76,16 +103,24 @@ type RequestProbeResult struct {
 	Requests        S3RequestCounts `json:"requests"`
 }
 
-// Report collects all timed run results (including failed and interrupted rounds)
-// and separate S3 request-count probes.
+// Report collects provenance, all timed run results (including failed and
+// interrupted rounds), and separate S3 request-count probes.
 type Report struct {
+	Provenance    Provenance           `json:"provenance"`
 	Results       []RunResult          `json:"results"`
 	RequestProbes []RequestProbeResult `json:"request_probes,omitempty"`
 }
 
-// NewReport creates an empty benchmark report.
+// NewReport creates an empty benchmark report with runtime provenance defaults.
 func NewReport() *Report {
-	return &Report{}
+	return &Report{
+		Provenance: Provenance{
+			GoVersion: runtime.Version(),
+			GOOS:      runtime.GOOS,
+			GOARCH:    runtime.GOARCH,
+			Timestamp: time.Now().UTC().Format(time.RFC3339),
+		},
+	}
 }
 
 // AddResult appends a round result to the report.
@@ -111,24 +146,35 @@ var csvHeader = []string{
 	"peak_rss_mib",
 	"db_size_bytes",
 	"wal_size_bytes",
+	"replica_ltx_files",
+	"replica_ltx_bytes",
 	"writer_commits",
 	"expected_commits",
+	"target_throughput_cps",
 	"writer_throughput_cps",
 	"visibility_lag_median_ms",
 	"visibility_lag_p95_ms",
 	"visibility_lag_max_ms",
+	"uncovered_commits",
 	"last_recoverable_commit",
+	"restart_recoverable_commit",
 	"validated",
 }
 
 // WriteCSV writes every recorded round (including failed and interrupted rounds)
-// to w in CSV format.
+// to w in CSV format. Unmeasured visibility lag cells are left empty rather than 0.
 func (r *Report) WriteCSV(w io.Writer) error {
 	cw := csv.NewWriter(w)
 	if err := cw.Write(csvHeader); err != nil {
 		return err
 	}
 	for _, res := range r.Results {
+		var lagMed, lagP95, lagMax string
+		if res.VisibilityLagMeasured {
+			lagMed = formatMillis(res.VisibilityLagMedian)
+			lagP95 = formatMillis(res.VisibilityLagP95)
+			lagMax = formatMillis(res.VisibilityLagMax)
+		}
 		row := []string{
 			strconv.Itoa(res.Round),
 			string(res.Scenario),
@@ -142,13 +188,18 @@ func (r *Report) WriteCSV(w io.Writer) error {
 			formatMiB(res.PeakRSSBytes),
 			strconv.FormatInt(res.DBSizeBytes, 10),
 			strconv.FormatInt(res.WALSizeBytes, 10),
+			strconv.Itoa(res.ReplicaLTXFiles),
+			strconv.FormatInt(res.ReplicaLTXBytes, 10),
 			strconv.Itoa(res.WriterCommits),
 			strconv.Itoa(res.ExpectedCommits),
+			strconv.FormatFloat(res.TargetThroughput, 'f', 2, 64),
 			strconv.FormatFloat(res.WriterThroughput, 'f', 2, 64),
-			formatMillis(res.VisibilityLagMedian),
-			formatMillis(res.VisibilityLagP95),
-			formatMillis(res.VisibilityLagMax),
+			lagMed,
+			lagP95,
+			lagMax,
+			strconv.Itoa(res.UncoveredCommits),
 			strconv.Itoa(res.LastRecoverableCommit),
+			strconv.Itoa(res.RestartRecoverableCommit),
 			strconv.FormatBool(res.Validated),
 		}
 		if err := cw.Write(row); err != nil {
@@ -159,7 +210,8 @@ func (r *Report) WriteCSV(w io.Writer) error {
 	return cw.Error()
 }
 
-// WriteJSON writes the full report (results + separate request probes) as JSON.
+// WriteJSON writes the full report (provenance, results, and separate request
+// probes) as JSON.
 func (r *Report) WriteJSON(w io.Writer) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
@@ -167,7 +219,9 @@ func (r *Report) WriteJSON(w io.Writer) error {
 }
 
 // FormatSummary renders a human-readable summary grouped by scenario, backend,
-// compressibility, and checkpoint state, retaining ok/failed/interrupted counts.
+// compressibility, and checkpoint state. Medians are computed over StatusOK
+// rounds only while retaining counts and recovery outcomes for failed and
+// interrupted rounds.
 func (r *Report) FormatSummary() string {
 	type groupKey struct {
 		scenario Scenario
@@ -192,6 +246,11 @@ func (r *Report) FormatSummary() string {
 	}
 
 	var sb strings.Builder
+	if r.Provenance.LitestreamVersion != "" {
+		fmt.Fprintf(&sb, "provenance: litestream=%s go=%s os=%s/%s\n",
+			r.Provenance.LitestreamVersion, r.Provenance.GoVersion, r.Provenance.GOOS, r.Provenance.GOARCH)
+	}
+
 	for _, k := range order {
 		runs := groups[k]
 		var (
@@ -206,37 +265,47 @@ func (r *Report) FormatSummary() string {
 			switch res.Status {
 			case StatusOK:
 				okCount++
+				elapsedVals = append(elapsedVals, res.Elapsed)
+				cpuVals = append(cpuVals, res.CPUTime)
+				rssVals = append(rssVals, res.PeakRSSBytes)
+				if res.WriterThroughput > 0 {
+					throughputVals = append(throughputVals, res.WriterThroughput)
+				}
+				if res.VisibilityLagMeasured {
+					lagVals = append(lagVals, res.VisibilityLagMedian)
+				}
 			case StatusInterrupted:
 				intCount++
 			default:
 				failCount++
 			}
-			elapsedVals = append(elapsedVals, res.Elapsed)
-			cpuVals = append(cpuVals, res.CPUTime)
-			rssVals = append(rssVals, res.PeakRSSBytes)
-			if res.WriterThroughput > 0 {
-				throughputVals = append(throughputVals, res.WriterThroughput)
-			}
-			if res.VisibilityLagMedian > 0 {
-				lagVals = append(lagVals, res.VisibilityLagMedian)
-			}
 			if res.ExpectedCommits > 0 {
-				lastRecoverable = append(lastRecoverable, fmt.Sprintf("%d/%d", res.LastRecoverableCommit, res.ExpectedCommits))
+				if res.RestartRecoverableCommit > 0 {
+					lastRecoverable = append(lastRecoverable, fmt.Sprintf("%d/%d(restart:%d)",
+						res.LastRecoverableCommit, res.ExpectedCommits, res.RestartRecoverableCommit))
+				} else {
+					lastRecoverable = append(lastRecoverable, fmt.Sprintf("%d/%d",
+						res.LastRecoverableCommit, res.ExpectedCommits))
+				}
 			}
 		}
 
-		fmt.Fprintf(&sb, "%s [%s/%s/%s]: rounds=%d (ok=%d failed=%d interrupted=%d) median_elapsed=%s median_cpu=%s median_rss=%.2fMiB",
+		fmt.Fprintf(&sb, "%s [%s/%s/%s]: rounds=%d (ok=%d failed=%d interrupted=%d)",
 			k.scenario, k.backend, k.comp, k.ckpt,
 			len(runs), okCount, failCount, intCount,
-			medianDuration(elapsedVals).Round(time.Millisecond),
-			medianDuration(cpuVals).Round(time.Millisecond),
-			float64(medianInt64(rssVals))/(1024*1024),
 		)
+		if okCount > 0 {
+			fmt.Fprintf(&sb, " median_elapsed=%s median_cpu=%s median_rss=%.2fMiB",
+				median(elapsedVals).Round(time.Millisecond),
+				median(cpuVals).Round(time.Millisecond),
+				float64(median(rssVals))/(1024*1024),
+			)
+		}
 		if len(throughputVals) > 0 {
-			fmt.Fprintf(&sb, " median_throughput=%.1fcps", medianFloat64(throughputVals))
+			fmt.Fprintf(&sb, " median_throughput=%.1fcps", median(throughputVals))
 		}
 		if len(lagVals) > 0 {
-			fmt.Fprintf(&sb, " median_vis_lag=%s", medianDuration(lagVals).Round(time.Millisecond))
+			fmt.Fprintf(&sb, " median_vis_lag=%s", median(lagVals).Round(time.Millisecond))
 		}
 		if len(lastRecoverable) > 0 {
 			fmt.Fprintf(&sb, " recoverable=[%s]", strings.Join(lastRecoverable, ","))
@@ -266,7 +335,11 @@ func formatMiB(b int64) string {
 	return strconv.FormatFloat(float64(b)/(1024*1024), 'f', 2, 64)
 }
 
-func medianDuration(vals []time.Duration) time.Duration {
+type numeric interface {
+	~int64 | ~float64
+}
+
+func median[T numeric](vals []T) T {
 	if len(vals) == 0 {
 		return 0
 	}
@@ -279,39 +352,12 @@ func medianDuration(vals []time.Duration) time.Duration {
 	return (cp[mid-1] + cp[mid]) / 2
 }
 
-func percentileDuration(vals []time.Duration, p float64) time.Duration {
-	if len(vals) == 0 {
+// percentileSorted returns the p-th percentile (0 <= p <= 1) of a pre-sorted slice.
+func percentileSorted(sorted []time.Duration, p float64) time.Duration {
+	if len(sorted) == 0 {
 		return 0
 	}
-	cp := slices.Clone(vals)
-	slices.Sort(cp)
-	idx := int(float64(len(cp)-1) * p)
-	idx = max(0, min(len(cp)-1, idx))
-	return cp[idx]
-}
-
-func medianInt64(vals []int64) int64 {
-	if len(vals) == 0 {
-		return 0
-	}
-	cp := slices.Clone(vals)
-	slices.Sort(cp)
-	mid := len(cp) / 2
-	if len(cp)%2 == 1 {
-		return cp[mid]
-	}
-	return (cp[mid-1] + cp[mid]) / 2
-}
-
-func medianFloat64(vals []float64) float64 {
-	if len(vals) == 0 {
-		return 0
-	}
-	cp := slices.Clone(vals)
-	slices.Sort(cp)
-	mid := len(cp) / 2
-	if len(cp)%2 == 1 {
-		return cp[mid]
-	}
-	return (cp[mid-1] + cp[mid]) / 2
+	idx := int(float64(len(sorted)-1) * p)
+	idx = max(0, min(len(sorted)-1, idx))
+	return sorted[idx]
 }

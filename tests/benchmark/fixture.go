@@ -66,7 +66,7 @@ func (c FixtureConfig) withDefaults() FixtureConfig {
 	if c.CheckpointState == "" {
 		c.CheckpointState = CheckpointCheckpointed
 	}
-	if c.CheckpointState == CheckpointCommittedWAL && c.WALUpdateRows <= 0 && c.Rows > 0 {
+	if c.WALUpdateRows <= 0 && c.Rows > 0 {
 		c.WALUpdateRows = max(1, c.Rows/3)
 	}
 	return c
@@ -127,8 +127,12 @@ func CreateFixture(dir string, cfg FixtureConfig) (*Fixture, error) {
 	if _, err := db.Exec(fmt.Sprintf("PRAGMA page_size = %d", cfg.PageSize)); err != nil {
 		return nil, fmt.Errorf("set page_size: %w", err)
 	}
-	if _, err := db.Exec("PRAGMA journal_mode = WAL"); err != nil {
+	var journalMode string
+	if err := db.QueryRow("PRAGMA journal_mode = WAL").Scan(&journalMode); err != nil {
 		return nil, fmt.Errorf("set journal_mode=WAL: %w", err)
+	}
+	if !strings.EqualFold(journalMode, "wal") {
+		return nil, fmt.Errorf("expected journal_mode=wal, got %q", journalMode)
 	}
 	if _, err := db.Exec("PRAGMA synchronous = NORMAL"); err != nil {
 		return nil, fmt.Errorf("set synchronous=NORMAL: %w", err)
@@ -181,8 +185,8 @@ func CreateFixture(dir string, cfg FixtureConfig) (*Fixture, error) {
 		return nil, fmt.Errorf("commit insert tx: %w", err)
 	}
 
-	// Checkpoint initial load so WAL only reflects the optional WALUpdateRows stage.
-	if _, err := db.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+	// Checkpoint initial load so WAL only reflects the WALUpdateRows stage.
+	if err := checkpointTruncate(db); err != nil {
 		return nil, fmt.Errorf("initial checkpoint: %w", err)
 	}
 
@@ -217,7 +221,7 @@ func CreateFixture(dir string, cfg FixtureConfig) (*Fixture, error) {
 	}
 
 	if cfg.CheckpointState == CheckpointCheckpointed {
-		if _, err := db.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+		if err := checkpointTruncate(db); err != nil {
 			return nil, fmt.Errorf("final checkpoint: %w", err)
 		}
 	}
@@ -405,6 +409,17 @@ func ComputeLogicalHash(db *sql.DB) (int, string, error) {
 	}
 
 	return count, hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func checkpointTruncate(db *sql.DB) error {
+	var busy, logFrames, checkpointed int
+	if err := db.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logFrames, &checkpointed); err != nil {
+		return err
+	}
+	if busy != 0 {
+		return fmt.Errorf("wal_checkpoint(TRUNCATE) busy=%d (log=%d checkpointed=%d)", busy, logFrames, checkpointed)
+	}
+	return nil
 }
 
 func openSQLite(path string) (*sql.DB, error) {

@@ -1,7 +1,10 @@
+//go:build benchmark
+
 package benchmark_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,19 +32,17 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// litestreamBinary returns the path to a built litestream CLI binary, preferring
-// ../../bin/litestream if present or building once into a temp directory.
+// litestreamBinary returns the litestream CLI binary to benchmark. If
+// LITESTREAM_BENCH_BIN is set, that explicit path is used; otherwise the binary
+// is always built fresh from the current checkout once per test run.
 func litestreamBinary(t *testing.T) string {
 	t.Helper()
 
-	repoBin := filepath.Join("..", "..", "bin", "litestream")
-	if runtime.GOOS == "windows" {
-		repoBin += ".exe"
-	}
-	if abs, err := filepath.Abs(repoBin); err == nil {
-		if _, err := os.Stat(abs); err == nil {
-			return abs
+	if explicit := os.Getenv("LITESTREAM_BENCH_BIN"); explicit != "" {
+		if _, err := os.Stat(explicit); err != nil {
+			t.Fatalf("LITESTREAM_BENCH_BIN=%q: %v", explicit, err)
 		}
+		return explicit
 	}
 
 	buildBinaryOnce.Do(func() {
@@ -56,8 +57,7 @@ func litestreamBinary(t *testing.T) string {
 		}
 		cmd := exec.Command("go", "build", "-o", out, "../../cmd/litestream")
 		if outBytes, err := cmd.CombinedOutput(); err != nil {
-			buildBinaryErr = &exec.Error{Name: "go build", Err: err}
-			_ = outBytes
+			buildBinaryErr = fmt.Errorf("go build ./cmd/litestream: %w\n%s", err, string(outBytes))
 			return
 		}
 		builtBinaryDir = dir
@@ -87,7 +87,7 @@ func TestHarness_LocalEndToEndScenarios(t *testing.T) {
 		UpdateRowsPerTxn: 10,
 		UpdatePause:      50 * time.Millisecond,
 		PacedCommits:     25,
-		PacedPause:       4 * time.Millisecond,
+		PacedInterval:    4 * time.Millisecond,
 		CutoffDelay:      1500 * time.Millisecond,
 		SyncInterval:     200 * time.Millisecond,
 	})
@@ -98,6 +98,9 @@ func TestHarness_LocalEndToEndScenarios(t *testing.T) {
 	rep := h.RunSuite(t.Context())
 	t.Log("\n" + rep.FormatSummary())
 
+	if rep.Provenance.LitestreamVersion == "" {
+		t.Error("expected non-empty Provenance.LitestreamVersion")
+	}
 	if len(rep.Results) != 4 {
 		t.Fatalf("Results len = %d, want 4", len(rep.Results))
 	}
@@ -116,6 +119,9 @@ func TestHarness_LocalEndToEndScenarios(t *testing.T) {
 				t.Errorf("scenario %s PeakRSSBytes = %d, want > 0", res.Scenario, res.PeakRSSBytes)
 			}
 		}
+		if res.Scenario == benchmark.ScenarioRestoreWithUpdates && res.ReplicaLTXFiles < 2 {
+			t.Errorf("restore_with_updates ReplicaLTXFiles = %d, want >= 2", res.ReplicaLTXFiles)
+		}
 		if res.Scenario == benchmark.ScenarioPacedWriter {
 			if res.WriterCommits != 25 {
 				t.Errorf("paced_writer WriterCommits = %d, want 25", res.WriterCommits)
@@ -123,8 +129,11 @@ func TestHarness_LocalEndToEndScenarios(t *testing.T) {
 			if res.LastRecoverableCommit != 25 {
 				t.Errorf("paced_writer LastRecoverableCommit = %d, want 25", res.LastRecoverableCommit)
 			}
-			if res.WriterThroughput <= 0 {
-				t.Errorf("paced_writer WriterThroughput = %f, want > 0", res.WriterThroughput)
+			if res.WriterThroughput <= 0 || res.TargetThroughput <= 0 {
+				t.Errorf("paced_writer throughput=%f target=%f, want > 0", res.WriterThroughput, res.TargetThroughput)
+			}
+			if !res.VisibilityLagMeasured {
+				t.Error("paced_writer expected VisibilityLagMeasured=true")
 			}
 		}
 	}
@@ -154,7 +163,6 @@ func TestHarness_FirstCopyVariants(t *testing.T) {
 					PageSize:        4096,
 					Compressibility: tc.comp,
 					CheckpointState: tc.ckpt,
-					WALUpdateRows:   50,
 				},
 			})
 			if err != nil {
@@ -189,7 +197,7 @@ func TestHarness_PacedWriterInterruptedCutoffRetained(t *testing.T) {
 			CheckpointState: benchmark.CheckpointCheckpointed,
 		},
 		PacedCommits:    20,
-		PacedPause:      4 * time.Millisecond,
+		PacedInterval:   4 * time.Millisecond,
 		CutoffDelay:     50 * time.Millisecond,
 		InterruptCutoff: true,
 		SyncInterval:    1 * time.Second,
@@ -211,15 +219,8 @@ func TestHarness_PacedWriterInterruptedCutoffRetained(t *testing.T) {
 	if res.LastRecoverableCommit < 0 || res.LastRecoverableCommit > 20 {
 		t.Fatalf("LastRecoverableCommit = %d, want in [0, 20]", res.LastRecoverableCommit)
 	}
-
-	// Restarting Litestream with the source database and WAL still available
-	// must recover all 20 commits.
-	recoveredAfterRestart, err := h.VerifyRestartRecovery(t.Context(), res.SourceDBPath, res.ReplicaURL, t.TempDir())
-	if err != nil {
-		t.Fatalf("VerifyRestartRecovery: %v", err)
-	}
-	if recoveredAfterRestart != 20 {
-		t.Fatalf("recoveredAfterRestart = %d, want 20", recoveredAfterRestart)
+	if res.LastRecoverableCommit < 20 && res.RestartRecoverableCommit != 20 {
+		t.Fatalf("RestartRecoverableCommit = %d, want 20 after restart recovery", res.RestartRecoverableCommit)
 	}
 }
 
@@ -229,7 +230,8 @@ func TestHarness_PacedWriterInterruptedCutoffRetained(t *testing.T) {
 //
 // Environment variables:
 //   - LITESTREAM_BENCH_RUN=1          Required to execute the full suite
-//   - LITESTREAM_BENCH_ROWS=20000     Row count for fixtures (default 5000)
+//   - LITESTREAM_BENCH_BIN=/path      Optional explicit litestream binary path
+//   - LITESTREAM_BENCH_ROWS=5000      Row count for fixtures (default 5000)
 //   - LITESTREAM_BENCH_ROUNDS=3       Rounds per scenario (default 3)
 //   - LITESTREAM_BENCH_S3_URL=s3://.. Optional opt-in S3 base URL
 //   - LITESTREAM_BENCH_OUT=/path      Optional output prefix for .csv and .json
@@ -274,11 +276,14 @@ func TestE2EBenchmark(t *testing.T) {
 			UpdateRowsPerTxn: 50,
 			UpdatePause:      100 * time.Millisecond,
 			PacedCommits:     100,
-			PacedPause:       4 * time.Millisecond,
+			PacedInterval:    4 * time.Millisecond,
 			CutoffDelay:      2500 * time.Millisecond,
 		})
 		if err != nil {
 			t.Fatalf("NewHarness(%s/%s): %v", v.comp, v.ckpt, err)
+		}
+		if rep.Provenance.LitestreamVersion == "" {
+			rep.Provenance = h.Provenance()
 		}
 
 		// Run first_copy for every compressibility/checkpoint combination.
