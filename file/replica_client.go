@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -239,8 +238,6 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 
 	return info, nil
 }
-
-var errCloneUnsupported = errors.New("copy-on-write clone unsupported")
 
 // cloneableSourceFile returns the underlying *os.File if rd is a regular file
 // positioned at offset 0, making it eligible for a whole-file copy-on-write clone.
