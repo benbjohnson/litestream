@@ -5034,3 +5034,136 @@ func TestReplica_Sync_SnapshotBeforeBasePreservesPinnedRestore(t *testing.T) {
 		t.Fatalf("TXID 1 restored row count = %d, want 0", count)
 	}
 }
+
+type countingV3ReplicaClient struct {
+	*file.ReplicaClient
+	ltxFilesCalls    atomic.Int64
+	generationsCalls atomic.Int64
+}
+
+func (c *countingV3ReplicaClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+	c.ltxFilesCalls.Add(1)
+	return c.ReplicaClient.LTXFiles(ctx, level, seek, useMetadata)
+}
+
+func (c *countingV3ReplicaClient) GenerationsV3(ctx context.Context) ([]string, error) {
+	c.generationsCalls.Add(1)
+	return c.ReplicaClient.GenerationsV3(ctx)
+}
+
+func (c *countingV3ReplicaClient) reset() {
+	c.ltxFilesCalls.Store(0)
+	c.generationsCalls.Store(0)
+}
+
+func TestReplica_RestoreListCounts(t *testing.T) {
+	t.Run("LTXOnlyLatestSkipsTimeBounds", func(t *testing.T) {
+		ctx := context.Background()
+		db, sqldb := testingutil.MustOpenDBs(t)
+		defer testingutil.MustCloseDBs(t, db, sqldb)
+
+		replicaDir := t.TempDir()
+		c := &countingV3ReplicaClient{ReplicaClient: file.NewReplicaClient(replicaDir)}
+		r := litestream.NewReplicaWithClient(db, c)
+
+		if err := db.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Snapshot(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		c.reset()
+		out := filepath.Join(t.TempDir(), "restored.db")
+		if err := r.Restore(ctx, litestream.RestoreOptions{OutputPath: out}); err != nil {
+			t.Fatal(err)
+		}
+		if got := c.generationsCalls.Load(); got != 1 {
+			t.Fatalf("GenerationsV3 calls = %d, want 1", got)
+		}
+		if got := c.ltxFilesCalls.Load(); got != 10 {
+			t.Fatalf("LTXFiles calls = %d, want 10", got)
+		}
+	})
+
+	t.Run("LTXOnlyTimestampSkipsTimeBounds", func(t *testing.T) {
+		ctx := context.Background()
+		db, sqldb := testingutil.MustOpenDBs(t)
+		defer testingutil.MustCloseDBs(t, db, sqldb)
+
+		replicaDir := t.TempDir()
+		c := &countingV3ReplicaClient{ReplicaClient: file.NewReplicaClient(replicaDir)}
+		r := litestream.NewReplicaWithClient(db, c)
+
+		if err := db.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Snapshot(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		time.Sleep(10 * time.Millisecond)
+		c.reset()
+		out := filepath.Join(t.TempDir(), "restored.db")
+		if err := r.Restore(ctx, litestream.RestoreOptions{OutputPath: out, Timestamp: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+		if got := c.generationsCalls.Load(); got != 1 {
+			t.Fatalf("GenerationsV3 calls = %d, want 1", got)
+		}
+		if got := c.ltxFilesCalls.Load(); got != 10 {
+			t.Fatalf("LTXFiles calls = %d, want 10", got)
+		}
+	})
+
+	t.Run("FollowResumeChecksL0WhenNoSnapshots", func(t *testing.T) {
+		ctx := context.Background()
+		dir := t.TempDir()
+		out := filepath.Join(dir, "follower.db")
+		origDB := make([]byte, 64)
+		copy(origDB, "SQLite format 3\x00")
+		origDB[18] = 0x02
+		origDB[19] = 0x02
+		if err := os.WriteFile(out, origDB, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := litestream.WriteTXIDFile(out, 1); err != nil {
+			t.Fatal(err)
+		}
+
+		l0Err := errors.New("access denied on L0")
+		var c mock.ReplicaClient
+		c.LTXFilesFunc = func(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+			if level == 0 {
+				return nil, l0Err
+			}
+			return ltx.NewFileInfoSliceIterator(nil), nil
+		}
+
+		onRestoredCalled := false
+		r := litestream.NewReplicaWithClient(nil, &c)
+		err := r.Restore(ctx, litestream.RestoreOptions{
+			OutputPath: out,
+			Follow:     true,
+			OnRestored: func() error {
+				onRestoredCalled = true
+				return nil
+			},
+		})
+		if !errors.Is(err, l0Err) {
+			t.Fatalf("expected L0 error %v, got %v", l0Err, err)
+		}
+		if onRestoredCalled {
+			t.Fatal("OnRestored must not run when L0 probe fails")
+		}
+		if got, readErr := os.ReadFile(out); readErr != nil || !bytes.Equal(got, origDB) {
+			t.Fatalf("follower db modified on L0 error: err=%v", readErr)
+		}
+	})
+}

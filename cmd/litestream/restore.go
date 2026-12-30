@@ -206,7 +206,8 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 
 	// Determine replica to restore from.
 	var r *litestream.Replica
-	if litestream.IsURL(fs.Arg(0)) {
+	isURL := litestream.IsURL(fs.Arg(0))
+	if isURL {
 		if *configPath != "" {
 			return fmt.Errorf("cannot specify a replica URL and the -config flag")
 		}
@@ -254,8 +255,28 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 	}
 
 	if !opt.Follow {
-		if err := c.prepareOutputPath(opt.OutputPath, *force); err != nil {
+		removePaths, err := c.checkOutputPath(opt.OutputPath, *force)
+		if err != nil {
 			return err
+		}
+		// When URL loading skipped CalcRestoreTarget (no -timestamp) and we are
+		// about to delete an existing local file or sidecar, verify storage is
+		// readable before removing anything locally.
+		if isURL && opt.Timestamp.IsZero() && len(removePaths) > 0 {
+			info, err := r.MaxLTXFileInfo(ctx, litestream.SnapshotLevel)
+			if err != nil {
+				return err
+			}
+			if info.MaxTXID == 0 {
+				if _, err := r.MaxLTXFileInfo(ctx, 0); err != nil {
+					return err
+				}
+			}
+		}
+		for _, removePath := range removePaths {
+			if err := os.Remove(removePath); err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("remove existing output path: %w", err)
+			}
 		}
 	}
 
@@ -447,18 +468,18 @@ func (c *RestoreCommand) restore(ctx context.Context, r *litestream.Replica, opt
 	return result, nil
 }
 
-func (c *RestoreCommand) prepareOutputPath(path string, force bool) error {
+func (c *RestoreCommand) checkOutputPath(path string, force bool) ([]string, error) {
 	var removePaths []string
 	info, err := os.Stat(path)
 	if err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("cannot access output path: %w", err)
+		return nil, fmt.Errorf("cannot access output path: %w", err)
 	}
 	if info != nil {
 		if info.IsDir() {
-			return fmt.Errorf("cannot restore, output path is a directory: %s", path)
+			return nil, fmt.Errorf("cannot restore, output path is a directory: %s", path)
 		}
 		if info.Size() > 0 && !force {
-			return fmt.Errorf("cannot restore, output path already exists and is not empty: %s. Use -force to overwrite", path)
+			return nil, fmt.Errorf("cannot restore, output path already exists and is not empty: %s. Use -force to overwrite", path)
 		}
 		removePaths = append(removePaths, path)
 	}
@@ -467,11 +488,20 @@ func (c *RestoreCommand) prepareOutputPath(path string, force bool) error {
 		if _, err := os.Lstat(sidecarPath); os.IsNotExist(err) {
 			continue
 		} else if err != nil {
-			return fmt.Errorf("cannot access SQLite sidecar path: %w", err)
+			return nil, fmt.Errorf("cannot access SQLite sidecar path: %w", err)
 		} else if !force {
-			return fmt.Errorf("cannot restore, SQLite sidecar path already exists: %s. Use -force to overwrite", sidecarPath)
+			return nil, fmt.Errorf("cannot restore, SQLite sidecar path already exists: %s. Use -force to overwrite", sidecarPath)
 		}
 		removePaths = append(removePaths, sidecarPath)
+	}
+
+	return removePaths, nil
+}
+
+func (c *RestoreCommand) prepareOutputPath(path string, force bool) error {
+	removePaths, err := c.checkOutputPath(path, force)
+	if err != nil {
+		return err
 	}
 
 	for _, removePath := range removePaths {
@@ -540,8 +570,12 @@ func (c *RestoreCommand) loadFromURL(ctx context.Context, replicaURL string, ifD
 	if err != nil {
 		return nil, err
 	}
-	_, err = r.CalcRestoreTarget(ctx, *opt)
-	return r, err
+	if !opt.Timestamp.IsZero() {
+		if _, err := r.CalcRestoreTarget(ctx, *opt); err != nil {
+			return nil, err
+		}
+	}
+	return r, nil
 }
 
 // loadFromConfig returns a replica & updates the restore options from a DB reference.
