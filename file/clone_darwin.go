@@ -7,18 +7,13 @@ import (
 	"errors"
 	"io"
 	"os"
-	"sync"
-	"syscall"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/benbjohnson/litestream/internal"
 )
 
-var (
-	darwinFclonefileat = unix.Fclonefileat
-	umaskMu            sync.Mutex
-)
+var darwinFclonefileat = unix.Fclonefileat
 
 func writeTempLTXFile(tmpFilename string, srcFile *os.File, fullReader io.Reader, fileInfo os.FileInfo) (*os.File, error) {
 	if srcFile != nil {
@@ -30,6 +25,24 @@ func writeTempLTXFile(tmpFilename string, srcFile *os.File, fullReader io.Reader
 }
 
 func cloneTempLTXFile(tmpFilename string, srcFile *os.File, fileInfo os.FileInfo) (f *os.File, err error) {
+	// Derive the target permission mode from the kernel using internal.CreateFile
+	// when fileInfo is provided, matching the streaming path's umask semantics
+	// without mutating the process-wide umask.
+	mode := os.FileMode(0600)
+	if fileInfo != nil {
+		probe, err := internal.CreateFile(tmpFilename, fileInfo)
+		if err != nil {
+			return nil, err
+		}
+		fi, statErr := probe.Stat()
+		_ = probe.Close()
+		_ = os.Remove(tmpFilename)
+		if statErr != nil {
+			return nil, statErr
+		}
+		mode = fi.Mode().Perm()
+	}
+
 	srcConn, err := srcFile.SyscallConn()
 	if err != nil {
 		return nil, err
@@ -71,10 +84,6 @@ func cloneTempLTXFile(tmpFilename string, srcFile *os.File, fileInfo os.FileInfo
 		return nil, err
 	}
 
-	mode := os.FileMode(0600)
-	if fileInfo != nil {
-		mode = applyUmask(fileInfo.Mode().Perm())
-	}
 	if err = f.Chmod(mode); err != nil {
 		return nil, err
 	}
@@ -87,19 +96,6 @@ func cloneTempLTXFile(tmpFilename string, srcFile *os.File, fileInfo os.FileInfo
 	_ = f.Chown(uid, gid)
 
 	return f, nil
-}
-
-// applyUmask masks mode with the current process umask to match os.OpenFile
-// semantics in internal.CreateFile without widening permissions concurrently.
-func applyUmask(mode os.FileMode) os.FileMode {
-	if mode&0o077 == 0 {
-		return mode
-	}
-	umaskMu.Lock()
-	u := syscall.Umask(0o077)
-	syscall.Umask(u)
-	umaskMu.Unlock()
-	return mode &^ os.FileMode(u)
 }
 
 func removeXattrs(f *os.File) error {
@@ -130,7 +126,10 @@ func removeXattrs(f *os.File) error {
 			if len(name) == 0 {
 				continue
 			}
-			if err := unix.Fremovexattr(int(fd), string(name)); err != nil && !errors.Is(err, unix.ENOATTR) {
+			if err := unix.Fremovexattr(int(fd), string(name)); err != nil &&
+				!errors.Is(err, unix.ENOATTR) &&
+				!errors.Is(err, unix.EPERM) &&
+				!errors.Is(err, unix.EACCES) {
 				xattrErr = err
 				return
 			}
