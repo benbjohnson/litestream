@@ -74,6 +74,23 @@ CGO_ENABLED=1 go test -tags vfs -run '^$' -bench '^BenchmarkVFS_LargeDatabase$' 
   -benchmem -benchtime=1s -count=1 -timeout 3m ./cmd/litestream-vfs
 ```
 
+[`tests/benchmark`](../tests/benchmark/benchmark_test.go) provides repeatable end-to-end CLI benchmarks covering first copy, snapshot-only restore, restore with updates, and a paced writer across compressibility profiles (`compressible`, `mixed`, `incompressible`) and checkpoint states (`checkpointed`, `committed_wal`). It validates SQLite integrity and logical row hashes outside timers, retains failed and interrupted rounds, and reports elapsed time, CPU time, peak RSS, writer throughput, visibility lag, and last recoverable commit at a fixed cutoff without fixed wall-clock pass criteria.
+
+```bash
+# Run unit and smoke tests for the CLI benchmark harness:
+go test -race -v ./tests/benchmark
+
+# Run the full local CLI benchmark suite and write CSV/JSON reports:
+go build -o bin/litestream ./cmd/litestream
+LITESTREAM_BENCH_RUN=1 LITESTREAM_BENCH_ROWS=5000 LITESTREAM_BENCH_ROUNDS=3 \
+  LITESTREAM_BENCH_OUT=/tmp/litestream-bench \
+  go test -v -count=1 -timeout 20m -run '^TestE2EBenchmark$' ./tests/benchmark
+
+# Opt-in real S3 run (records S3 request counts separately from timed network runs):
+LITESTREAM_BENCH_RUN=1 LITESTREAM_BENCH_S3_URL=s3://your-bucket/bench-prefix \
+  go test -v -count=1 -timeout 30m -run '^TestE2EBenchmark$' ./tests/benchmark
+```
+
 [`TestIdleCPUProfile`](../tests/integration/profile_test.go) starts SQLite databases with file replicas, seeds and syncs each once, then leaves their monitors idle for interactive profiling. It needs no credentials or CLI binaries. Run it on loopback and stop it with Ctrl+C when the captures finish.
 
 ```bash
