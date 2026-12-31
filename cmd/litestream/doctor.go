@@ -269,6 +269,16 @@ func (c *DoctorCommand) Run(ctx context.Context, args []string) error {
 				report.Findings = append(report.Findings, findings...)
 				continue
 			}
+			if err := checkReplicaTypeAvailable(repType); err != nil {
+				report.Findings = append(report.Findings, DoctorFinding{
+					DBPath:      dbPath,
+					ReplicaType: repType,
+					Status:      "error",
+					Message:     err.Error(),
+				})
+				hasUnfixableError = true
+				continue
+			}
 			report.Findings = append(report.Findings, DoctorFinding{
 				DBPath:      dbPath,
 				ReplicaType: repType,

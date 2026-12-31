@@ -375,7 +375,12 @@ dbs:
 
 		var stdout, stderr bytes.Buffer
 		cmd := &DoctorCommand{stdout: &stdout, stderr: &stderr}
-		if err := cmd.Run(t.Context(), []string{"-config", cfgPath, "-json"}); err != nil {
+		err := cmd.Run(t.Context(), []string{"-config", cfgPath, "-json"})
+		if s3OnlyBuild {
+			if err == nil {
+				t.Fatal("expected error for disabled gs replica in s3only build")
+			}
+		} else if err != nil {
 			t.Fatalf("Run(-json): %v", err)
 		}
 		var report DoctorReport
