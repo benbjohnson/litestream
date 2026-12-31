@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +15,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -360,4 +365,220 @@ func TestReplicaClient_InitUsesJSONReadsAgainstEmulator(t *testing.T) {
 			t.Fatalf("OpenLTXFile error = %v, want %v", err, os.ErrNotExist)
 		}
 	})
+}
+
+func setupMockGCSServer(t *testing.T) (*ReplicaClient, *[]string) {
+	t.Helper()
+
+	var mu sync.Mutex
+	objects := make(map[string][]byte)
+	var uploadConditions []string
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/upload/storage/v1/b/"):
+			ifGenMatch := r.URL.Query().Get("ifGenerationMatch")
+			objectName := r.URL.Query().Get("name")
+
+			mu.Lock()
+			uploadConditions = append(uploadConditions, ifGenMatch)
+			_, exists := objects[objectName]
+			mu.Unlock()
+
+			if ifGenMatch == "0" && exists {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusPreconditionFailed)
+				_, _ = io.WriteString(w, `{"error":{"code":412,"message":"Precondition Failed","errors":[{"reason":"conditionNotMet"}]}}`)
+				return
+			}
+
+			mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if err != nil || !strings.HasPrefix(mediaType, "multipart/") {
+				http.Error(w, "expected multipart upload", http.StatusBadRequest)
+				return
+			}
+			mr := multipart.NewReader(r.Body, params["boundary"])
+			var meta struct {
+				Name string `json:"name"`
+			}
+			var payload []byte
+			for i := 0; ; i++ {
+				part, err := mr.NextPart()
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				partBytes, err := io.ReadAll(part)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				if i == 0 {
+					_ = json.Unmarshal(partBytes, &meta)
+				} else {
+					payload = partBytes
+				}
+			}
+			if objectName == "" {
+				objectName = meta.Name
+			}
+
+			mu.Lock()
+			if ifGenMatch == "0" {
+				if _, exists := objects[objectName]; exists {
+					mu.Unlock()
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusPreconditionFailed)
+					_, _ = io.WriteString(w, `{"error":{"code":412,"message":"Precondition Failed","errors":[{"reason":"conditionNotMet"}]}}`)
+					return
+				}
+			}
+			objects[objectName] = payload
+			mu.Unlock()
+
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name":       objectName,
+				"bucket":     "test-bucket",
+				"generation": "1",
+				"size":       strconv.Itoa(len(payload)),
+			})
+
+		case r.Method == http.MethodGet && (strings.Contains(r.URL.Path, "/storage/v1/b/") || strings.Contains(r.URL.Path, "/o/")):
+			idx := strings.Index(r.URL.Path, "/o/")
+			if idx == -1 {
+				http.NotFound(w, r)
+				return
+			}
+			escapedName := r.URL.Path[idx+len("/o/"):]
+			objectName, err := url.PathUnescape(escapedName)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+
+			mu.Lock()
+			data, ok := objects[objectName]
+			mu.Unlock()
+			if !ok {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"error":{"code":404,"message":"No such object"}}`)
+				return
+			}
+
+			if r.URL.Query().Get("alt") == "media" {
+				w.Header().Set("Content-Type", "application/octet-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(data)
+				return
+			}
+
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name":       objectName,
+				"bucket":     "test-bucket",
+				"generation": "1",
+				"size":       strconv.Itoa(len(data)),
+			})
+
+		default:
+			t.Errorf("unexpected GCS request: %s %s", r.Method, r.URL.String())
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	parsedURL, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatalf("parse server url: %v", err)
+	}
+	t.Setenv("STORAGE_EMULATOR_HOST", parsedURL.Host)
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", filepath.Join(t.TempDir(), "nonexistent-credentials.json"))
+
+	rc := NewReplicaClient()
+	rc.Bucket = "test-bucket"
+	rc.Path = "integration"
+	if err := rc.Init(t.Context()); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := rc.client.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	return rc, &uploadConditions
+}
+
+func TestReplicaClient_WriteLTXFile_NoOverwrite(t *testing.T) {
+	rc, uploadConditions := setupMockGCSServer(t)
+	ctx := t.Context()
+
+	first := ltxTestData(t, 1, 1, []byte("original-payload"))
+	second := ltxTestData(t, 1, 1, []byte("stale"))
+
+	if _, err := rc.WriteLTXFile(ctx, 0, 1, 1, bytes.NewReader(first)); err != nil {
+		t.Fatalf("first WriteLTXFile: %v", err)
+	}
+
+	_, err := rc.WriteLTXFile(ctx, 0, 1, 1, bytes.NewReader(second))
+	if !errors.Is(err, os.ErrExist) {
+		t.Fatalf("second WriteLTXFile error = %v, want os.ErrExist", err)
+	}
+	if !errors.Is(err, litestream.ErrLTXExists) {
+		t.Fatalf("second WriteLTXFile error = %v, want litestream.ErrLTXExists", err)
+	}
+
+	if len(*uploadConditions) != 2 || (*uploadConditions)[0] != "0" || (*uploadConditions)[1] != "0" {
+		t.Fatalf("ifGenerationMatch query params = %v, want [0 0]", *uploadConditions)
+	}
+
+	r, err := rc.OpenLTXFile(ctx, 0, 1, 1, 0, 0)
+	if err != nil {
+		t.Fatalf("OpenLTXFile: %v", err)
+	}
+	defer r.Close()
+	got, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if !bytes.Equal(got, first) {
+		t.Fatalf("remote object overwritten: got %q, want %q", got, first)
+	}
+}
+
+func TestReplicaClient_WriteLTXFile_AllowsSnapshotOverwrite(t *testing.T) {
+	rc, uploadConditions := setupMockGCSServer(t)
+	ctx := t.Context()
+
+	first := ltxTestData(t, 1, 5, []byte("snapshot-v1"))
+	second := ltxTestData(t, 1, 5, []byte("snapshot-v2-updated"))
+
+	if _, err := rc.WriteLTXFile(ctx, litestream.SnapshotLevel, 1, 5, bytes.NewReader(first)); err != nil {
+		t.Fatalf("first snapshot WriteLTXFile: %v", err)
+	}
+	if _, err := rc.WriteLTXFile(ctx, litestream.SnapshotLevel, 1, 5, bytes.NewReader(second)); err != nil {
+		t.Fatalf("second snapshot WriteLTXFile: %v", err)
+	}
+
+	if len(*uploadConditions) != 2 || (*uploadConditions)[0] != "" || (*uploadConditions)[1] != "" {
+		t.Fatalf("snapshot ifGenerationMatch query params = %v, want [\"\" \"\"]", *uploadConditions)
+	}
+
+	r, err := rc.OpenLTXFile(ctx, litestream.SnapshotLevel, 1, 5, 0, 0)
+	if err != nil {
+		t.Fatalf("OpenLTXFile: %v", err)
+	}
+	defer r.Close()
+	got, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if !bytes.Equal(got, second) {
+		t.Fatalf("snapshot content = %q, want %q", got, second)
+	}
 }

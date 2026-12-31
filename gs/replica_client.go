@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"os"
 	"path"
@@ -15,6 +16,7 @@ import (
 
 	"cloud.google.com/go/storage"
 	"github.com/superfly/ltx"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/iterator"
 
 	"github.com/benbjohnson/litestream"
@@ -181,7 +183,11 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 
 	writeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	w := c.bkt.Object(key).NewWriter(writeCtx)
+	obj := c.bkt.Object(key)
+	if level != litestream.SnapshotLevel {
+		obj = obj.If(storage.Conditions{DoesNotExist: true})
+	}
+	w := obj.NewWriter(writeCtx)
 
 	// Store timestamp in GCS metadata for accurate timestamp retrieval
 	w.Metadata = map[string]string{
@@ -191,8 +197,14 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 	n, err := io.Copy(w, fullReader)
 	if err != nil {
 		cancel()
+		if isPreconditionFailed(err) {
+			return info, fmt.Errorf("gs: cannot write ltx file %q: %w: %w", key, litestream.ErrLTXExists, err)
+		}
 		return info, err
 	} else if err := w.Close(); err != nil {
+		if isPreconditionFailed(err) {
+			return info, fmt.Errorf("gs: cannot write ltx file %q: %w: %w", key, litestream.ErrLTXExists, err)
+		}
 		return info, err
 	}
 
@@ -332,4 +344,11 @@ func (itr *ltxFileIterator) Item() *ltx.FileInfo {
 
 func isNotExists(err error) bool {
 	return errors.Is(err, storage.ErrObjectNotExist)
+}
+
+func isPreconditionFailed(err error) bool {
+	if apiErr, ok := errors.AsType[*googleapi.Error](err); ok {
+		return apiErr.Code == http.StatusPreconditionFailed
+	}
+	return false
 }

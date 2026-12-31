@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -35,8 +36,15 @@ var (
 	ErrChecksumMismatch = errors.New("invalid replica, checksum mismatch")
 	ErrLTXCorrupted     = errors.New("ltx file corrupted")
 	ErrLTXMissing       = errors.New("ltx file missing")
+	ErrLTXExists        = fmt.Errorf("ltx file already exists: %w", os.ErrExist)
+	ErrLTXConflict      = errors.New("ltx file content conflict")
 	ErrDiskFull         = errors.New("disk full")
 )
+
+// IsLTXExistsError reports whether err indicates an LTX file already exists.
+func IsLTXExistsError(err error) bool {
+	return errors.Is(err, os.ErrExist) || errors.Is(err, ErrLTXExists)
+}
 
 // LTXError provides detailed context for LTX file errors with recovery hints.
 type LTXError struct {
@@ -63,6 +71,9 @@ func (e *LTXError) Unwrap() error { return e.Err }
 // Returns false for transient OS errors (EMFILE, EIO, EACCES) that should be
 // retried with backoff instead.
 func (e *LTXError) IsAutoRecoverable() bool {
+	if errors.Is(e.Err, ErrLTXExists) || errors.Is(e.Err, os.ErrExist) || errors.Is(e.Err, ErrLTXConflict) {
+		return false
+	}
 	if os.IsNotExist(e.Err) || errors.Is(e.Err, ErrLTXMissing) {
 		return true
 	}
