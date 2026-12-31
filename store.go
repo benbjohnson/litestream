@@ -212,6 +212,15 @@ func (s *Store) Open(ctx context.Context) error {
 		return err
 	}
 
+	seenMetaPaths := make(map[string]*DB, len(s.dbs))
+	for _, db := range s.dbs {
+		metaPath := normalizeMetaPath(db.MetaPath())
+		if other, ok := seenMetaPaths[metaPath]; ok {
+			return fmt.Errorf("meta-path collision: databases %q and %q would share meta-path %q, causing replication state corruption", other.Path(), db.Path(), metaPath)
+		}
+		seenMetaPaths[metaPath] = db
+	}
+
 	initGroup, initCtx := errgroup.WithContext(ctx)
 	initGroup.SetLimit(50)
 	for _, db := range s.dbs {
@@ -347,12 +356,17 @@ func (s *Store) RegisterDB(db *DB) error {
 	s.regMu.Lock()
 	defer s.regMu.Unlock()
 
-	// First check: see if database already exists
+	// First check: see if database already exists or collides on meta-path.
+	metaPath := normalizeMetaPath(db.MetaPath())
 	s.mu.Lock()
 	for _, existing := range s.dbs {
 		if existing.Path() == db.Path() {
 			s.mu.Unlock()
 			return nil
+		}
+		if normalizeMetaPath(existing.MetaPath()) == metaPath {
+			s.mu.Unlock()
+			return fmt.Errorf("meta-path collision: databases %q and %q would share meta-path %q, causing replication state corruption", existing.Path(), db.Path(), metaPath)
 		}
 	}
 	s.mu.Unlock()
@@ -387,7 +401,6 @@ func (s *Store) RegisterDB(db *DB) error {
 			return nil
 		}
 	}
-
 	s.dbs = append(s.dbs, db)
 	s.mu.Unlock()
 
@@ -395,6 +408,13 @@ func (s *Store) RegisterDB(db *DB) error {
 	s.startHeartbeatMonitorIfNeeded()
 
 	return nil
+}
+
+func normalizeMetaPath(p string) string {
+	if abs, err := filepath.Abs(p); err == nil {
+		return abs
+	}
+	return filepath.Clean(p)
 }
 
 // UnregisterDB stops monitoring the database at the provided path and closes it.
