@@ -1431,6 +1431,50 @@ func TestReplicaClient_Init_ConcurrentCallers(t *testing.T) {
 			t.Fatalf("TCP accepts=%d, want 2 (1 canceled + 1 waiter retry)", got)
 		}
 	})
+
+	t.Run("WaiterSharesDialTimeout", func(t *testing.T) {
+		addr, accepted := startSilentTCPListener(t)
+
+		c := NewReplicaClient()
+		c.Host = addr
+		c.User = "user"
+		c.DialTimeout = 100 * time.Millisecond
+		t.Cleanup(func() { _ = c.Close() })
+
+		ownerErr := make(chan error, 1)
+		go func() {
+			ownerErr <- c.Init(t.Context())
+		}()
+
+		select {
+		case <-accepted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("first connection never accepted")
+		}
+
+		waitCtx := &signalingContext{Context: t.Context(), entered: make(chan struct{})}
+		waiterErr := make(chan error, 1)
+		go func() {
+			waiterErr <- c.Init(waitCtx)
+		}()
+
+		select {
+		case <-waitCtx.entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("waiter did not attach to pending connect")
+		}
+
+		for name, ch := range map[string]chan error{"owner": ownerErr, "waiter": waiterErr} {
+			select {
+			case err := <-ch:
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("%s Init() err=%v, want context.DeadlineExceeded", name, err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s Init() did not time out promptly", name)
+			}
+		}
+	})
 }
 
 // signalingContext closes entered the first time Done() is called, providing a
@@ -1516,6 +1560,102 @@ func TestReplicaClient_Init_WaiterDoesNotReopenAfterClose(t *testing.T) {
 			c.mu.Unlock()
 			if gotConn != nil || gotPending != nil {
 				t.Fatalf("expected empty cache after Close(), got conn=%v pending=%v", gotConn, gotPending)
+			}
+		})
+	}
+}
+
+// TestReplicaClient_LTXFiles_ContextCancel verifies that LTXFiles honors ctx
+// cancellation before RPCs (preserving a healthy cached connection) and while
+// stalled on SSH_FXP_OPENDIR, SSH_FXP_READDIR, or ReadDirContext's internal
+// SSH_FXP_CLOSE (which uses context.Background() in pkg/sftp).
+func TestReplicaClient_LTXFiles_ContextCancel(t *testing.T) {
+	t.Run("PreCanceledPreservesHealthyConn", func(t *testing.T) {
+		c := NewReplicaClient()
+		c.Path = t.TempDir()
+		startStallingServer(t, c, 0)
+		t.Cleanup(func() { _ = c.Close() })
+
+		if err := c.Init(t.Context()); err != nil {
+			t.Fatalf("Init() err=%v", err)
+		}
+		c.mu.Lock()
+		origConn := c.conn
+		c.mu.Unlock()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		if _, err := c.LTXFiles(ctx, 0, 0, false); !errors.Is(err, context.Canceled) {
+			t.Fatalf("LTXFiles() err=%v, want context.Canceled", err)
+		}
+
+		c.mu.Lock()
+		afterConn := c.conn
+		c.mu.Unlock()
+		if afterConn != origConn {
+			t.Fatal("pre-canceled LTXFiles discarded healthy cached connection")
+		}
+	})
+
+	const (
+		sshFxpClose   byte = 4
+		sshFxpOpenDir byte = 11
+		sshFxpReadDir byte = 12
+	)
+	for _, tt := range []struct {
+		name  string
+		stall byte
+	}{
+		{name: "StalledOpenDir", stall: sshFxpOpenDir},
+		{name: "StalledReadDir", stall: sshFxpReadDir},
+		{name: "StalledCloseDir", stall: sshFxpClose},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := NewReplicaClient()
+			c.Path = t.TempDir()
+			// Create the level directory so OPENDIR succeeds for StalledReadDir and StalledCloseDir.
+			if err := os.MkdirAll(litestream.LTXLevelDir(c.Path, 0), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			stalled := startStallingServer(t, c, tt.stall)
+			t.Cleanup(func() { _ = c.Close() })
+
+			if err := c.Init(t.Context()); err != nil {
+				t.Fatalf("Init() err=%v", err)
+			}
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			errc := make(chan error, 1)
+			go func() {
+				_, err := c.LTXFiles(ctx, 0, 0, false)
+				errc <- err
+			}()
+
+			select {
+			case <-stalled:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("server did not observe stall packet %d", tt.stall)
+			}
+
+			cancel()
+
+			select {
+			case err := <-errc:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("LTXFiles() err=%v, want context.Canceled", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("LTXFiles() hung after ctx cancellation")
+			}
+
+			c.mu.Lock()
+			gotConn := c.conn
+			c.mu.Unlock()
+			if gotConn != nil {
+				t.Fatal("expected stalled connection to be discarded after ctx cancellation")
 			}
 		})
 	}

@@ -240,30 +240,18 @@ func (c *ReplicaClient) finishConnect(ctx, dialCtx context.Context, p *pendingCo
 		}
 		closed := p.closed
 		c.mu.Unlock()
-		p.err = err
+		if closed {
+			p.err = fmt.Errorf("sftp: client closed: %w", net.ErrClosed)
+		} else {
+			p.err = err
+		}
 		p.ownerCanceled = !closed && err != nil && ctx.Err() != nil
 		close(p.done)
 	}()
 
 	sshConfig, err := buildSSHConfig(cfg)
 	if err != nil {
-		c.mu.Lock()
-		closed := p.closed
-		c.mu.Unlock()
-		if closed && ctx.Err() == nil {
-			return nil, fmt.Errorf("sftp: client closed: %w", net.ErrClosed)
-		}
 		return nil, err
-	}
-
-	c.mu.Lock()
-	closed := p.closed
-	c.mu.Unlock()
-	if closed {
-		if ctx.Err() == nil {
-			return nil, fmt.Errorf("sftp: client closed: %w", net.ErrClosed)
-		}
-		return nil, ctx.Err()
 	}
 
 	newConn, err := dialConn(dialCtx, cfg.addr, sshConfig, cfg.concurrentWrites)
@@ -278,7 +266,7 @@ func (c *ReplicaClient) finishConnect(ctx, dialCtx context.Context, p *pendingCo
 	}
 
 	c.mu.Lock()
-	if p.closed || c.pending != p {
+	if p.closed {
 		c.mu.Unlock()
 		_ = newConn.close()
 		if ctx.Err() == nil {
@@ -335,6 +323,9 @@ func dialConn(ctx context.Context, addr string, config *ssh.ClientConfig, concur
 	var dialer net.Dialer
 	rawConn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("sftp: dial: %w", ctxErr)
+		}
 		return nil, err
 	}
 
@@ -463,8 +454,21 @@ func (c *ReplicaClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, 
 	}
 	defer func() { c.discardConnIfLost(conn, err) }()
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	dir := litestream.LTXLevelDir(c.Path, level)
-	fis, err := conn.sftp.ReadDir(dir)
+	stopCancel := context.AfterFunc(ctx, func() {
+		c.discardConn(conn)
+	})
+	fis, err := conn.sftp.ReadDirContext(ctx, dir)
+	if !stopCancel() {
+		c.discardConn(conn)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if os.IsNotExist(err) {
 		return ltx.NewFileInfoSliceIterator(nil), nil
 	} else if err != nil {
