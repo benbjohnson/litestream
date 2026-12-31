@@ -398,34 +398,46 @@ func (s *Store) RegisterDB(db *DB) error {
 }
 
 // UnregisterDB stops monitoring the database at the provided path and closes it.
+// The database is only removed from the store after it closes successfully:
+// if the final sync fails, it stays registered and replicating so a retried
+// unregister re-attempts the sync instead of reporting already_unregistered
+// while the last writes are missing from the replica.
 func (s *Store) UnregisterDB(ctx context.Context, path string) error {
 	if path == "" {
 		return fmt.Errorf("db path required")
 	}
 
-	s.mu.Lock()
+	// Serialize with RegisterDB so a concurrent registration cannot observe
+	// the database as registered and then have it removed underneath it.
+	s.regMu.Lock()
+	defer s.regMu.Unlock()
 
-	idx := -1
+	s.mu.Lock()
 	var db *DB
-	for i, existing := range s.dbs {
+	for _, existing := range s.dbs {
 		if existing.Path() == path {
-			idx = i
 			db = existing
 			break
 		}
 	}
+	s.mu.Unlock()
 
 	if db == nil {
-		s.mu.Unlock()
 		return nil
 	}
 
-	s.dbs = slices.Delete(s.dbs, idx, idx+1)
-	s.mu.Unlock()
-
-	if err := db.Close(ctx); err != nil {
+	if err := db.close(ctx, true); err != nil {
 		return fmt.Errorf("close db: %w", err)
 	}
+
+	s.mu.Lock()
+	for i, existing := range s.dbs {
+		if existing == db {
+			s.dbs = slices.Delete(s.dbs, i, i+1)
+			break
+		}
+	}
+	s.mu.Unlock()
 
 	return nil
 }
@@ -455,7 +467,10 @@ func (s *Store) EnableDB(ctx context.Context, path string) error {
 	return nil
 }
 
-// DisableDB stops replication for a database.
+// DisableDB stops replication for a database. If the final sync fails, the
+// database stays open and replicating so a retried DisableDB re-attempts the
+// sync instead of reporting already disabled while the last writes are
+// missing from the replica.
 func (s *Store) DisableDB(ctx context.Context, path string) error {
 	db := s.FindDB(path)
 	if db == nil {
@@ -466,7 +481,7 @@ func (s *Store) DisableDB(ctx context.Context, path string) error {
 		return fmt.Errorf("database already disabled: %s", path)
 	}
 
-	if err := db.Close(ctx); err != nil {
+	if err := db.close(ctx, true); err != nil {
 		return fmt.Errorf("close database: %w", err)
 	}
 

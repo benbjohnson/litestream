@@ -72,6 +72,7 @@ const (
 // PASSIVE (non-blocking) or TRUNCATE (emergency only) modes.
 type DB struct {
 	mu                  sync.RWMutex
+	closeMu             sync.Mutex // serializes Close so a failed final sync restarts monitors once
 	execSem             *semaphore.Weighted
 	snapshotGate        *semaphore.Weighted
 	snapshotGateWaiters atomic.Int64  // diagnostic instrumentation: goroutines queued on snapshotGate
@@ -1229,8 +1230,22 @@ func (db *DB) Open() (err error) {
 
 // Close flushes outstanding WAL writes to replicas, releases the read lock,
 // and closes the database. If Done is set, closing it interrupts the shutdown
-// sync retry loop and cancels any in-flight sync attempt.
-func (db *DB) Close(ctx context.Context) (err error) {
+// sync retry loop and cancels any in-flight sync attempt. Close always tears
+// the database down, even if the final sync fails.
+func (db *DB) Close(ctx context.Context) error {
+	return db.close(ctx, false)
+}
+
+// close is Close with an option to stay open on final sync failure. When
+// retryable is true (stop/unregister) and the final sync fails, the database
+// is left open and replicating so a retried stop/unregister re-attempts the
+// final sync instead of reporting success while the last writes are missing
+// from the replica. Teardown still proceeds past a failed final sync when
+// shutdown was interrupted via Done, since no retry is coming then.
+func (db *DB) close(ctx context.Context, retryable bool) (err error) {
+	db.closeMu.Lock()
+	defer db.closeMu.Unlock()
+
 	db.cancel()
 	db.wg.Wait()
 
@@ -1266,23 +1281,39 @@ func (db *DB) Close(ctx context.Context) (err error) {
 	// Perform a final db sync, if initialized. Skip reporting os.ErrNotExist
 	// when the database file itself was already removed on disk (e.g., when
 	// DirectoryMonitor unregisters a deleted database).
+	var syncErr error
 	if db.db != nil {
 		if e := db.syncDBForShutdownWithRetry(ctx, dbShutdownSyncer{db: db}); e != nil {
 			if !errors.Is(e, os.ErrNotExist) {
-				err = e
+				syncErr = e
 			} else if _, statErr := os.Stat(db.path); !errors.Is(statErr, os.ErrNotExist) {
-				err = e
+				syncErr = e
 			}
 		}
 	}
 
-	// Ensure replicas perform a final sync and stop replicating.
-	if db.Replica != nil {
-		if db.db != nil {
-			if e := db.syncReplicaWithRetry(db.withShutdownLocks(ctx)); e != nil && err == nil {
-				err = e
-			}
+	// Ensure replicas perform a final sync before stopping replication.
+	if db.Replica != nil && db.db != nil {
+		if e := db.syncReplicaWithRetry(db.withShutdownLocks(ctx)); e != nil && syncErr == nil {
+			syncErr = e
 		}
+	}
+
+	if syncErr != nil && retryable && !db.shutdownInterrupted(syncErr) {
+		// Fail before teardown: the last writes are not in the replica, so
+		// leave the database open and replicating (read lock still held, WAL
+		// continuity intact) and let a retry run the final sync again.
+		db.restartMonitors()
+		if err != nil {
+			return errors.Join(err, syncErr)
+		}
+		return syncErr
+	}
+	if syncErr != nil {
+		err = syncErr
+	}
+
+	if db.Replica != nil {
 		if e := db.Replica.Stop(true); e != nil && err == nil {
 			err = e
 		}
@@ -1327,6 +1358,41 @@ func (db *DB) Close(ctx context.Context) (err error) {
 	db.deleteMetrics()
 
 	return err
+}
+
+// shutdownInterrupted reports whether a failed final sync was cut short by
+// the Done signal, meaning the process is going away and no retry will come.
+func (db *DB) shutdownInterrupted(syncErr error) bool {
+	if errors.Is(syncErr, ErrShutdownInterrupted) {
+		return true
+	}
+	if db.Done != nil {
+		select {
+		case <-db.Done:
+			return true
+		default:
+		}
+	}
+	return false
+}
+
+// restartMonitors undoes the monitor shutdown at the start of Close after a
+// failed final sync, so the database keeps replicating until a retry.
+func (db *DB) restartMonitors() {
+	db.mu.Lock()
+	db.ctx, db.cancel = context.WithCancel(context.Background())
+	ctx := db.ctx
+	replicaInitialized := db.replicaInitialized
+	db.mu.Unlock()
+
+	if db.MonitorInterval > 0 {
+		db.wg.Go(db.monitor)
+	}
+	if db.Replica != nil && replicaInitialized {
+		if err := db.Replica.Start(ctx); err != nil {
+			db.Logger.Error("restart replica monitor after failed close", "error", err)
+		}
+	}
 }
 
 type shutdownSyncer interface {
@@ -1524,7 +1590,10 @@ func (db *DB) syncReplicaWithRetry(ctx context.Context) error {
 	interval := db.ShutdownSyncInterval
 
 	if timeout == 0 {
-		return db.Replica.Sync(ctx)
+		if err := db.Replica.Sync(ctx); err != nil && !errors.Is(err, errReplicaWaitForData) {
+			return err
+		}
+		return nil
 	}
 
 	if interval == 0 {
@@ -1555,7 +1624,10 @@ func (db *DB) syncReplicaWithRetry(ctx context.Context) error {
 
 		attempt++
 
-		if err := db.Replica.Sync(syncCtx); err == nil {
+		if err := db.Replica.Sync(syncCtx); err == nil || errors.Is(err, errReplicaWaitForData) {
+			// errReplicaWaitForData means the database has no position yet:
+			// there is nothing to upload, so the final sync is complete.
+			// (A failed WAL-to-LTX sync is reported separately by Close.)
 			if attempt > 1 {
 				db.Logger.Info("shutdown sync succeeded after retry",
 					"attempts", attempt,
