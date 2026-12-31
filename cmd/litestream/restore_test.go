@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"flag"
 	"fmt"
@@ -14,7 +15,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -23,6 +26,7 @@ import (
 
 	litestream "github.com/benbjohnson/litestream"
 	"github.com/benbjohnson/litestream/file"
+	"github.com/benbjohnson/litestream/internal"
 	"github.com/benbjohnson/litestream/internal/testingutil"
 )
 
@@ -1431,4 +1435,479 @@ func createRestoreExecFixture(t *testing.T) (replicaURL, workDir string) {
 	}
 
 	return testingutil.FileURL(replicaDir), t.TempDir()
+}
+
+type mockS3Object struct {
+	data         []byte
+	lastModified time.Time
+	metadata     map[string]string
+}
+
+type countingS3Server struct {
+	server    *httptest.Server
+	bucket    string
+	prefix    string
+	objects   map[string]mockS3Object
+	listCount atomic.Int64
+	getCount  atomic.Int64
+	headCount atomic.Int64
+	failList  func(prefix string) int // optional HTTP status code to return on LIST
+}
+
+func newCountingS3Server(t testing.TB, bucket, prefix string, objects map[string]mockS3Object) *countingS3Server {
+	t.Helper()
+	s := &countingS3Server{
+		bucket:  bucket,
+		prefix:  prefix,
+		objects: objects,
+	}
+
+	type s3Content struct {
+		Key          string `xml:"Key"`
+		LastModified string `xml:"LastModified"`
+		ETag         string `xml:"ETag"`
+		Size         int    `xml:"Size"`
+	}
+	type s3CommonPrefix struct {
+		Prefix string `xml:"Prefix"`
+	}
+	type listBucketResult struct {
+		XMLName        xml.Name         `xml:"http://s3.amazonaws.com/doc/2006-03-01/ ListBucketResult"`
+		Name           string           `xml:"Name"`
+		Prefix         string           `xml:"Prefix"`
+		KeyCount       int              `xml:"KeyCount"`
+		MaxKeys        int              `xml:"MaxKeys"`
+		IsTruncated    bool             `xml:"IsTruncated"`
+		Contents       []s3Content      `xml:"Contents"`
+		CommonPrefixes []s3CommonPrefix `xml:"CommonPrefixes"`
+	}
+
+	s.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if r.Method == http.MethodGet && q.Get("list-type") == "2" {
+			s.listCount.Add(1)
+			listPrefix := q.Get("prefix")
+			if s.failList != nil {
+				if code := s.failList(listPrefix); code != 0 {
+					w.WriteHeader(code)
+					_, _ = fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>`)
+					return
+				}
+			}
+			delim := q.Get("delimiter")
+			var keys []string
+			for k := range s.objects {
+				if strings.HasPrefix(k, listPrefix) {
+					keys = append(keys, k)
+				}
+			}
+			sort.Strings(keys)
+
+			res := listBucketResult{
+				Name:    s.bucket,
+				Prefix:  listPrefix,
+				MaxKeys: 1000,
+			}
+			seenPrefixes := make(map[string]struct{})
+			for _, k := range keys {
+				rest := strings.TrimPrefix(k, listPrefix)
+				if delim != "" {
+					if idx := strings.Index(rest, delim); idx >= 0 {
+						cp := listPrefix + rest[:idx+len(delim)]
+						if _, ok := seenPrefixes[cp]; !ok {
+							seenPrefixes[cp] = struct{}{}
+							res.CommonPrefixes = append(res.CommonPrefixes, s3CommonPrefix{Prefix: cp})
+						}
+						continue
+					}
+				}
+				obj := s.objects[k]
+				res.Contents = append(res.Contents, s3Content{
+					Key:          k,
+					LastModified: obj.lastModified.UTC().Format(time.RFC3339),
+					ETag:         `"etag"`,
+					Size:         len(obj.data),
+				})
+			}
+			res.KeyCount = len(res.Contents) + len(res.CommonPrefixes)
+			w.Header().Set("Content-Type", "application/xml")
+			_ = xml.NewEncoder(w).Encode(res)
+			return
+		}
+
+		// Key path in path-style URL: /<bucket>/<key>
+		key := strings.TrimPrefix(r.URL.Path, "/"+s.bucket+"/")
+		obj, ok := s.objects[key]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchKey</Code><Message>Not Found</Message></Error>`)
+			return
+		}
+
+		for mk, mv := range obj.metadata {
+			w.Header().Set("x-amz-meta-"+mk, mv)
+		}
+		w.Header().Set("Last-Modified", obj.lastModified.UTC().Format(http.TimeFormat))
+		w.Header().Set("Content-Length", fmt.Sprint(len(obj.data)))
+		w.Header().Set("ETag", `"etag"`)
+
+		switch r.Method {
+		case http.MethodHead:
+			s.headCount.Add(1)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			s.getCount.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(obj.data)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	t.Cleanup(s.server.Close)
+	return s
+}
+
+func (s *countingS3Server) replicaURL() string {
+	return fmt.Sprintf("s3://%s/%s?endpoint=%s&forcePathStyle=true&region=us-east-1", s.bucket, s.prefix, s.server.URL)
+}
+
+func (s *countingS3Server) resetCounts() {
+	s.listCount.Store(0)
+	s.getCount.Store(0)
+	s.headCount.Store(0)
+}
+
+func buildSingleSnapshotS3Objects(t testing.TB, prefix string, snapTime time.Time) map[string]mockS3Object {
+	t.Helper()
+	ctx := context.Background()
+	replicaDir := t.TempDir()
+	db, sqldb := testingutil.MustOpenDBs(t)
+	defer testingutil.MustCloseDBs(t, db, sqldb)
+
+	if _, err := sqldb.ExecContext(ctx, `CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqldb.ExecContext(ctx, `INSERT INTO items VALUES (1, 'hello')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	client := file.NewReplicaClient(replicaDir)
+	r := litestream.NewReplicaWithClient(db, client)
+	if _, err := db.Snapshot(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Read the snapshot LTX file from L9.
+	snapDir := filepath.Join(replicaDir, "ltx", "9")
+	entries, err := os.ReadDir(snapDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) == 0 {
+		t.Fatal("expected snapshot file in L9")
+	}
+	snapName := entries[len(entries)-1].Name()
+	snapData, err := os.ReadFile(filepath.Join(snapDir, snapName))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	key := internal.LTXObjectKey(prefix+"/", litestream.SnapshotLevel, snapName)
+	return map[string]mockS3Object{
+		key: {
+			data:         snapData,
+			lastModified: snapTime,
+			metadata: map[string]string{
+				"litestream-timestamp": snapTime.UTC().Format(time.RFC3339Nano),
+			},
+		},
+	}
+}
+
+func TestRestoreCommand_URLListRequestCounts(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "test")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
+	t.Setenv("AWS_REGION", "us-east-1")
+
+	snapTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	objects := buildSingleSnapshotS3Objects(t, "db", snapTime)
+	srv := newCountingS3Server(t, "test-bucket", "db", objects)
+	replicaURL := srv.replicaURL()
+
+	t.Run("Latest", func(t *testing.T) {
+		srv.resetCounts()
+		out := filepath.Join(t.TempDir(), "restored.db")
+		if err := (&RestoreCommand{}).Run(context.Background(), []string{"-o", out, replicaURL}); err != nil {
+			t.Fatalf("latest restore failed: %v", err)
+		}
+		if got := srv.listCount.Load(); got != 11 {
+			t.Fatalf("latest URL restore LIST count = %d, want 11", got)
+		}
+		if got := srv.getCount.Load(); got != 1 {
+			t.Fatalf("latest URL restore GET count = %d, want 1", got)
+		}
+	})
+
+	t.Run("ExplicitTXID", func(t *testing.T) {
+		// Determine snapshot MaxTXID from the object key.
+		var maxTXID ltx.TXID
+		for k := range objects {
+			_, maxTXID, _ = ltx.ParseFilename(filepath.Base(k))
+		}
+		srv.resetCounts()
+		out := filepath.Join(t.TempDir(), "restored.db")
+		if err := (&RestoreCommand{}).Run(context.Background(), []string{"-txid", maxTXID.String(), "-o", out, replicaURL}); err != nil {
+			t.Fatalf("explicit TXID restore failed: %v", err)
+		}
+		if got := srv.listCount.Load(); got != 1 {
+			t.Fatalf("explicit TXID URL restore LIST count = %d, want 1", got)
+		}
+		if got := srv.getCount.Load(); got != 1 {
+			t.Fatalf("explicit TXID URL restore GET count = %d, want 1", got)
+		}
+	})
+
+	t.Run("Timestamp", func(t *testing.T) {
+		// Clone objects and add a second snapshot at snapTime+2h so snapTime+1h is strictly inside [createdAt, updatedAt].
+		tsObjects := make(map[string]mockS3Object, len(objects)+1)
+		var baseObj mockS3Object
+		var baseMax ltx.TXID
+		for k, v := range objects {
+			tsObjects[k] = v
+			baseObj = v
+			_, baseMax, _ = ltx.ParseFilename(filepath.Base(k))
+		}
+		// Add a newer snapshot file at MaxTXID = baseMax + 1 with timestamp snapTime+2h.
+		laterTime := snapTime.Add(2 * time.Hour)
+		laterKey := internal.LTXObjectKey("db/", litestream.SnapshotLevel, ltx.FormatFilename(1, baseMax+1))
+		tsObjects[laterKey] = mockS3Object{
+			data:         baseObj.data,
+			lastModified: laterTime,
+			metadata: map[string]string{
+				"litestream-timestamp": laterTime.UTC().Format(time.RFC3339Nano),
+			},
+		}
+		tsSrv := newCountingS3Server(t, "test-bucket", "db", tsObjects)
+		out := filepath.Join(t.TempDir(), "restored.db")
+		targetTS := snapTime.Add(time.Hour).Format(time.RFC3339)
+		if err := (&RestoreCommand{}).Run(context.Background(), []string{"-timestamp", targetTS, "-o", out, tsSrv.replicaURL()}); err != nil {
+			t.Fatalf("timestamp restore failed: %v", err)
+		}
+		if got := tsSrv.listCount.Load(); got != 22 {
+			t.Fatalf("timestamp URL restore LIST count = %d, want 22", got)
+		}
+		if got := tsSrv.getCount.Load(); got != 1 {
+			t.Fatalf("timestamp URL restore GET count = %d, want 1", got)
+		}
+	})
+
+	t.Run("DryRunLatest", func(t *testing.T) {
+		srv.resetCounts()
+		out := filepath.Join(t.TempDir(), "restored.db")
+		_ = captureLTXCommandStdout(t, func() {
+			if err := (&RestoreCommand{}).Run(context.Background(), []string{"-dry-run", "-o", out, replicaURL}); err != nil {
+				t.Fatalf("dry-run latest failed: %v", err)
+			}
+		})
+		if got := srv.listCount.Load(); got != 11 {
+			t.Fatalf("dry-run latest URL restore LIST count = %d, want 11", got)
+		}
+	})
+
+	t.Run("DryRunExplicitTXID", func(t *testing.T) {
+		var maxTXID ltx.TXID
+		for k := range objects {
+			_, maxTXID, _ = ltx.ParseFilename(filepath.Base(k))
+		}
+		srv.resetCounts()
+		out := filepath.Join(t.TempDir(), "restored.db")
+		_ = captureLTXCommandStdout(t, func() {
+			if err := (&RestoreCommand{}).Run(context.Background(), []string{"-dry-run", "-txid", maxTXID.String(), "-o", out, replicaURL}); err != nil {
+				t.Fatalf("dry-run txid failed: %v", err)
+			}
+		})
+		if got := srv.listCount.Load(); got != 1 {
+			t.Fatalf("dry-run explicit TXID URL restore LIST count = %d, want 1", got)
+		}
+	})
+
+	t.Run("ForcePreservesLocalFilesOnStorageError", func(t *testing.T) {
+		failSrv := newCountingS3Server(t, "test-bucket", "db", objects)
+		failSrv.failList = func(prefix string) int { return http.StatusForbidden }
+
+		dir := t.TempDir()
+		out := filepath.Join(dir, "existing.db")
+		wal := out + "-wal"
+		shm := out + "-shm"
+		origDB := []byte("original-db-content")
+		origWAL := []byte("original-wal-content")
+		origSHM := []byte("original-shm-content")
+		if err := os.WriteFile(out, origDB, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(wal, origWAL, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(shm, origSHM, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		err := (&RestoreCommand{}).Run(context.Background(), []string{"-force", "-o", out, failSrv.replicaURL()})
+		if err == nil {
+			t.Fatal("expected storage error, got nil")
+		}
+
+		// Local database and sidecars MUST remain intact.
+		if got, err := os.ReadFile(out); err != nil || !bytes.Equal(got, origDB) {
+			t.Fatalf("existing db altered on storage error: err=%v, data=%q", err, got)
+		}
+		if got, err := os.ReadFile(wal); err != nil || !bytes.Equal(got, origWAL) {
+			t.Fatalf("existing wal altered on storage error: err=%v, data=%q", err, got)
+		}
+		if got, err := os.ReadFile(shm); err != nil || !bytes.Equal(got, origSHM) {
+			t.Fatalf("existing shm altered on storage error: err=%v, data=%q", err, got)
+		}
+	})
+
+	t.Run("ForceOverwriteUsesSinglePass", func(t *testing.T) {
+		srv.resetCounts()
+		dir := t.TempDir()
+		out := filepath.Join(dir, "existing.db")
+		wal := out + "-wal"
+		if err := os.WriteFile(out, []byte("old-db"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(wal, []byte("old-wal"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := (&RestoreCommand{}).Run(context.Background(), []string{"-force", "-o", out, replicaURL}); err != nil {
+			t.Fatalf("force restore failed: %v", err)
+		}
+		if got := srv.listCount.Load(); got != 12 {
+			t.Fatalf("force URL restore LIST count = %d, want 12", got)
+		}
+		if _, err := os.Stat(wal); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected sidecar -wal removed after force restore, stat err=%v", err)
+		}
+	})
+
+	t.Run("FollowResumeFailsOnL0StorageErrorWhenNoSnapshots", func(t *testing.T) {
+		failSrv := newCountingS3Server(t, "test-bucket", "db", map[string]mockS3Object{})
+		failSrv.failList = func(prefix string) int {
+			if strings.Contains(prefix, "/0000/") {
+				return http.StatusForbidden
+			}
+			return 0
+		}
+
+		dir := t.TempDir()
+		out := filepath.Join(dir, "follower.db")
+		origDB := make([]byte, 64)
+		copy(origDB, "SQLite format 3\x00")
+		origDB[18] = 0x02 // WAL journal mode bytes; must remain untouched on error.
+		origDB[19] = 0x02
+		if err := os.WriteFile(out, origDB, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := litestream.WriteTXIDFile(out, 1); err != nil {
+			t.Fatal(err)
+		}
+
+		marker := filepath.Join(dir, "exec-ran")
+		execCmd := fmt.Sprintf("touch %s", marker)
+		err := (&RestoreCommand{}).Run(context.Background(), []string{"-exec", execCmd, "-o", out, failSrv.replicaURL()})
+		if err == nil || !strings.Contains(err.Error(), "AccessDenied") {
+			t.Fatalf("expected AccessDenied error on follow resume, got %v", err)
+		}
+		if got, readErr := os.ReadFile(out); readErr != nil || !bytes.Equal(got, origDB) {
+			t.Fatalf("follower db modified on L0 storage error: err=%v, bytes[18:20]=%x", readErr, got[18:20])
+		}
+		if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("exec child should not have started on L0 storage error, marker stat=%v", statErr)
+		}
+	})
+}
+
+func BenchmarkRestoreCommand_URLRestore(b *testing.B) {
+	b.Setenv("AWS_ACCESS_KEY_ID", "test")
+	b.Setenv("AWS_SECRET_ACCESS_KEY", "test")
+	b.Setenv("AWS_REGION", "us-east-1")
+
+	snapTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	objects := buildSingleSnapshotS3Objects(b, "db", snapTime)
+	var baseObj mockS3Object
+	var baseMax ltx.TXID
+	for k, v := range objects {
+		baseObj = v
+		_, baseMax, _ = ltx.ParseFilename(filepath.Base(k))
+	}
+
+	b.Run("Latest", func(b *testing.B) {
+		srv := newCountingS3Server(b, "test-bucket", "db", objects)
+		replicaURL := srv.replicaURL()
+		b.ResetTimer()
+		var totalLists int64
+		for range b.N {
+			srv.resetCounts()
+			out := filepath.Join(b.TempDir(), "restored.db")
+			if err := (&RestoreCommand{}).Run(context.Background(), []string{"-o", out, replicaURL}); err != nil {
+				b.Fatal(err)
+			}
+			totalLists += srv.listCount.Load()
+		}
+		b.ReportMetric(float64(totalLists)/float64(b.N), "lists/op")
+	})
+
+	b.Run("ExplicitTXID", func(b *testing.B) {
+		srv := newCountingS3Server(b, "test-bucket", "db", objects)
+		replicaURL := srv.replicaURL()
+		txidStr := baseMax.String()
+		b.ResetTimer()
+		var totalLists int64
+		for range b.N {
+			srv.resetCounts()
+			out := filepath.Join(b.TempDir(), "restored.db")
+			if err := (&RestoreCommand{}).Run(context.Background(), []string{"-txid", txidStr, "-o", out, replicaURL}); err != nil {
+				b.Fatal(err)
+			}
+			totalLists += srv.listCount.Load()
+		}
+		b.ReportMetric(float64(totalLists)/float64(b.N), "lists/op")
+	})
+
+	b.Run("Timestamp", func(b *testing.B) {
+		tsObjects := make(map[string]mockS3Object, len(objects)+1)
+		for k, v := range objects {
+			tsObjects[k] = v
+		}
+		laterTime := snapTime.Add(2 * time.Hour)
+		laterKey := internal.LTXObjectKey("db/", litestream.SnapshotLevel, ltx.FormatFilename(1, baseMax+1))
+		tsObjects[laterKey] = mockS3Object{
+			data:         baseObj.data,
+			lastModified: laterTime,
+			metadata: map[string]string{
+				"litestream-timestamp": laterTime.UTC().Format(time.RFC3339Nano),
+			},
+		}
+		srv := newCountingS3Server(b, "test-bucket", "db", tsObjects)
+		replicaURL := srv.replicaURL()
+		targetTS := snapTime.Add(time.Hour).Format(time.RFC3339)
+		b.ResetTimer()
+		var totalLists int64
+		for range b.N {
+			srv.resetCounts()
+			out := filepath.Join(b.TempDir(), "restored.db")
+			if err := (&RestoreCommand{}).Run(context.Background(), []string{"-timestamp", targetTS, "-o", out, replicaURL}); err != nil {
+				b.Fatal(err)
+			}
+			totalLists += srv.listCount.Load()
+		}
+		b.ReportMetric(float64(totalLists)/float64(b.N), "lists/op")
+	})
 }

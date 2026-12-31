@@ -1027,8 +1027,8 @@ func (r *Replica) restore(ctx context.Context, opt RestoreOptions, restoredTXID 
 				}
 
 				// A follow file legitimately runs ahead of the latest snapshot, so bound the check by the newest TXID across all levels.
-				var maxTXID ltx.TXID
-				for level := 0; level <= SnapshotLevel; level++ {
+				maxTXID := latestSnapshot.MaxTXID
+				for level := 0; level < SnapshotLevel; level++ {
 					info, infoErr := r.MaxLTXFileInfo(ctx, level)
 					if infoErr != nil {
 						return fmt.Errorf("cannot validate saved TXID for crash recovery: %w", infoErr)
@@ -1040,6 +1040,8 @@ func (r *Replica) restore(ctx context.Context, opt RestoreOptions, restoredTXID 
 				if txid > maxTXID {
 					return fmt.Errorf("cannot resume follow mode: saved TXID %s is ahead of the replica's latest TXID %s; delete %s and %s-txid to re-restore", txid, maxTXID, opt.OutputPath, opt.OutputPath)
 				}
+			} else if _, infoErr := r.MaxLTXFileInfo(ctx, 0); infoErr != nil {
+				return fmt.Errorf("cannot validate saved TXID for crash recovery: %w", infoErr)
 			}
 
 			r.Logger().Info("resuming follow mode from crash recovery", "txid", txid, "output", opt.OutputPath)
@@ -2136,15 +2138,15 @@ func (r *Replica) shouldUseV3Restore(ctx context.Context, client ReplicaClientV3
 		return false, fmt.Errorf("get v0.3.x time bounds: %w", err)
 	}
 
+	// If no v0.3.x backups exist, use LTX without scanning all LTX levels.
+	if v3UpdatedAt.IsZero() {
+		return false, nil
+	}
+
 	// Get LTX time bounds.
 	_, ltxUpdatedAt, err := r.TimeBounds(ctx)
 	if err != nil {
 		return false, fmt.Errorf("get LTX time bounds: %w", err)
-	}
-
-	// If no v0.3.x backups exist, use LTX.
-	if v3UpdatedAt.IsZero() {
-		return false, nil
 	}
 
 	// If no LTX backups exist, use v0.3.x.
