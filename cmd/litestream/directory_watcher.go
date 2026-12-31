@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +24,7 @@ type DirectoryMonitor struct {
 	store     *litestream.Store
 	config    *DBConfig
 	dirPath   string
+	dirInfo   os.FileInfo
 	pattern   string
 	recursive bool
 
@@ -56,8 +58,10 @@ func NewDirectoryMonitor(ctx context.Context, store *litestream.Store, dbc *DBCo
 	if err != nil {
 		return nil, err
 	}
+	dirPath = filepath.Clean(dirPath)
 
-	if _, err := os.Stat(dirPath); err != nil {
+	dirInfo, err := os.Stat(dirPath)
+	if err != nil {
 		return nil, err
 	}
 
@@ -71,6 +75,7 @@ func NewDirectoryMonitor(ctx context.Context, store *litestream.Store, dbc *DBCo
 		store:         store,
 		config:        dbc,
 		dirPath:       dirPath,
+		dirInfo:       dirInfo,
 		pattern:       dbc.Pattern,
 		recursive:     dbc.Recursive,
 		watcher:       watcher,
@@ -174,27 +179,47 @@ func (dm *DirectoryMonitor) addDirectoryWatch(path string) error {
 	return nil
 }
 
-func (dm *DirectoryMonitor) removeDirectoryWatch(path string) {
+func (dm *DirectoryMonitor) removeDirectoryWatch(path string) bool {
 	abspath := filepath.Clean(path)
 
 	dm.mu.Lock()
 	defer dm.mu.Unlock()
 
-	if _, ok := dm.watchedDirs[abspath]; !ok {
-		return
+	removed := false
+	for watched := range dm.watchedDirs {
+		if !hasPathPrefix(watched, abspath) {
+			continue
+		}
+		removed = true
+		delete(dm.watchedDirs, watched)
+		if dm.watcher != nil {
+			if err := dm.watcher.Remove(watched); err != nil {
+				dm.logger.Debug("remove directory watch", "path", watched, "error", err)
+			}
+		}
 	}
-	delete(dm.watchedDirs, abspath)
+	return removed
+}
 
-	if err := dm.watcher.Remove(abspath); err != nil {
-		dm.logger.Debug("remove directory watch", "path", abspath, "error", err)
+func (dm *DirectoryMonitor) isSameRootDir(info os.FileInfo, statErr error) bool {
+	if dm.dirInfo == nil || statErr != nil || !info.IsDir() || !os.SameFile(dm.dirInfo, info) {
+		return false
 	}
+	if dm.watcher != nil {
+		return slices.Contains(dm.watcher.WatchList(), dm.dirPath)
+	}
+	return true
 }
 
 // handleEvent processes a single fsnotify event. Returns true if pending events
 // were queued and the debounce timer should be reset.
 func (dm *DirectoryMonitor) handleEvent(event fsnotify.Event) bool {
+	if event.Name == "" || dm.dirPath == "" {
+		return false
+	}
+
 	path := filepath.Clean(event.Name)
-	if path == "" {
+	if !hasPathPrefix(path, dm.dirPath) {
 		return false
 	}
 
@@ -205,30 +230,45 @@ func (dm *DirectoryMonitor) handleEvent(event fsnotify.Event) bool {
 	info, statErr := os.Stat(path)
 	isDir := statErr == nil && info.IsDir()
 
-	// Early pattern check for create/write only. Rename must pass through
-	// to removal handling below, since the old path may be a tracked DB.
-	if !isDir && event.Op&(fsnotify.Create|fsnotify.Write) != 0 {
+	// Early pattern check for create/write only. Rename/remove must pass through
+	// to removal handling below, since the old path may be a tracked DB or dir.
+	if !isDir && event.Op&(fsnotify.Create|fsnotify.Write) != 0 && event.Op&(fsnotify.Remove|fsnotify.Rename) == 0 {
 		if !dm.matchesPattern(path) {
 			return false
 		}
 	}
 
-	dm.mu.Lock()
-	_, wasWatchedDir := dm.watchedDirs[path]
-	dm.mu.Unlock()
+	if event.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
+		// Ignore stale Linux inotify events whose evicted watch descriptor resolved
+		// to the unchanged monitor root (e.g. a bare filename matching /data).
+		if path == dm.dirPath && dm.isSameRootDir(info, statErr) {
+			return false
+		}
+		removedWatch := dm.removeDirectoryWatch(path)
+		if removedWatch || isDir {
+			dm.removeDatabasesUnder(path)
+			for pending := range dm.pendingEvents {
+				if hasPathPrefix(pending, path) {
+					delete(dm.pendingEvents, pending)
+				}
+			}
+			if !(isDir && event.Op&fsnotify.Create != 0) {
+				return false
+			}
+		} else if event.Op&fsnotify.Create == 0 {
+			delete(dm.pendingEvents, path)
+			dm.removeDatabase(path)
+			return false
+		}
+	}
 
-	if isDir && event.Op&(fsnotify.Create|fsnotify.Rename) != 0 {
+	if isDir && event.Op&fsnotify.Create != 0 {
 		if dm.recursive {
 			if err := dm.addDirectoryWatch(path); err != nil {
 				dm.logger.Error("add directory watch", "path", path, "error", err)
 			}
 			dm.scanDirectory(path)
 		}
-	}
-
-	if (isDir || wasWatchedDir) && event.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
-		dm.removeDirectoryWatch(path)
-		dm.removeDatabasesUnder(path)
 		return false
 	}
 
@@ -241,12 +281,7 @@ func (dm *DirectoryMonitor) handleEvent(event fsnotify.Event) bool {
 		return false
 	}
 
-	if event.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
-		dm.removeDatabase(path)
-		return false
-	}
-
-	if event.Op&(fsnotify.Create|fsnotify.Write|fsnotify.Rename) != 0 {
+	if event.Op&(fsnotify.Create|fsnotify.Write) != 0 {
 		dm.pendingEvents[path] |= event.Op
 		return true
 	}
@@ -342,13 +377,13 @@ func (dm *DirectoryMonitor) removeDatabase(path string) {
 }
 
 func (dm *DirectoryMonitor) removeDatabasesUnder(dir string) {
-	prefix := dir + string(os.PathSeparator)
+	dir = filepath.Clean(dir)
 
 	dm.mu.Lock()
 	var toClose []*litestream.DB
 	var toClosePaths []string
 	for path, db := range dm.dbs {
-		if path == dir || strings.HasPrefix(path, prefix) {
+		if hasPathPrefix(path, dir) {
 			toClose = append(toClose, db)
 			toClosePaths = append(toClosePaths, path)
 		}
@@ -382,6 +417,20 @@ func (dm *DirectoryMonitor) matchesPattern(path string) bool {
 		return false
 	}
 	return matched
+}
+
+func hasPathPrefix(path, dir string) bool {
+	if path == dir {
+		return true
+	}
+	rest, ok := strings.CutPrefix(path, dir)
+	if !ok {
+		return false
+	}
+	if strings.HasSuffix(dir, string(os.PathSeparator)) {
+		return true
+	}
+	return len(rest) > 0 && rest[0] == os.PathSeparator
 }
 
 // shouldSkipPath returns true for SQLite auxiliary files (WAL, SHM, journal)

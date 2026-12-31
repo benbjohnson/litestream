@@ -433,6 +433,7 @@ dbs:
 			config: `
 access-key-id: XXX
 sync-interval: 5s
+shutdown-timeout: 45s
 levels:
   - interval: 5m
 snapshot:
