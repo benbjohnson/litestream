@@ -3,24 +3,207 @@ package webdav_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/superfly/ltx"
+	dav "golang.org/x/net/webdav"
 
 	"github.com/benbjohnson/litestream"
 	"github.com/benbjohnson/litestream/webdav"
 )
+
+// A PUT can fail after a WebDAV server has written part of the request body.
+// Litestream must not mistake the partial object for a successfully replicated TXID.
+func TestReplicaClient_InterruptedUploadRestore(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var interrupt atomic.Bool
+	handler := &dav.Handler{FileSystem: dav.NewMemFS(), LockSystem: dav.NewMemLS()}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && interrupt.CompareAndSwap(true, false) {
+			// Keep the truncated bytes written by the actual WebDAV handler,
+			// but close the connection before returning the upload response.
+			r.Body = struct {
+				io.Reader
+				io.Closer
+			}{
+				io.MultiReader(io.LimitReader(r.Body, 8192), iotest.ErrReader(io.ErrUnexpectedEOF)), r.Body,
+			}
+			handler.ServeHTTP(httptest.NewRecorder(), r)
+			panic(http.ErrAbortHandler)
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+
+	dir := t.TempDir()
+	filename := filepath.Join(dir, "source.db")
+	app, err := sql.Open("sqlite", filename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	if _, err := app.ExecContext(ctx, "PRAGMA journal_mode=WAL; CREATE TABLE records (payload BLOB)"); err != nil {
+		t.Fatal(err)
+	}
+	client := newTestReplicaClient(server.URL)
+	client.Path = "/replica"
+	db := litestream.NewDB(filename)
+	db.MonitorInterval = 0
+	db.Replica = litestream.NewReplicaWithClient(db, client)
+	db.Replica.MonitorEnabled = false
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close(ctx)
+	if err := db.SyncAndWait(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := app.ExecContext(ctx, "INSERT INTO records VALUES (randomblob(200000))"); err != nil {
+		t.Fatal(err)
+	}
+	var want []byte
+	if err := app.QueryRowContext(ctx, "SELECT payload FROM records").Scan(&want); err != nil {
+		t.Fatal(err)
+	}
+	interrupt.Store(true)
+	if err := db.SyncAndWait(ctx); err == nil {
+		t.Fatal("expected interrupted upload to fail")
+	} else {
+		t.Logf("interrupted sync: %v", err)
+	}
+	if interrupt.Load() {
+		t.Fatal("upload interruption was not exercised")
+	}
+	if status, err := db.SyncStatus(ctx); err != nil {
+		t.Fatal(err)
+	} else if status.InSync {
+		t.Errorf("in sync after interrupted upload: %+v", status)
+	}
+	if err := db.SyncAndWait(ctx); err != nil {
+		t.Fatalf("retry sync: %v", err)
+	}
+	if status, err := db.SyncStatus(ctx); err != nil {
+		t.Fatal(err)
+	} else if !status.InSync {
+		t.Fatalf("not in sync after retry: %+v", status)
+	}
+
+	opt := litestream.NewRestoreOptions()
+	opt.OutputPath = filepath.Join(dir, "restored.db")
+	if err := db.Replica.Restore(ctx, opt); err != nil {
+		t.Fatalf("restore after retry: %v", err)
+	}
+	restored, err := sql.Open("sqlite", opt.OutputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	var got []byte
+	if err := restored.QueryRowContext(ctx, "SELECT payload FROM records").Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("restored payload differs: %d bytes, want %d", len(got), len(want))
+	}
+}
+
+func TestReplicaClient_WriteLTXFile_AtomicPublication(t *testing.T) {
+	ctx := context.Background()
+	for _, level := range []int{0, litestream.SnapshotLevel} {
+		t.Run(strconv.Itoa(level), func(t *testing.T) {
+			handler := &dav.Handler{FileSystem: dav.NewMemFS(), LockSystem: dav.NewMemLS()}
+			var rejectMove, rejectCleanup, loseMoveResponse atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == "MOVE" {
+					if rejectMove.Load() {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					if loseMoveResponse.CompareAndSwap(true, false) {
+						handler.ServeHTTP(httptest.NewRecorder(), r)
+						panic(http.ErrAbortHandler)
+					}
+				}
+				if r.Method == http.MethodDelete && rejectCleanup.Load() {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				handler.ServeHTTP(w, r)
+			}))
+			defer server.Close()
+			client := newTestReplicaClient(server.URL)
+			client.Path = "/replica"
+			original := buildLTXPayload(1, 1, []byte("original"))
+			replacement := buildLTXPayload(1, 1, []byte("replacement"))
+			if _, err := client.WriteLTXFile(ctx, level, 1, 1, bytes.NewReader(original)); err != nil {
+				t.Fatal(err)
+			}
+			rejectMove.Store(true)
+			rejectCleanup.Store(true)
+			if _, err := client.WriteLTXFile(ctx, level, 1, 1, bytes.NewReader(replacement)); err == nil {
+				t.Fatal("expected failed MOVE")
+			}
+			// A failed cleanup may leave the staged object behind, but neither
+			// listings nor reads of the original LTX should be affected.
+			infos, err := litestream.FindLTXFiles(ctx, client, level, false, func(*ltx.FileInfo) (bool, error) { return true, nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(infos) != 1 || infos[0].Size != int64(len(original)) {
+				t.Fatalf("unexpected list after failed publish: %v", infos)
+			}
+			read := func(want []byte) {
+				t.Helper()
+				rc, err := client.OpenLTXFile(ctx, level, 1, 1, 0, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer rc.Close()
+				got, err := io.ReadAll(rc)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(got, want) {
+					t.Fatalf("got %d bytes, want %d intact bytes", len(got), len(want))
+				}
+			}
+			read(original)
+			rejectMove.Store(false)
+			rejectCleanup.Store(false)
+			loseMoveResponse.Store(true)
+			// The MOVE may have happened even when the transport fails.
+			// Whether the HTTP layer retries or returns an error, the final
+			// file must never be deleted or left incomplete.
+			_, _ = client.WriteLTXFile(ctx, level, 1, 1, bytes.NewReader(replacement))
+			if loseMoveResponse.Load() {
+				t.Fatal("did not exercise lost MOVE response")
+			}
+			read(replacement)
+			if _, err := client.WriteLTXFile(ctx, level, 1, 1, bytes.NewReader(replacement)); err != nil {
+				t.Fatal(err)
+			}
+			read(replacement)
+		})
+	}
+}
 
 func TestReplicaClient_Type(t *testing.T) {
 	c := webdav.NewReplicaClient()
@@ -343,6 +526,29 @@ func (s *fakeWebDAVServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		s.files[r.URL.Path] = body
 		w.WriteHeader(http.StatusCreated)
+	case "MOVE":
+		dst, err := url.Parse(r.Header.Get("Destination"))
+		if err != nil || dst.Path == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		data, ok := s.files[r.URL.Path]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, exists := s.files[dst.Path]
+		if exists && r.Header.Get("Overwrite") == "F" {
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
+		s.files[dst.Path] = data
+		delete(s.files, r.URL.Path)
+		if exists {
+			w.WriteHeader(http.StatusNoContent)
+		} else {
+			w.WriteHeader(http.StatusCreated)
+		}
 	case http.MethodGet:
 		s.handleGet(w, r)
 	case http.MethodDelete:
