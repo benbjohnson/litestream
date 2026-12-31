@@ -127,7 +127,9 @@ func (c *ReplicaClient) DeleteAll(ctx context.Context) error {
 			return fmt.Errorf("failed to list objects in GCS bucket %s (path: %s): %w", c.Bucket, c.Path, err)
 		}
 
-		if err := c.bkt.Object(attrs.Name).Delete(ctx); isNotExists(err) {
+		// Use RetryAlways so transient 503 responses are retried without an
+		// extra metadata round trip; not-found on retry is treated as success.
+		if err := c.bkt.Object(attrs.Name).Retryer(storage.WithPolicy(storage.RetryAlways)).Delete(ctx); isNotExists(err) {
 			continue
 		} else if err != nil {
 			return fmt.Errorf("gs: cannot delete object %q: %w", attrs.Name, err)
@@ -249,7 +251,9 @@ func (c *ReplicaClient) DeleteLTXFiles(ctx context.Context, a []*ltx.FileInfo) e
 
 		c.logger.Debug("deleting ltx file", "level", info.Level, "minTXID", info.MinTXID, "maxTXID", info.MaxTXID, "key", key)
 
-		if err := c.bkt.Object(key).Delete(ctx); err != nil && !isNotExists(err) {
+		// LTX files are immutable, so retrying DELETE on transient 503s is
+		// safe; a 404 on retry is ignored by isNotExists.
+		if err := c.bkt.Object(key).Retryer(storage.WithPolicy(storage.RetryAlways)).Delete(ctx); err != nil && !isNotExists(err) {
 			return fmt.Errorf("gs: cannot delete ltx file %q: %w", key, err)
 		}
 		internal.OperationTotalCounterVec.WithLabelValues(ReplicaClientType, "DELETE").Inc()
