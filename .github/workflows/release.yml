@@ -374,6 +374,9 @@ jobs:
     name: Publish to npm
     runs-on: ubuntu-latest
     needs: [vfs-build-linux, vfs-build-darwin]
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -381,8 +384,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
-          registry-url: "https://registry.npmjs.org"
+          node-version: "24"
 
       - name: Download all VFS artifacts
         uses: actions/download-artifact@v4
@@ -422,12 +424,10 @@ jobs:
           ' packages/npm/litestream-vfs/package.json > tmp.json && mv tmp.json packages/npm/litestream-vfs/package.json
 
       - name: Publish platform packages
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           for dir in packages/npm/litestream-vfs-*/; do
             cd "$dir"
-            npm publish --access public
+            npm publish --access public --provenance
             cd -
           done
 
@@ -435,11 +435,9 @@ jobs:
         run: sleep 30
 
       - name: Publish main package
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           cd packages/npm/litestream-vfs
-          npm publish --access public
+          npm publish --access public --provenance
 
   publish-gem:
     name: Publish to RubyGems (${{ matrix.os }}-${{ matrix.arch }})
