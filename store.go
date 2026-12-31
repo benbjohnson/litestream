@@ -1019,7 +1019,7 @@ func (s *Store) Validate(ctx context.Context) (*ValidationResult, error) {
 	result := &ValidationResult{Valid: true}
 
 	s.mu.Lock()
-	dbs := s.dbs
+	dbs := slices.Clone(s.dbs)
 	levels := s.levels
 	s.mu.Unlock()
 
