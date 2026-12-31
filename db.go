@@ -4094,6 +4094,9 @@ func (db *DB) enforceL0Retention(ctx context.Context, force bool) (err error) {
 	if iterErr != nil {
 		return fmt.Errorf("iterate l0 files: %w", iterErr)
 	}
+	if totalFiles > 0 {
+		db.Replica.recordReadContact(time.Now())
+	}
 
 	// Ensure we do not delete the newest L0 file only if we processed the entire level.
 	if processedAll && len(deleted) > 0 && lastInfo != nil && deleted[len(deleted)-1] == lastInfo {

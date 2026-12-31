@@ -870,3 +870,117 @@ func TestReplicaClient_OpenLTXFile_OpenErrorReturnsLTXError(t *testing.T) {
 		}
 	})
 }
+
+func TestReplicaClient_Probe(t *testing.T) {
+	t.Run("EmptyOrMissingL0SubdirIsValid", func(t *testing.T) {
+		root := t.TempDir()
+		c := file.NewReplicaClient(root)
+
+		if err := c.Probe(t.Context()); err != nil {
+			t.Fatalf("Probe() with missing L0 subdir error = %v", err)
+		}
+
+		if err := os.MkdirAll(c.LTXLevelDir(0), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Probe(t.Context()); err != nil {
+			t.Fatalf("Probe() with empty L0 subdir error = %v", err)
+		}
+	})
+
+	t.Run("RemovedAndRestoredReplicaRoot", func(t *testing.T) {
+		parent := t.TempDir()
+		root := filepath.Join(parent, "replica")
+		moved := filepath.Join(parent, "replica.away")
+		if err := os.MkdirAll(root, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		c := file.NewReplicaClient(root)
+
+		if err := c.Probe(t.Context()); err != nil {
+			t.Fatalf("Probe() initial error = %v", err)
+		}
+
+		if err := os.Rename(root, moved); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Probe(t.Context()); err == nil {
+			t.Fatal("expected Probe() error when replica root is missing")
+		}
+
+		if err := os.Rename(moved, root); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Probe(t.Context()); err != nil {
+			t.Fatalf("Probe() after restore error = %v", err)
+		}
+	})
+
+	t.Run("PermissionDeniedAndRecovery", func(t *testing.T) {
+		if os.Getuid() == 0 {
+			t.Skip("test requires non-root (chmod 000 has no effect as root)")
+		}
+
+		root := t.TempDir()
+		c := file.NewReplicaClient(root)
+		l0Dir := c.LTXLevelDir(0)
+		if err := os.MkdirAll(l0Dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(root, 0o755)
+			_ = os.Chmod(l0Dir, 0o755)
+		})
+
+		if err := os.Chmod(l0Dir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.ReadDir(l0Dir); !errors.Is(err, os.ErrPermission) {
+			t.Skipf("filesystem did not enforce mode 0000 on %s (err=%v)", l0Dir, err)
+		}
+		if err := c.Probe(t.Context()); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("Probe() with mode-0000 L0 error = %v, want permission denied", err)
+		}
+
+		if err := os.Chmod(l0Dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Probe(t.Context()); err != nil {
+			t.Fatalf("Probe() after L0 restore error = %v", err)
+		}
+
+		if err := os.Chmod(root, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Probe(t.Context()); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("Probe() with mode-0000 root error = %v, want permission denied", err)
+		}
+
+		if err := os.Chmod(root, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Probe(t.Context()); err != nil {
+			t.Fatalf("Probe() after root restore error = %v", err)
+		}
+	})
+
+	t.Run("NotADirectory", func(t *testing.T) {
+		f := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		c := file.NewReplicaClient(f)
+		if err := c.Probe(t.Context()); err == nil {
+			t.Fatal("expected Probe() error when replica path is a regular file")
+		}
+	})
+
+	t.Run("ContextCanceled", func(t *testing.T) {
+		c := file.NewReplicaClient(t.TempDir())
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := c.Probe(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Probe() error = %v, want context.Canceled", err)
+		}
+	})
+}

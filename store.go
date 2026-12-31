@@ -125,6 +125,7 @@ type Store struct {
 	mu     sync.Mutex
 	regMu  sync.Mutex
 	dbs    []*DB
+	dbSet  map[*DB]struct{} // mirrors dbs for O(1) membership checks; guarded by mu
 	levels CompactionLevels
 
 	wg     sync.WaitGroup
@@ -171,6 +172,15 @@ type Store struct {
 	// heartbeatMonitorRunning tracks whether the heartbeat monitor goroutine is running.
 	heartbeatMonitorRunning bool
 
+	// activeProbes tracks in-flight heartbeat probes per DB so UnregisterDB
+	// can cancel and drain any probe before returning ownership. Guarded by mu.
+	activeProbes map[*DB]*activeProbe
+
+	// closingPaths serializes same-path RegisterDB/RunIfUnmanaged behind an
+	// in-flight UnregisterDB drain+Close without holding regMu across I/O.
+	// Guarded by mu.
+	closingPaths map[string]chan struct{}
+
 	// How often to run validation checks. Zero disables periodic validation.
 	ValidationInterval time.Duration
 
@@ -178,8 +188,14 @@ type Store struct {
 }
 
 func NewStore(dbs []*DB, levels CompactionLevels) *Store {
+	dbs = slices.Clone(dbs)
+	dbSet := make(map[*DB]struct{}, len(dbs))
+	for _, db := range dbs {
+		dbSet[db] = struct{}{}
+	}
 	s := &Store{
 		dbs:    dbs,
+		dbSet:  dbSet,
 		levels: levels,
 
 		SnapshotInterval:             DefaultSnapshotInterval,
@@ -333,6 +349,12 @@ func (s *Store) RunIfUnmanaged(canonicalPath string, resolve func(string) string
 			return fmt.Errorf("refusing operation on actively managed database %q while replication is running", existing.Path())
 		}
 	}
+	for closingPath := range s.closingPaths {
+		if resolve(closingPath) == canonicalPath {
+			s.mu.Unlock()
+			return fmt.Errorf("refusing operation on database %q while unregister is closing it", closingPath)
+		}
+	}
 	s.mu.Unlock()
 
 	return fn()
@@ -344,11 +366,24 @@ func (s *Store) RegisterDB(db *DB) error {
 		return fmt.Errorf("db required")
 	}
 
-	s.regMu.Lock()
+	// Wait for any in-flight UnregisterDB on this exact path to finish draining
+	// probes and closing before re-opening or registering. Release both regMu
+	// and mu while waiting so a final AfterSync callback on the closing DB can
+	// register a different DB without deadlocking.
+	for {
+		s.regMu.Lock()
+		s.mu.Lock()
+		closingCh := s.closingPaths[db.Path()]
+		if closingCh == nil {
+			break
+		}
+		s.mu.Unlock()
+		s.regMu.Unlock()
+		<-closingCh
+	}
 	defer s.regMu.Unlock()
 
-	// First check: see if database already exists
-	s.mu.Lock()
+	// First check: see if database already exists (s.mu held from loop above).
 	for _, existing := range s.dbs {
 		if existing.Path() == db.Path() {
 			s.mu.Unlock()
@@ -389,6 +424,7 @@ func (s *Store) RegisterDB(db *DB) error {
 	}
 
 	s.dbs = append(s.dbs, db)
+	s.dbSet[db] = struct{}{}
 	s.mu.Unlock()
 
 	// Start heartbeat monitor if heartbeat is configured and monitor isn't running.
@@ -421,7 +457,28 @@ func (s *Store) UnregisterDB(ctx context.Context, path string) error {
 	}
 
 	s.dbs = slices.Delete(s.dbs, idx, idx+1)
+	delete(s.dbSet, db)
+	ap := s.activeProbes[db]
+	done := make(chan struct{})
+	if s.closingPaths == nil {
+		s.closingPaths = make(map[string]chan struct{})
+	}
+	s.closingPaths[path] = done
 	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		if s.closingPaths[path] == done {
+			delete(s.closingPaths, path)
+		}
+		s.mu.Unlock()
+		close(done)
+	}()
+
+	if ap != nil {
+		ap.cancel()
+		<-ap.done
+	}
 
 	if err := db.Close(ctx); err != nil {
 		return fmt.Errorf("close db: %w", err)
@@ -767,113 +824,6 @@ LOOP:
 			}
 		}
 	}
-}
-
-// startHeartbeatMonitorIfNeeded starts the heartbeat monitor goroutine if:
-// - HeartbeatCheckInterval is configured
-// - Heartbeat is configured on the Store
-// - The monitor is not already running
-func (s *Store) startHeartbeatMonitorIfNeeded() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if s.heartbeatMonitorRunning {
-		return
-	}
-	if s.HeartbeatCheckInterval <= 0 {
-		return
-	}
-	if !s.hasHeartbeatConfigLocked() {
-		return
-	}
-
-	s.heartbeatMonitorRunning = true
-	s.wg.Go(func() {
-		s.monitorHeartbeats(s.ctx)
-	})
-}
-
-// hasHeartbeatConfigLocked returns true if heartbeat is configured on the Store.
-// Must be called with s.mu held.
-func (s *Store) hasHeartbeatConfigLocked() bool {
-	return s.Heartbeat != nil && s.Heartbeat.URL != ""
-}
-
-// monitorHeartbeats periodically checks if heartbeat pings should be sent.
-// Heartbeat pings are only sent when ALL databases have synced successfully
-// within the heartbeat interval.
-func (s *Store) monitorHeartbeats(ctx context.Context) {
-	s.Logger.Info("starting heartbeat monitor", "interval", s.HeartbeatCheckInterval)
-
-	ticker := time.NewTicker(s.HeartbeatCheckInterval)
-	defer ticker.Stop()
-
-LOOP:
-	for {
-		select {
-		case <-ctx.Done():
-			break LOOP
-		case <-ticker.C:
-		}
-
-		s.sendHeartbeatIfNeeded(ctx)
-	}
-}
-
-// sendHeartbeatIfNeeded sends a heartbeat ping if:
-// - Heartbeat is configured on the Store
-// - Enough time has passed since the last ping attempt
-// - ALL databases have synced successfully within the heartbeat interval
-func (s *Store) sendHeartbeatIfNeeded(ctx context.Context) {
-	hb := s.Heartbeat
-	if hb == nil || hb.URL == "" {
-		return
-	}
-
-	if !hb.ShouldPing() {
-		return
-	}
-
-	// Check if all databases are healthy (synced within the heartbeat interval).
-	// A database is healthy if it synced within the heartbeat interval.
-	healthySince := time.Now().Add(-hb.Interval)
-	if !s.allDatabasesHealthy(healthySince) {
-		return
-	}
-
-	// Record ping attempt time before making the request to ensure we respect
-	// the configured interval even if the ping fails. This prevents rapid
-	// retries that could overwhelm the endpoint.
-	hb.RecordPing()
-
-	if err := hb.Ping(ctx); err != nil {
-		s.Logger.Error("heartbeat ping failed", "url", hb.URL, "error", err)
-		return
-	}
-
-	s.Logger.Debug("heartbeat ping sent", "url", hb.URL)
-}
-
-// allDatabasesHealthy returns true if all databases have synced successfully
-// since the given time. Returns false if there are no databases or no enabled databases.
-func (s *Store) allDatabasesHealthy(since time.Time) bool {
-	dbs := s.DBs()
-	if len(dbs) == 0 {
-		return false
-	}
-
-	enabledCount := 0
-	for _, db := range dbs {
-		if !db.IsOpen() {
-			continue // skip disabled DBs
-		}
-		enabledCount++
-		lastSync := db.LastSuccessfulSyncAt()
-		if lastSync.IsZero() || lastSync.Before(since) {
-			return false
-		}
-	}
-	return enabledCount > 0
 }
 
 // CompactDB performs a compaction or snapshot for a given database on a single destination level.

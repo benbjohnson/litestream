@@ -61,6 +61,7 @@ var (
 	ErrInvalidShutdownSyncInterval     = errors.New("shutdown sync interval must be greater than 0")
 	ErrInvalidHeartbeatURL             = errors.New("heartbeat URL must be a valid HTTP or HTTPS URL")
 	ErrInvalidHeartbeatInterval        = errors.New("heartbeat interval must be at least 1 minute")
+	ErrInvalidHeartbeatProbeInterval   = errors.New("heartbeat probe interval must be 0 (disabled) or at least 1 minute")
 	ErrConfigFileNotFound              = errors.New("config file not found")
 )
 
@@ -281,8 +282,9 @@ type Config struct {
 	Retention RetentionConfig `yaml:"retention"`
 
 	// Heartbeat settings (global defaults)
-	HeartbeatURL      string         `yaml:"heartbeat-url"`
-	HeartbeatInterval *time.Duration `yaml:"heartbeat-interval"`
+	HeartbeatURL           string         `yaml:"heartbeat-url"`
+	HeartbeatInterval      *time.Duration `yaml:"heartbeat-interval"`
+	HeartbeatProbeInterval time.Duration  `yaml:"heartbeat-probe-interval"`
 
 	// List of databases to manage.
 	DBs []*DBConfig `yaml:"dbs"`
@@ -469,6 +471,13 @@ func (c *Config) Validate() error {
 			Err:   ErrInvalidHeartbeatInterval,
 			Field: "heartbeat-interval",
 			Value: *c.HeartbeatInterval,
+		}
+	}
+	if c.HeartbeatProbeInterval != 0 && c.HeartbeatProbeInterval < litestream.MinHeartbeatInterval {
+		return &ConfigValidationError{
+			Err:   ErrInvalidHeartbeatProbeInterval,
+			Field: "heartbeat-probe-interval",
+			Value: c.HeartbeatProbeInterval,
 		}
 	}
 

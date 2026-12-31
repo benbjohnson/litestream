@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/md5"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -874,6 +875,31 @@ func (c *ReplicaClient) listKeys(ctx context.Context, prefix string, maxKeys int
 		}
 	}
 	return nil
+}
+
+// HeartbeatGroup returns an opaque destination equivalence key for sharing
+// idle heartbeat probes and recent sync evidence across databases that use
+// the same S3 endpoint, region, bucket, transport settings, and credentials.
+// Empty static credential fields represent the default AWS credential chain.
+// Returns "" when a custom TLSConfig is configured to opt out of grouping.
+func (c *ReplicaClient) HeartbeatGroup() string {
+	if c.TLSConfig != nil {
+		return ""
+	}
+	h := sha256.Sum256([]byte(c.AccessKeyID + "\x00" + c.SecretAccessKey + "\x00" + c.SessionToken))
+	return fmt.Sprintf("%s\x00%s\x00%s\x00%t\x00%s\x00%t\x00%x",
+		c.Endpoint, c.Region, c.Bucket, c.ForcePathStyle, c.CAFile, c.SkipVerify, h[:8])
+}
+
+// Probe verifies that the S3 replica is reachable by listing at most one object
+// under the resolved L0 prefix. An empty L0 prefix is valid.
+func (c *ReplicaClient) Probe(ctx context.Context) error {
+	pathPrefix, err := c.initWithPrefix(ctx)
+	if err != nil {
+		return err
+	}
+	prefix := internal.LTXObjectKey(pathPrefix, 0, "")
+	return c.listKeys(ctx, prefix, 1, func(string) bool { return false })
 }
 
 // LTXFiles returns an iterator over all LTX files on the replica for the given level.

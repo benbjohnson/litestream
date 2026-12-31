@@ -4919,3 +4919,169 @@ func TestReplicaClient_Close(t *testing.T) {
 		t.Fatalf("unexpected error on second close: %v", err)
 	}
 }
+
+func TestReplicaClient_HeartbeatGroup(t *testing.T) {
+	base := func(path string) *ReplicaClient {
+		c := NewReplicaClient()
+		c.Endpoint = "https://s3.example.com"
+		c.Region = "us-east-1"
+		c.Bucket = "bucket-1"
+		c.Path = path
+		c.AccessKeyID = "AKIA1"
+		c.SecretAccessKey = "SECRET1"
+		c.SessionToken = "TOKEN1"
+		return c
+	}
+
+	a := base("tenant-a")
+	b := base("tenant-b")
+	if a.HeartbeatGroup() == "" || a.HeartbeatGroup() != b.HeartbeatGroup() {
+		t.Fatal("different paths on same destination should share a non-empty HeartbeatGroup")
+	}
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(*ReplicaClient)
+	}{
+		{name: "Endpoint", mutate: func(c *ReplicaClient) { c.Endpoint = "https://other.example.com" }},
+		{name: "Region", mutate: func(c *ReplicaClient) { c.Region = "eu-west-1" }},
+		{name: "Bucket", mutate: func(c *ReplicaClient) { c.Bucket = "bucket-2" }},
+		{name: "AccessKeyID", mutate: func(c *ReplicaClient) { c.AccessKeyID = "AKIA2" }},
+		{name: "SecretAccessKey", mutate: func(c *ReplicaClient) { c.SecretAccessKey = "SECRET2" }},
+		{name: "SessionToken", mutate: func(c *ReplicaClient) { c.SessionToken = "TOKEN2" }},
+		{name: "ForcePathStyle", mutate: func(c *ReplicaClient) { c.ForcePathStyle = true }},
+		{name: "CAFile", mutate: func(c *ReplicaClient) { c.CAFile = "/etc/ssl/custom.pem" }},
+		{name: "SkipVerify", mutate: func(c *ReplicaClient) { c.SkipVerify = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			other := base("tenant-a")
+			tc.mutate(other)
+			if a.HeartbeatGroup() == other.HeartbeatGroup() {
+				t.Fatalf("changing %s must produce a distinct HeartbeatGroup", tc.name)
+			}
+		})
+	}
+
+	t.Run("CustomTLSConfigOptsOut", func(t *testing.T) {
+		c := base("tenant-a")
+		c.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS13}
+		if got := c.HeartbeatGroup(); got != "" {
+			t.Fatalf("HeartbeatGroup() with custom TLSConfig = %q, want empty string", got)
+		}
+	})
+}
+
+func TestReplicaClient_Probe(t *testing.T) {
+	newClient := func(t *testing.T, endpoint, path string) *ReplicaClient {
+		t.Helper()
+		c := NewReplicaClient()
+		c.Bucket = "test-bucket"
+		c.Path = path
+		c.Region = "us-east-1"
+		c.Endpoint = endpoint
+		c.ForcePathStyle = true
+		c.AccessKeyID = "test"
+		c.SecretAccessKey = "test"
+		t.Cleanup(func() { _ = c.Close() })
+		return c
+	}
+
+	t.Run("MaxKeysOneOnResolvedL0Prefix", func(t *testing.T) {
+		var calls atomic.Int64
+		var gotPrefix, gotMaxKeys atomic.Value
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			gotPrefix.Store(r.URL.Query().Get("prefix"))
+			gotMaxKeys.Store(r.URL.Query().Get("max-keys"))
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>test-bucket</Name>
+  <KeyCount>1</KeyCount>
+  <MaxKeys>1</MaxKeys>
+  <IsTruncated>true</IsTruncated>
+  <NextContinuationToken>tok</NextContinuationToken>
+  <Contents>
+    <Key>backups/db/0000/0000000000000001-0000000000000001.ltx</Key>
+    <LastModified>2026-01-01T00:00:00Z</LastModified>
+    <Size>128</Size>
+  </Contents>
+</ListBucketResult>`)
+		}))
+		defer srv.Close()
+
+		c := newClient(t, srv.URL, "backups/db")
+		if err := c.Probe(t.Context()); err != nil {
+			t.Fatalf("Probe() error = %v", err)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("ListObjectsV2 calls = %d, want 1", got)
+		}
+		if got, _ := gotPrefix.Load().(string); got != "backups/db/0000/" {
+			t.Fatalf("prefix = %q, want %q", got, "backups/db/0000/")
+		}
+		if got, _ := gotMaxKeys.Load().(string); got != "1" {
+			t.Fatalf("max-keys = %q, want %q", got, "1")
+		}
+	})
+
+	t.Run("EmptyL0Valid", func(t *testing.T) {
+		var calls atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>test-bucket</Name>
+  <KeyCount>0</KeyCount>
+  <MaxKeys>1</MaxKeys>
+  <IsTruncated>false</IsTruncated>
+</ListBucketResult>`)
+		}))
+		defer srv.Close()
+
+		c := newClient(t, srv.URL, "backups/db")
+		if err := c.Probe(t.Context()); err != nil {
+			t.Fatalf("Probe() on empty L0 error = %v", err)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("ListObjectsV2 calls = %d, want 1", got)
+		}
+	})
+
+	t.Run("AccessDeniedError", func(t *testing.T) {
+		var calls atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?>
+<Error>
+  <Code>InvalidAccessKeyId</Code>
+  <Message>The AWS Access Key Id you provided does not exist in our records.</Message>
+</Error>`)
+		}))
+		defer srv.Close()
+
+		c := newClient(t, srv.URL, "backups/db")
+		if err := c.Probe(t.Context()); err == nil {
+			t.Fatal("expected error for 403 InvalidAccessKeyId")
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("ListObjectsV2 calls = %d, want 1 (no retries on 403)", got)
+		}
+	})
+
+	t.Run("UnreachableTimeout", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+		endpoint := srv.URL
+		srv.Close()
+
+		c := newClient(t, endpoint, "backups/db")
+		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+		defer cancel()
+		if err := c.Probe(ctx); err == nil {
+			t.Fatal("expected error for closed/unreachable endpoint")
+		}
+	})
+}
