@@ -40,6 +40,8 @@ The VFS extension provides:
 - GCC (Linux) or Clang (macOS)
 - CGO enabled
 
+> **Linux runtime:** Prebuilt Linux VFS extensions require glibc. Release artifacts are built on `ubuntu-22.04` (glibc 2.35), matching the `"libc": ["glibc"]` declaration in the Linux npm packages and the `manylinux_2_35` Python wheel tags. They do not load on Alpine Linux or other musl-based distributions; use a glibc-based image (for example, Debian or Ubuntu) instead.
+
 ### Build Commands
 
 **macOS (current architecture):**
@@ -342,6 +344,10 @@ export LITESTREAM_REPLICA_URL="gs://bucket/path"
 Ensure the extension file matches your platform:
 - macOS: `.dylib` or `.so`
 - Linux: `.so`
+
+On Linux, the prebuilt extension requires glibc and does not load on musl-based distributions such as Alpine Linux. Use a glibc-based image (for example, Debian or Ubuntu) instead.
+
+When loading fails, SQLite may retry the path with an extra `.so` suffix and report a misleading error such as `litestream.so.so: No such file or directory`. Check the shared library with `dlopen` directly or run `ldd` to see the underlying loader error (for example, a missing `ld-linux-aarch64.so.1` dynamic linker on Alpine).
 
 ### "no backup files available"
 
