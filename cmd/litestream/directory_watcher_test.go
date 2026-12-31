@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -161,9 +162,12 @@ func TestDirectoryMonitor_removeDirectoryWatchRecursive(t *testing.T) {
 	}
 
 	// Simulate moving parent out of the watched tree before eviction.
-	movedDir := filepath.Join(t.TempDir(), "moved-parent")
-	if err := os.Rename(parentDir, movedDir); err != nil {
-		t.Fatalf("rename parent out: %v", err)
+	// Windows cannot rename a directory while fsnotify holds a watch handle on it.
+	if runtime.GOOS != "windows" {
+		movedDir := filepath.Join(t.TempDir(), "moved-parent")
+		if err := os.Rename(parentDir, movedDir); err != nil {
+			t.Fatalf("rename parent out: %v", err)
+		}
 	}
 
 	if !dm.removeDirectoryWatch(parentDir) {
@@ -204,6 +208,9 @@ func TestDirectoryMonitor_removeDirectoryWatchRecursive(t *testing.T) {
 }
 
 func TestDirectoryMonitor_RecursiveEvictsDescendantWatchesOnMoveOut(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("moves a watched directory with an open database, which Windows does not allow")
+	}
 	ctx := context.Background()
 	rootDir := t.TempDir()
 	replicaDir := filepath.Join(t.TempDir(), "replicas")
@@ -471,25 +478,30 @@ func TestDirectoryMonitor_handleEventIgnoresOutOfTreeEvents(t *testing.T) {
 	}
 
 	// Verify genuine root removal/replacement still evicts watches and unregisters DBs.
-	for _, path := range []string{siblingDBPath, afterDBPath} {
-		if err := store.FindDB(path).SyncAndWait(ctx); err != nil {
-			t.Fatalf("sync %s before root move: %v", path, err)
+	t.Run("GenuineRootMove", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("moves a watched directory with an open database, which Windows does not allow")
 		}
-	}
-	if err := os.Rename(rootDir, filepath.Join(t.TempDir(), "moved-root")); err != nil {
-		t.Fatalf("rename root out: %v", err)
-	}
-	if dm.handleEvent(fsnotify.Event{Name: rootDir, Op: fsnotify.Rename}) {
-		t.Fatal("expected genuine root Rename not to queue pending events")
-	}
-	for _, evicted := range []string{rootDir, siblingDir} {
-		if isDirWatched(dm, evicted) || slices.Contains(watcher.WatchList(), evicted) {
-			t.Fatalf("expected %s to be evicted after genuine root move", evicted)
+		for _, path := range []string{siblingDBPath, afterDBPath} {
+			if err := store.FindDB(path).SyncAndWait(ctx); err != nil {
+				t.Fatalf("sync %s before root move: %v", path, err)
+			}
 		}
-	}
-	if store.FindDB(siblingDBPath) != nil || store.FindDB(afterDBPath) != nil {
-		t.Fatalf("expected DBs under moved root to be unregistered")
-	}
+		if err := os.Rename(rootDir, filepath.Join(t.TempDir(), "moved-root")); err != nil {
+			t.Fatalf("rename root out: %v", err)
+		}
+		if dm.handleEvent(fsnotify.Event{Name: rootDir, Op: fsnotify.Rename}) {
+			t.Fatal("expected genuine root Rename not to queue pending events")
+		}
+		for _, evicted := range []string{rootDir, siblingDir} {
+			if isDirWatched(dm, evicted) || slices.Contains(watcher.WatchList(), evicted) {
+				t.Fatalf("expected %s to be evicted after genuine root move", evicted)
+			}
+		}
+		if store.FindDB(siblingDBPath) != nil || store.FindDB(afterDBPath) != nil {
+			t.Fatalf("expected DBs under moved root to be unregistered")
+		}
+	})
 }
 
 func TestDirectoryMonitor_RenameInBehaviorIntact(t *testing.T) {

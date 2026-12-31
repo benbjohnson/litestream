@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -36,7 +37,11 @@ func (b *syncBuffer) String() string {
 
 func shortMonitorSocketPath(t *testing.T) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "lsm")
+	baseDir := "/tmp"
+	if runtime.GOOS == "windows" {
+		baseDir = ""
+	}
+	dir, err := os.MkdirTemp(baseDir, "lsm")
 	if err != nil {
 		t.Fatalf("create temp dir: %v", err)
 	}
