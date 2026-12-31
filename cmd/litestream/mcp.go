@@ -953,11 +953,7 @@ func newRestoreTool(opts MCPOptions, locks *pathAdmission) (*mcp.Tool, mcp.ToolH
 		}
 
 		restoreCmd := &RestoreCommand{}
-		if err := restoreCmd.prepareOutputPath(opt.OutputPath, false); err != nil {
-			return nil, restoreOutput{}, err
-		}
-
-		res, err := restoreCmd.restore(ctx, r, opt, integrityCheckMode)
+		res, err := restoreCmd.restoreToOutput(ctx, r, opt, integrityCheckMode, false)
 		if errors.Is(err, litestream.ErrTxNotAvailable) {
 			if ifReplicaExists {
 				out := restoreOutput{

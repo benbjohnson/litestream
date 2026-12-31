@@ -379,6 +379,28 @@ func TestMCPInProcessToolsWithoutPATH(t *testing.T) {
 		}, "sidecar")
 	})
 
+	t.Run("restore preserves empty output when no backups", func(t *testing.T) {
+		outPath := filepath.Join(t.TempDir(), "empty.db")
+		if err := os.WriteFile(outPath, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		res := callMCPTool(t, session, "litestream_restore", map[string]any{
+			"path":              "file://" + t.TempDir(),
+			"output":            outPath,
+			"if_replica_exists": true,
+		})
+		sc := res.StructuredContent.(map[string]any)
+		if sc["skipped"] != true || sc["skip_reason"] != "no_backups" {
+			t.Fatalf("expected no_backups skip, got %v", sc)
+		}
+		if info, err := os.Stat(outPath); err != nil || info.Size() != 0 {
+			t.Fatalf("empty output was not preserved: %v", err)
+		}
+		if dirs, err := filepath.Glob(filepath.Join(filepath.Dir(outPath), ".litestream-restore-*")); err != nil || len(dirs) != 0 {
+			t.Fatalf("staging directories remain: %v, %v", dirs, err)
+		}
+	})
+
 	t.Run("reset clears local metadata", func(t *testing.T) {
 		res := callMCPTool(t, session, "litestream_reset", map[string]any{"path": dbPath})
 		sc := res.StructuredContent.(map[string]any)
