@@ -3,17 +3,20 @@ package file_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/pierrec/lz4/v4"
 	"github.com/superfly/ltx"
+	_ "modernc.org/sqlite"
 
 	"github.com/benbjohnson/litestream"
 
@@ -869,4 +872,538 @@ func TestReplicaClient_OpenLTXFile_OpenErrorReturnsLTXError(t *testing.T) {
 			t.Fatal("permission-denied error should not be auto-recoverable")
 		}
 	})
+}
+
+func TestReplicaClient_WriteLTXFile_WholeFileClone(t *testing.T) {
+	makeLTXWithTimestamp := func(minTXID, maxTXID ltx.TXID, ts time.Time, payload []byte) []byte {
+		hdr := ltx.Header{
+			Version:   ltx.Version,
+			PageSize:  4096,
+			Commit:    1,
+			MinTXID:   minTXID,
+			MaxTXID:   maxTXID,
+			Timestamp: ts.UnixMilli(),
+		}
+		if minTXID > 1 {
+			hdr.PreApplyChecksum = ltx.ChecksumFlag
+		}
+		b, err := hdr.MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return append(b, payload...)
+	}
+
+	t.Run("ContentsMetadataAndTimestamp", func(t *testing.T) {
+		baseDir := t.TempDir()
+		wantTS := time.Date(2025, 1, 2, 3, 4, 5, 123_000_000, time.UTC)
+		ltxData := makeLTXWithTimestamp(1, 2, wantTS, bytes.Repeat([]byte("cloned-payload-"), 1024))
+
+		srcPath := filepath.Join(baseDir, "staged.ltx")
+		if err := os.WriteFile(srcPath, ltxData, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		staleTime := time.Date(2020, 6, 7, 8, 9, 10, 0, time.UTC)
+		if err := os.Chtimes(srcPath, staleTime, staleTime); err != nil {
+			t.Fatal(err)
+		}
+
+		c := file.NewReplicaClient(filepath.Join(baseDir, "replica"))
+		srcFile, err := os.Open(srcPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srcFile.Close()
+
+		info, err := c.WriteLTXFile(context.Background(), 0, 1, 2, srcFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Level != 0 || info.MinTXID != 1 || info.MaxTXID != 2 {
+			t.Fatalf("unexpected info: %+v", info)
+		}
+		if info.Size != int64(len(ltxData)) {
+			t.Fatalf("info.Size=%d, want %d", info.Size, len(ltxData))
+		}
+		if !info.CreatedAt.Equal(wantTS) {
+			t.Fatalf("info.CreatedAt=%v, want %v", info.CreatedAt, wantTS)
+		}
+
+		dstPath := c.LTXFilePath(0, 1, 2)
+		dstInfo, err := os.Stat(dstPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !dstInfo.ModTime().UTC().Equal(wantTS) {
+			t.Fatalf("dst ModTime=%v, want %v", dstInfo.ModTime().UTC(), wantTS)
+		}
+
+		gotData, err := os.ReadFile(dstPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(gotData, ltxData) {
+			t.Fatal("replica contents mismatch")
+		}
+
+		// Source file remains intact for retry.
+		srcData, err := os.ReadFile(srcPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(srcData, ltxData) {
+			t.Fatal("source contents changed")
+		}
+
+		if tmpFiles := findTmpFiles(t, c.Path()); len(tmpFiles) > 0 {
+			t.Fatalf("leftover .tmp files: %v", tmpFiles)
+		}
+	})
+
+	t.Run("PermissionsDefaultAndReadOnlySource", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX file mode test")
+		}
+		baseDir := t.TempDir()
+		c := file.NewReplicaClient(filepath.Join(baseDir, "replica"))
+		ltxData := createLTXData(1, 1, []byte("readonly-source"))
+
+		for i, srcMode := range []os.FileMode{0o400, 0o644} {
+			srcPath := filepath.Join(baseDir, fmt.Sprintf("staged-%d.ltx", i))
+			if err := os.WriteFile(srcPath, ltxData, srcMode); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(srcPath, 0o600) })
+
+			f, err := os.Open(srcPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			txid := ltx.TXID(i + 1)
+			_, err = c.WriteLTXFile(context.Background(), 0, txid, txid, f)
+			_ = f.Close()
+			if err != nil {
+				t.Fatalf("srcMode %o: %v", srcMode, err)
+			}
+
+			fi, err := os.Stat(c.LTXFilePath(0, txid, txid))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, want := fi.Mode().Perm(), os.FileMode(0o600); got != want {
+				t.Fatalf("srcMode %o: replica mode=%o, want %o", srcMode, got, want)
+			}
+		}
+	})
+
+	t.Run("IndependentlyWritableAndSurvivesSourceDelete", func(t *testing.T) {
+		baseDir := t.TempDir()
+		c := file.NewReplicaClient(filepath.Join(baseDir, "replica"))
+		ltxData := createLTXData(1, 1, bytes.Repeat([]byte("A"), 8192))
+
+		// 1. Writing to replica does not mutate staged source.
+		srcPath := filepath.Join(baseDir, "staged.ltx")
+		if err := os.WriteFile(srcPath, ltxData, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Open(srcPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.WriteLTXFile(context.Background(), 0, 1, 1, f); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		_ = f.Close()
+
+		dstPath := c.LTXFilePath(0, 1, 1)
+		dstFile, err := os.OpenFile(dstPath, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatalf("replica should be independently writable: %v", err)
+		}
+		if _, err := dstFile.WriteAt([]byte("MUTATED!"), int64(len(ltxData)-8)); err != nil {
+			_ = dstFile.Close()
+			t.Fatal(err)
+		}
+		if err := dstFile.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		gotSrc, err := os.ReadFile(srcPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(gotSrc, ltxData) {
+			t.Fatal("modifying replica mutated staged source file")
+		}
+
+		// 2. Modifying staged source does not mutate replica.
+		f, err = os.Open(srcPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.WriteLTXFile(context.Background(), 0, 2, 2, f); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		_ = f.Close()
+
+		if err := os.WriteFile(srcPath, bytes.Repeat([]byte("Z"), len(ltxData)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gotDst2, err := os.ReadFile(c.LTXFilePath(0, 2, 2))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(gotDst2, ltxData) {
+			t.Fatal("modifying staged source mutated replica file")
+		}
+
+		// 3. Deleting staged source preserves replica integrity.
+		if err := os.WriteFile(srcPath, ltxData, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f, err = os.Open(srcPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.WriteLTXFile(context.Background(), 0, 3, 3, f); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		_ = f.Close()
+
+		if err := os.Remove(srcPath); err != nil {
+			t.Fatal(err)
+		}
+		gotDst3, err := os.ReadFile(c.LTXFilePath(0, 3, 3))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(gotDst3, ltxData) {
+			t.Fatal("deleting staged source corrupted replica file")
+		}
+	})
+
+	t.Run("StaleTempFileReplaced", func(t *testing.T) {
+		baseDir := t.TempDir()
+		c := file.NewReplicaClient(filepath.Join(baseDir, "replica"))
+		ltxData := createLTXData(1, 1, []byte("fresh-data"))
+
+		srcPath := filepath.Join(baseDir, "staged.ltx")
+		if err := os.WriteFile(srcPath, ltxData, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		dstPath := c.LTXFilePath(0, 1, 1)
+		if err := os.MkdirAll(filepath.Dir(dstPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dstPath+".tmp", []byte("stale-garbage"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		f, err := os.Open(srcPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+
+		if _, err := c.WriteLTXFile(context.Background(), 0, 1, 1, f); err != nil {
+			t.Fatal(err)
+		}
+
+		gotData, err := os.ReadFile(dstPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(gotData, ltxData) {
+			t.Fatal("replica contents mismatch after stale .tmp replacement")
+		}
+		if tmpFiles := findTmpFiles(t, c.Path()); len(tmpFiles) > 0 {
+			t.Fatalf("leftover .tmp files: %v", tmpFiles)
+		}
+	})
+
+	t.Run("CleanupOnPublishFailure", func(t *testing.T) {
+		baseDir := t.TempDir()
+		c := file.NewReplicaClient(filepath.Join(baseDir, "replica"))
+		ltxData := createLTXData(1, 1, []byte("rename-fail-data"))
+
+		srcPath := filepath.Join(baseDir, "staged.ltx")
+		if err := os.WriteFile(srcPath, ltxData, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Make destination path a directory so os.Rename(tmp, dst) fails.
+		dstPath := c.LTXFilePath(0, 1, 1)
+		if err := os.MkdirAll(dstPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		f, err := os.Open(srcPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+
+		if _, err := c.WriteLTXFile(context.Background(), 0, 1, 1, f); err == nil {
+			t.Fatal("expected error when destination is a directory")
+		}
+
+		if tmpFiles := findTmpFiles(t, c.Path()); len(tmpFiles) > 0 {
+			t.Fatalf("leftover .tmp files after failure: %v", tmpFiles)
+		}
+		gotSrc, err := os.ReadFile(srcPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(gotSrc, ltxData) {
+			t.Fatal("source file must remain intact after failed publish")
+		}
+	})
+
+	t.Run("NonZeroOffsetFallsBackToCopy", func(t *testing.T) {
+		baseDir := t.TempDir()
+		c := file.NewReplicaClient(filepath.Join(baseDir, "replica"))
+		prefix := bytes.Repeat([]byte("PREFIX"), 64)
+		ltxData := createLTXData(1, 1, []byte("after-offset"))
+
+		srcPath := filepath.Join(baseDir, "offset.ltx")
+		if err := os.WriteFile(srcPath, append(prefix, ltxData...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		f, err := os.Open(srcPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if _, err := f.Seek(int64(len(prefix)), io.SeekStart); err != nil {
+			t.Fatal(err)
+		}
+
+		info, err := c.WriteLTXFile(context.Background(), 0, 1, 1, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Size != int64(len(ltxData)) {
+			t.Fatalf("info.Size=%d, want %d", info.Size, len(ltxData))
+		}
+		gotData, err := os.ReadFile(c.LTXFilePath(0, 1, 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(gotData, ltxData) {
+			t.Fatal("non-zero offset source should copy only bytes from current offset")
+		}
+	})
+
+	t.Run("PipeFileFallsBackToCopy", func(t *testing.T) {
+		c := file.NewReplicaClient(filepath.Join(t.TempDir(), "replica"))
+		ltxData := createLTXData(1, 1, []byte("pipe-payload"))
+
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pr.Close()
+
+		writeErrCh := make(chan error, 1)
+		go func() {
+			_, err := pw.Write(ltxData)
+			_ = pw.Close()
+			writeErrCh <- err
+		}()
+
+		info, err := c.WriteLTXFile(context.Background(), 0, 1, 1, pr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if writeErr := <-writeErrCh; writeErr != nil {
+			t.Fatal(writeErr)
+		}
+		if info.Size != int64(len(ltxData)) {
+			t.Fatalf("info.Size=%d, want %d", info.Size, len(ltxData))
+		}
+		gotData, err := os.ReadFile(c.LTXFilePath(0, 1, 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(gotData, ltxData) {
+			t.Fatal("pipe payload mismatch")
+		}
+	})
+
+	t.Run("EndToEndSyncDeleteStagedAndRestore", func(t *testing.T) {
+		baseDir := t.TempDir()
+		dbPath := filepath.Join(baseDir, "test.db")
+		replicaDir := filepath.Join(baseDir, "replica")
+
+		sqldb, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sqldb.Close()
+
+		if _, err := sqldb.Exec(`PRAGMA journal_mode = wal; CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT);`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sqldb.Exec(`INSERT INTO items (val) VALUES ('alpha'), ('beta'), ('gamma');`); err != nil {
+			t.Fatal(err)
+		}
+
+		if runtime.GOOS != "windows" {
+			if err := os.Chmod(dbPath, 0o640); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		db := litestream.NewDB(dbPath)
+		db.MonitorInterval = 0
+		client := file.NewReplicaClient(replicaDir)
+		r := litestream.NewReplicaWithClient(db, client)
+		r.MonitorEnabled = false
+		client.Replica = r
+		db.Replica = r
+
+		if err := db.Open(); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = db.Close(context.Background()) }()
+
+		ctx := context.Background()
+		if err := db.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// Write an additional transaction so we also replicate an L0 WAL LTX file.
+		if _, err := sqldb.Exec(`INSERT INTO items (val) VALUES ('delta');`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// Verify replica files (both snapshot and L0) inherited DB permissions.
+		if runtime.GOOS != "windows" {
+			for _, lvl := range []int{litestream.SnapshotLevel, 0} {
+				itr, err := client.LTXFiles(ctx, lvl, 0, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var found int
+				for itr.Next() {
+					item := itr.Item()
+					fi, err := os.Stat(client.LTXFilePath(item.Level, item.MinTXID, item.MaxTXID))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got, want := fi.Mode().Perm(), os.FileMode(0o640); got != want {
+						t.Fatalf("level %d replica LTX mode=%o, want %o", lvl, got, want)
+					}
+					found++
+				}
+				_ = itr.Close()
+				if found == 0 {
+					t.Fatalf("expected at least one replicated LTX file at level %d", lvl)
+				}
+			}
+		}
+
+		// Delete local staged LTX files and verify replica still restores cleanly.
+		if err := os.RemoveAll(db.MetaPath()); err != nil {
+			t.Fatal(err)
+		}
+
+		restorePath := filepath.Join(baseDir, "restored.db")
+		opt := litestream.NewRestoreOptions()
+		opt.OutputPath = restorePath
+		if err := r.Restore(ctx, opt); err != nil {
+			t.Fatal(err)
+		}
+
+		restoredDB, err := sql.Open("sqlite", restorePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer restoredDB.Close()
+
+		var count int
+		if err := restoredDB.QueryRow(`SELECT COUNT(*) FROM items`).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 4 {
+			t.Fatalf("restored row count=%d, want 4", count)
+		}
+	})
+}
+
+func BenchmarkReplicaClient_WriteLTXFile(b *testing.B) {
+	sizes := []struct {
+		name string
+		size int
+	}{
+		{name: "4KiB", size: 4 * 1024},
+		{name: "1MiB", size: 1 << 20},
+		{name: "64MiB", size: 64 << 20},
+	}
+
+	for _, sz := range sizes {
+		payload := bytes.Repeat([]byte("litestream-cow-benchmark-payload"), sz.size/32)
+		ltxData := createLTXData(1, 1, payload)
+
+		b.Run("StagedFile/"+sz.name, func(b *testing.B) {
+			baseDir := b.TempDir()
+			srcPath := filepath.Join(baseDir, "staged.ltx")
+			if err := os.WriteFile(srcPath, ltxData, 0o600); err != nil {
+				b.Fatal(err)
+			}
+			c := file.NewReplicaClient(filepath.Join(baseDir, "replica"))
+			ctx := context.Background()
+
+			b.SetBytes(int64(len(ltxData)))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				f, err := os.Open(srcPath)
+				if err != nil {
+					b.Fatal(err)
+				}
+				txid := ltx.TXID(i + 1)
+				if _, err := c.WriteLTXFile(ctx, 0, txid, txid, f); err != nil {
+					_ = f.Close()
+					b.Fatal(err)
+				}
+				_ = f.Close()
+				b.StopTimer()
+				_ = os.Remove(c.LTXFilePath(0, txid, txid))
+				b.StartTimer()
+			}
+		})
+
+		b.Run("Reader/"+sz.name, func(b *testing.B) {
+			c := file.NewReplicaClient(filepath.Join(b.TempDir(), "replica"))
+			ctx := context.Background()
+
+			b.SetBytes(int64(len(ltxData)))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				txid := ltx.TXID(i + 1)
+				if _, err := c.WriteLTXFile(ctx, 0, txid, txid, bytes.NewReader(ltxData)); err != nil {
+					b.Fatal(err)
+				}
+				b.StopTimer()
+				_ = os.Remove(c.LTXFilePath(0, txid, txid))
+				b.StartTimer()
+			}
+		})
+	}
 }

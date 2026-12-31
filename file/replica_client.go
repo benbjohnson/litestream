@@ -161,6 +161,10 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 		fileInfo, dirInfo = db.FileInfo(), db.DirInfo()
 	}
 
+	// Check before reading the header whether rd is an eligible whole-file
+	// source (a regular *os.File positioned at offset 0).
+	srcFile := cloneableSourceFile(rd)
+
 	// Use TeeReader to peek at LTX header while preserving data for upload
 	var buf bytes.Buffer
 	teeReader := io.TeeReader(rd, &buf)
@@ -181,9 +185,10 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 		return nil, err
 	}
 
-	// Write LTX file to temporary file next to destination path.
+	// Write LTX file to temporary file next to destination path, using a
+	// copy-on-write clone when supported for eligible whole-file sources.
 	tmpFilename := filename + ".tmp"
-	f, err := internal.CreateFile(tmpFilename, fileInfo)
+	f, err := writeTempLTXFile(tmpFilename, srcFile, fullReader, fileInfo)
 	if err != nil {
 		return nil, err
 	}
@@ -197,9 +202,6 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 		}
 	}()
 
-	if _, err := io.Copy(f, fullReader); err != nil {
-		return nil, err
-	}
 	if err := f.Sync(); err != nil {
 		return nil, err
 	}
@@ -235,6 +237,48 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 	}
 
 	return info, nil
+}
+
+// cloneableSourceFile returns the underlying *os.File if rd is a regular file
+// positioned at offset 0, making it eligible for a whole-file copy-on-write clone.
+func cloneableSourceFile(rd io.Reader) *os.File {
+	if !cloneSupported {
+		return nil
+	}
+	f, ok := rd.(*os.File)
+	if !ok || f == nil {
+		return nil
+	}
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		return nil
+	}
+	off, err := f.Seek(0, io.SeekCurrent)
+	if err != nil || off != 0 {
+		return nil
+	}
+	return f
+}
+
+// copyTempLTXFile creates tmpFilename with fileInfo permissions/ownership and
+// streams fullReader into it. On error, it closes and removes tmpFilename.
+func copyTempLTXFile(tmpFilename string, fullReader io.Reader, fileInfo os.FileInfo) (f *os.File, err error) {
+	f, err = internal.CreateFile(tmpFilename, fileInfo)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			_ = f.Close()
+			f = nil
+			_ = os.Remove(tmpFilename)
+		}
+	}()
+
+	if _, err = io.Copy(f, fullReader); err != nil {
+		return nil, err
+	}
+	return f, nil
 }
 
 // DeleteLTXFiles deletes LTX files.
