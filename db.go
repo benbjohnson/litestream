@@ -1,6 +1,7 @@
 package litestream
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
@@ -10,6 +11,7 @@ import (
 	"hash/crc64"
 	"io"
 	"log/slog"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -2447,7 +2449,7 @@ func (db *DB) verifyWithExecutor(ctx context.Context, exec *syncExecutor, proof 
 			proven = info.offset <= fi.Size() && info.offset > WALHeaderSize+frameSize
 		}
 		if proven && !fullyBackfilled {
-			proven, err = db.lastPageMatch(ctx, dec, info.offset-frameSize, frameSize)
+			proven, err = db.lastPageMatch(ctx, dec, ltxFile, info.offset-frameSize, frameSize)
 			if err != nil {
 				return info, fmt.Errorf("verify sealed wal frame: %w", err)
 			}
@@ -2511,7 +2513,7 @@ func (db *DB) verifyWithExecutor(ctx context.Context, exec *syncExecutor, proof 
 	}
 
 	// If we can't verify the last page is in the last LTX file, then we need to snapshot.
-	lastPageMatch, err := db.lastPageMatch(ctx, dec, prevWALOffset, frameSize)
+	lastPageMatch, err := db.lastPageMatch(ctx, dec, ltxFile, prevWALOffset, frameSize)
 	if err != nil {
 		return info, fmt.Errorf("last page match: %w", err)
 	} else if !lastPageMatch {
@@ -2565,7 +2567,7 @@ func (db *DB) walIndexMaxFrame(ctx context.Context, salt1, salt2 uint32) (int, e
 }
 
 // lastPageMatch checks if the last page read in the WAL exists in the last LTX file.
-func (db *DB) lastPageMatch(ctx context.Context, dec *ltx.Decoder, prevWALOffset, frameSize int64) (bool, error) {
+func (db *DB) lastPageMatch(ctx context.Context, dec *ltx.Decoder, r io.ReaderAt, prevWALOffset, frameSize int64) (bool, error) {
 	if prevWALOffset <= WALHeaderSize {
 		return false, nil
 	}
@@ -2585,6 +2587,18 @@ func (db *DB) lastPageMatch(ctx context.Context, dec *ltx.Decoder, prevWALOffset
 
 	if page := db.lastLTXPage; page != nil && page.header == dec.Header() && page.pgno == pgno {
 		return bytes.Equal(data, page.data), nil
+	}
+
+	if r != nil {
+		if pageData, ok, err := readLTXPageByIndex(ctx, r, dec.Header(), pgno); err != nil {
+			return false, err
+		} else if ok {
+			if pageData == nil || !bytes.Equal(data, pageData) {
+				return false, nil
+			}
+			db.lastLTXPage = &verifiedLTXPage{header: dec.Header(), pgno: pgno, data: bytes.Clone(pageData)}
+			return true, nil
+		}
 	}
 
 	// Verify that the last page in the WAL exists in the last LTX file.
@@ -2608,6 +2622,154 @@ func (db *DB) lastPageMatch(ctx context.Context, dec *ltx.Decoder, prevWALOffset
 		}
 		db.lastLTXPage = &verifiedLTXPage{header: dec.Header(), pgno: pgno, data: bytes.Clone(buf)}
 		return true, nil // Page matches
+	}
+}
+
+// readLTXPageByIndex locates and decodes a single page from r using the LTX
+// tail page index without materializing the index map. It returns (data, true, nil)
+// when the page is found, (nil, true, nil) when the index is valid and does not
+// contain pgno, (nil, false, nil) when the index is unavailable or invalid so
+// the caller falls back to sequential decoding, and a non-nil error on context
+// cancellation or stat failure.
+func readLTXPageByIndex(ctx context.Context, r io.ReaderAt, hdr ltx.Header, pgno uint32) ([]byte, bool, error) {
+	if err := context.Cause(ctx); err != nil {
+		return nil, false, err
+	}
+
+	fileSize, err := readerAtSize(r)
+	if err != nil {
+		return nil, false, fmt.Errorf("stat ltx file: %w", err)
+	}
+	// Minimum valid LTX file: header + empty page header + 1-byte index end marker + 8-byte index size + trailer.
+	const minFileSize = ltx.HeaderSize + ltx.PageHeaderSize + 1 + 8 + ltx.TrailerSize
+	if fileSize < minFileSize {
+		return nil, false, nil
+	}
+
+	sizeOffset := fileSize - ltx.TrailerSize - 8
+	var footer [9]byte
+	if n, err := r.ReadAt(footer[:], sizeOffset-1); err != nil && (!errors.Is(err, io.EOF) || n != len(footer)) {
+		return nil, false, nil
+	}
+	if footer[0] != 0 {
+		return nil, false, nil
+	}
+	indexSize := binary.BigEndian.Uint64(footer[1:])
+	maxIndexSize := sizeOffset - ltx.HeaderSize - ltx.PageHeaderSize
+	if indexSize < 1 || indexSize > uint64(maxIndexSize) {
+		return nil, false, nil
+	}
+
+	indexOffset := sizeOffset - int64(indexSize)
+	pageBlockEnd := indexOffset - ltx.PageHeaderSize
+
+	sectionLen := ltx.PageHeaderSize + int64(indexSize)
+	bufSize := int(min(max(sectionLen, 64), 64*1024))
+	br := bufio.NewReaderSize(io.NewSectionReader(r, pageBlockEnd, sectionLen), bufSize)
+
+	var endPageHdr [ltx.PageHeaderSize]byte
+	if _, err := io.ReadFull(br, endPageHdr[:]); err != nil || endPageHdr != ([ltx.PageHeaderSize]byte{}) {
+		return nil, false, nil
+	}
+
+	lockPgno := hdr.LockPgno()
+	var prevPgno uint32
+	prevEnd := int64(ltx.HeaderSize)
+	var pageOffset, pageSize int64
+	var found bool
+	for i := 0; ; i++ {
+		if i&4095 == 0 {
+			if err := context.Cause(ctx); err != nil {
+				return nil, false, err
+			}
+		}
+
+		entryPgno, err := binary.ReadUvarint(br)
+		if err != nil {
+			return nil, false, nil
+		}
+		if entryPgno == 0 {
+			if _, err := br.ReadByte(); !errors.Is(err, io.EOF) {
+				return nil, false, nil
+			}
+			break
+		}
+		if entryPgno > math.MaxUint32 || uint32(entryPgno) <= prevPgno || uint32(entryPgno) > hdr.Commit || uint32(entryPgno) == lockPgno {
+			return nil, false, nil
+		}
+
+		offset, err := binary.ReadUvarint(br)
+		if err != nil {
+			return nil, false, nil
+		}
+		size, err := binary.ReadUvarint(br)
+		if err != nil {
+			return nil, false, nil
+		}
+		if offset > math.MaxInt64 || size > math.MaxInt64 {
+			return nil, false, nil
+		}
+		off, sz := int64(offset), int64(size)
+		if off < prevEnd || sz <= ltx.PageHeaderSize || off > pageBlockEnd-sz {
+			return nil, false, nil
+		}
+		prevPgno = uint32(entryPgno)
+		prevEnd = off + sz
+
+		if prevPgno == pgno {
+			pageOffset, pageSize, found = off, sz, true
+			break
+		}
+		if prevPgno > pgno {
+			break
+		}
+	}
+	if !found {
+		return nil, true, nil
+	}
+
+	if err := context.Cause(ctx); err != nil {
+		return nil, false, err
+	}
+	maxFrameSize := int64(hdr.PageSize)*2 + 1024
+	if pageSize > maxFrameSize {
+		return nil, false, nil
+	}
+
+	frameBuf := make([]byte, pageSize)
+	if n, err := r.ReadAt(frameBuf, pageOffset); err != nil && (!errors.Is(err, io.EOF) || int64(n) != pageSize) {
+		return nil, false, nil
+	}
+	var pageHdr ltx.PageHeader
+	if err := pageHdr.UnmarshalBinary(frameBuf); err != nil || pageHdr.Validate() != nil || pageHdr.Pgno != pgno {
+		return nil, false, nil
+	}
+	if pageHdr.Flags&ltx.PageHeaderFlagSize == 0 {
+		// Legacy LZ4 frame format: fall back to dec.DecodePage, which bounds decompression to hdr.PageSize.
+		return nil, false, nil
+	}
+	if len(frameBuf) < ltx.PageHeaderSize+4 || uint64(binary.BigEndian.Uint32(frameBuf[ltx.PageHeaderSize:])) > uint64(len(frameBuf)-ltx.PageHeaderSize-4) {
+		return nil, false, nil
+	}
+	_, pageData, err := ltx.DecodePageData(frameBuf)
+	if err != nil || uint32(len(pageData)) != hdr.PageSize {
+		return nil, false, nil
+	}
+	return pageData, true, nil
+}
+
+func readerAtSize(r io.ReaderAt) (int64, error) {
+	switch r := r.(type) {
+	case interface{ Stat() (os.FileInfo, error) }:
+		fi, err := r.Stat()
+		if err != nil {
+			return 0, err
+		}
+		return fi.Size(), nil
+	case interface{ Size() int64 }:
+		return r.Size(), nil
+	default:
+		return -1, nil
 	}
 }
 
