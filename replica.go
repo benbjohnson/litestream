@@ -1337,6 +1337,20 @@ func (r *Replica) restorePlanTo(ctx context.Context, w io.Writer, spillDir strin
 		}
 	}
 
+	if len(infos) == 1 && infos[0].MinTXID == 1 {
+		hdr, replay, err := ltx.PeekHeader(&contextReader{ctx: ctx, r: rdrs[0]})
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			return fmt.Errorf("peek snapshot header: %w", err)
+		}
+		rdrs[0] = replay
+		if isDirectSnapshotRestore(infos[0], hdr) {
+			return r.restoreSnapshotDirect(ctx, w, replay)
+		}
+	}
+
 	pr, pw := io.Pipe()
 	done := make(chan struct{})
 	defer func() {
@@ -1372,6 +1386,48 @@ func (r *Replica) restorePlanTo(ctx context.Context, w io.Writer, spillDir strin
 		return fmt.Errorf("flush restored database: %w", err)
 	}
 	return nil
+}
+
+// isDirectSnapshotRestore reports whether a single-file restore plan can bypass
+// the LTX compactor and decode directly into the target database file.
+func isDirectSnapshotRestore(info *ltx.FileInfo, hdr ltx.Header) bool {
+	return hdr.IsSnapshot() &&
+		hdr.MinTXID == info.MinTXID &&
+		hdr.MaxTXID == info.MaxTXID &&
+		hdr.Validate() == nil
+}
+
+func (r *Replica) restoreSnapshotDirect(ctx context.Context, w io.Writer, src io.Reader) error {
+	r.Logger().Debug("decoding snapshot directly")
+
+	out := bufio.NewWriterSize(w, restoreOutputBufferSize)
+	dec := newRestoreDecoder(src)
+	if err := dec.DecodeDatabaseTo(out); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return fmt.Errorf("decode database: %w", err)
+	}
+	trailer := dec.Trailer()
+	if err := trailer.Validate(dec.Header()); err != nil {
+		return fmt.Errorf("validate trailer: %w", err)
+	}
+	if err := out.Flush(); err != nil {
+		return fmt.Errorf("flush restored database: %w", err)
+	}
+	return nil
+}
+
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r *contextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(p)
 }
 
 const followMemorySpoolLimit = 1 << 20
