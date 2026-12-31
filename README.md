@@ -61,7 +61,6 @@ The top-level `shutdown-timeout` configuration setting limits the entire shutdow
 including waiting for startup, an `exec` process, and closing databases and
 replicas. It defaults to `30s`; set a longer duration when final replication needs
 more time.
-Invalid or nonpositive values produce a warning and use the default.
 
 A second SIGINT or SIGTERM interrupts shutdown immediately. A timeout or
 interruption exits with an error because the final replica sync may be incomplete.
