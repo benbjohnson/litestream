@@ -242,6 +242,9 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 // cloneableSourceFile returns the underlying *os.File if rd is a regular file
 // positioned at offset 0, making it eligible for a whole-file copy-on-write clone.
 func cloneableSourceFile(rd io.Reader) *os.File {
+	if !cloneSupported {
+		return nil
+	}
 	f, ok := rd.(*os.File)
 	if !ok || f == nil {
 		return nil

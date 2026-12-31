@@ -12,6 +12,8 @@ import (
 	"github.com/benbjohnson/litestream/internal"
 )
 
+const cloneSupported = true
+
 var linuxIoctlFileClone = unix.IoctlFileClone
 
 func writeTempLTXFile(tmpFilename string, srcFile *os.File, fullReader io.Reader, fileInfo os.FileInfo) (f *os.File, err error) {

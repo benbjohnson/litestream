@@ -13,6 +13,8 @@ import (
 	"github.com/benbjohnson/litestream/internal"
 )
 
+const cloneSupported = true
+
 var darwinFclonefileat = unix.Fclonefileat
 
 func writeTempLTXFile(tmpFilename string, srcFile *os.File, fullReader io.Reader, fileInfo os.FileInfo) (*os.File, error) {
@@ -79,7 +81,7 @@ func cloneTempLTXFile(tmpFilename string, srcFile *os.File, fileInfo os.FileInfo
 		}
 	}()
 
-	f, err = os.Open(tmpFilename)
+	f, err = os.OpenFile(tmpFilename, os.O_RDONLY|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, err
 	}
