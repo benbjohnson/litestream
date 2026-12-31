@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"cloud.google.com/go/storage"
 	"github.com/fsouza/fake-gcs-server/fakestorage"
 	"github.com/superfly/ltx"
+	"google.golang.org/api/option"
 
 	"github.com/benbjohnson/litestream"
 )
@@ -360,4 +362,105 @@ func TestReplicaClient_InitUsesJSONReadsAgainstEmulator(t *testing.T) {
 			t.Fatalf("OpenLTXFile error = %v, want %v", err, os.ErrNotExist)
 		}
 	})
+}
+
+func TestReplicaClient_DeleteLTXFilesRetries503(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		secondStatus int
+	}{
+		{name: "503 then 204", secondStatus: http.StatusNoContent},
+		{name: "503 then 404", secondStatus: http.StatusNotFound},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var deletes, nonDeletes atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodDelete {
+					nonDeletes.Add(1)
+					t.Errorf("unexpected %s request to %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusMethodNotAllowed)
+					return
+				}
+				if deletes.Add(1) == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				w.WriteHeader(tt.secondStatus)
+			}))
+			t.Cleanup(srv.Close)
+
+			client, err := storage.NewClient(t.Context(), option.WithEndpoint(srv.URL), option.WithoutAuthentication())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := client.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+
+			c := NewReplicaClient()
+			c.client, c.bkt = client, client.Bucket("bucket")
+
+			if err := c.DeleteLTXFiles(t.Context(), []*ltx.FileInfo{{Level: 0, MinTXID: 1, MaxTXID: 1}}); err != nil {
+				t.Fatalf("DeleteLTXFiles failed after %d delete request(s): %v", deletes.Load(), err)
+			}
+			if got := nonDeletes.Load(); got != 0 {
+				t.Fatalf("non-DELETE requests = %d, want 0", got)
+			}
+			if got := deletes.Load(); got != 2 {
+				t.Fatalf("DELETE requests = %d, want 2", got)
+			}
+		})
+	}
+}
+
+func TestReplicaClient_DeleteAllRetries503(t *testing.T) {
+	var lists, deletes, unexpected atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/o"):
+			lists.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"items":[{"name":"test/ltx/0/0000000000000001-0000000000000001.ltx"}]}`)
+		case r.Method == http.MethodDelete:
+			if deletes.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			unexpected.Add(1)
+			t.Errorf("unexpected %s request to %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	client, err := storage.NewClient(t.Context(), option.WithEndpoint(srv.URL), option.WithoutAuthentication())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := client.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	c := NewReplicaClient()
+	c.Path = "test"
+	c.client, c.bkt = client, client.Bucket("bucket")
+
+	if err := c.DeleteAll(t.Context()); err != nil {
+		t.Fatalf("DeleteAll failed after %d delete request(s): %v", deletes.Load(), err)
+	}
+	if got := lists.Load(); got != 1 {
+		t.Fatalf("LIST requests = %d, want 1", got)
+	}
+	if got := deletes.Load(); got != 2 {
+		t.Fatalf("DELETE requests = %d, want 2", got)
+	}
+	if got := unexpected.Load(); got != 0 {
+		t.Fatalf("unexpected requests = %d, want 0", got)
+	}
 }
