@@ -2,6 +2,7 @@ package main_test
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,7 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/benbjohnson/litestream"
 	main "github.com/benbjohnson/litestream/cmd/litestream"
+	"github.com/benbjohnson/litestream/file"
+	"github.com/benbjohnson/litestream/internal/testingutil"
 )
 
 func TestReplicateCommand_ParseFlags_OnceFlags(t *testing.T) {
@@ -405,6 +409,324 @@ func TestNewMetricsServer(t *testing.T) {
 		srv.Handler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusNotFound {
 			t.Fatalf("GET /debug/pprof/ status = %d, want %d", rec.Code, http.StatusNotFound)
+		}
+	})
+}
+
+func TestReplicateCommand_Run_RestoreIfDBNotExists_OrphanedSidecars(t *testing.T) {
+	queryRowCount := func(t *testing.T, dbPath string) int {
+		t.Helper()
+		sqldb, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatalf("open sqlite %s: %v", dbPath, err)
+		}
+		defer func() {
+			if err := sqldb.Close(); err != nil {
+				t.Errorf("close sqlite %s: %v", dbPath, err)
+			}
+		}()
+
+		var integrity string
+		if err := sqldb.QueryRowContext(t.Context(), `PRAGMA integrity_check`).Scan(&integrity); err != nil {
+			t.Fatalf("integrity_check %s: %v", dbPath, err)
+		}
+		if integrity != "ok" {
+			t.Fatalf("integrity_check %s = %q, want %q", dbPath, integrity, "ok")
+		}
+
+		var count int
+		if err := sqldb.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM t`).Scan(&count); err != nil {
+			t.Fatalf("query count %s: %v", dbPath, err)
+		}
+		return count
+	}
+
+	restoreAndCount := func(t *testing.T, replicaDir string) int {
+		t.Helper()
+		checkPath := filepath.Join(t.TempDir(), "check.db")
+		client := file.NewReplicaClient(replicaDir)
+		r := litestream.NewReplicaWithClient(nil, client)
+		opt := litestream.NewRestoreOptions()
+		opt.OutputPath = checkPath
+		if err := r.Restore(t.Context(), opt); err != nil {
+			t.Fatalf("restore verification db: %v", err)
+		}
+		return queryRowCount(t, checkPath)
+	}
+
+	openFileReplicaDB := func(t *testing.T, dbPath, replicaDir string) *litestream.DB {
+		t.Helper()
+		lsDB := testingutil.NewDB(t, dbPath)
+		lsDB.MonitorInterval = 0
+		lsDB.ShutdownSyncTimeout = 0
+		lsDB.Replica = litestream.NewReplicaWithClient(lsDB, file.NewReplicaClient(replicaDir))
+		lsDB.Replica.MonitorEnabled = false
+		if err := lsDB.Open(); err != nil {
+			t.Fatal(err)
+		}
+		return lsDB
+	}
+
+	wantSidecarErr := func(sidecarPath string) string {
+		return "cannot restore, SQLite sidecar path already exists: " + sidecarPath + "; stop writers and inspect or remove sidecars, or run 'litestream restore -force'"
+	}
+
+	// Setup reproduces issue #1766:
+	// 1. Host A writes 2 rows in WAL mode and replicates to backup.
+	//    A real uncheckpointed -wal file with those 2 rows is left on disk.
+	// 2. Host B restores from backup, writes 3 more rows (5 total), and
+	//    replicates to the same backup.
+	setupIssue1766 := func(t *testing.T) (dbA, replicaDir string, walBytes []byte) {
+		t.Helper()
+		ctx := t.Context()
+		root := t.TempDir()
+		dirA := filepath.Join(root, "a")
+		dirB := filepath.Join(root, "b")
+		replicaDir = filepath.Join(root, "backup")
+		if err := os.MkdirAll(dirA, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(dirB, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		dbA = filepath.Join(dirA, "app.db")
+		lsDB := openFileReplicaDB(t, dbA, replicaDir)
+
+		sqlA := testingutil.MustOpenSQLDB(t, dbA)
+		if _, err := sqlA.ExecContext(ctx, `CREATE TABLE t (v TEXT)`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sqlA.ExecContext(ctx, `INSERT INTO t (v) VALUES ('old'), ('old 2')`); err != nil {
+			t.Fatal(err)
+		}
+		if err := lsDB.SyncAndWait(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// Capture the live WAL file containing the old 2 rows before closing
+		// (closing all SQLite connections may checkpoint the WAL on disk).
+		var err error
+		walBytes, err = os.ReadFile(dbA + "-wal")
+		if err != nil {
+			t.Fatalf("read host A WAL: %v", err)
+		}
+		if len(walBytes) == 0 {
+			t.Fatal("expected non-empty WAL on host A")
+		}
+
+		if err := sqlA.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := lsDB.Close(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// Host B restores from backup, adds 3 more rows (5 total), and replicates.
+		dbB := filepath.Join(dirB, "app.db")
+		rB := litestream.NewReplicaWithClient(nil, file.NewReplicaClient(replicaDir))
+		opt := litestream.NewRestoreOptions()
+		opt.OutputPath = dbB
+		if err := rB.Restore(ctx, opt); err != nil {
+			t.Fatalf("restore host B: %v", err)
+		}
+
+		lsDBB := openFileReplicaDB(t, dbB, replicaDir)
+
+		sqlB := testingutil.MustOpenSQLDB(t, dbB)
+		if _, err := sqlB.ExecContext(ctx, `INSERT INTO t (v) VALUES ('new 1'), ('new 2'), ('new 3')`); err != nil {
+			t.Fatal(err)
+		}
+		if err := lsDBB.SyncAndWait(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := sqlB.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := lsDBB.Close(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		if got := restoreAndCount(t, replicaDir); got != 5 {
+			t.Fatalf("backup row count before host A restart = %d, want 5", got)
+		}
+		return dbA, replicaDir, walBytes
+	}
+
+	t.Run("LeftoverWALRefusesRestoreAndPreservesBackup", func(t *testing.T) {
+		dbA, replicaDir, walBytes := setupIssue1766(t)
+
+		// Remove only app.db, leaving the stale -wal with old 2-row frames.
+		if err := os.Remove(dbA); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dbA+"-wal", walBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		cmd := main.NewReplicateCommand()
+		replicaURL := "file://" + filepath.ToSlash(replicaDir)
+		if err := cmd.ParseFlags(t.Context(), []string{"-once", "-restore-if-db-not-exists", dbA, replicaURL}); err != nil {
+			t.Fatalf("parse flags: %v", err)
+		}
+		err := cmd.Run(t.Context())
+		if err == nil {
+			_ = cmd.Close(t.Context())
+			t.Fatal("expected error when leftover -wal exists next to missing db")
+		}
+		want := wantSidecarErr(dbA + "-wal")
+		if err.Error() != want {
+			t.Fatalf("got error %q, want %q", err.Error(), want)
+		}
+
+		// app.db must not have been created and the stale -wal must be untouched.
+		if _, statErr := os.Stat(dbA); !os.IsNotExist(statErr) {
+			t.Fatalf("expected %s not to exist, stat err=%v", dbA, statErr)
+		}
+		gotWAL, readErr := os.ReadFile(dbA + "-wal")
+		if readErr != nil || string(gotWAL) != string(walBytes) {
+			t.Fatalf("expected leftover -wal to remain untouched, err=%v", readErr)
+		}
+
+		// Backup must still contain all 5 rows (stale WAL was never replayed/backed up).
+		if got := restoreAndCount(t, replicaDir); got != 5 {
+			t.Fatalf("backup row count after refused restore = %d, want 5", got)
+		}
+	})
+
+	t.Run("OrphanedSidecarSuffixes", func(t *testing.T) {
+		// Empty replica dir also verifies first-start refusal before replica access.
+		replicaURL := "file://" + filepath.ToSlash(t.TempDir())
+
+		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+			t.Run(suffix, func(t *testing.T) {
+				dbPath := filepath.Join(t.TempDir(), "app.db")
+				sidecarPath := dbPath + suffix
+				if err := os.WriteFile(sidecarPath, []byte("stale"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				cmd := main.NewReplicateCommand()
+				if err := cmd.ParseFlags(t.Context(), []string{"-once", "-restore-if-db-not-exists", dbPath, replicaURL}); err != nil {
+					t.Fatalf("parse flags: %v", err)
+				}
+				err := cmd.Run(t.Context())
+				want := wantSidecarErr(sidecarPath)
+				if err == nil || err.Error() != want {
+					if err == nil {
+						_ = cmd.Close(t.Context())
+					}
+					t.Fatalf("got error %v, want %q", err, want)
+				}
+				if _, statErr := os.Stat(dbPath); !os.IsNotExist(statErr) {
+					t.Fatalf("expected %s not to exist, stat err=%v", dbPath, statErr)
+				}
+				if buf, readErr := os.ReadFile(sidecarPath); readErr != nil || string(buf) != "stale" {
+					t.Fatalf("sidecar modified: content=%q, err=%v", buf, readErr)
+				}
+			})
+		}
+
+		t.Run("DanglingSymlinkWAL", func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "app.db")
+			sidecarPath := dbPath + "-wal"
+			if err := os.Symlink(filepath.Join(t.TempDir(), "missing-target"), sidecarPath); err != nil {
+				t.Fatal(err)
+			}
+
+			cmd := main.NewReplicateCommand()
+			if err := cmd.ParseFlags(t.Context(), []string{"-once", "-restore-if-db-not-exists", dbPath, replicaURL}); err != nil {
+				t.Fatalf("parse flags: %v", err)
+			}
+			err := cmd.Run(t.Context())
+			want := wantSidecarErr(sidecarPath)
+			if err == nil || err.Error() != want {
+				if err == nil {
+					_ = cmd.Close(t.Context())
+				}
+				t.Fatalf("got error %v, want %q", err, want)
+			}
+		})
+	})
+
+	t.Run("CleanSidecarsRestoresAndPreservesAllRows", func(t *testing.T) {
+		dbA, replicaDir, _ := setupIssue1766(t)
+
+		// Remove app.db and all sidecars cleanly.
+		for _, p := range []string{dbA, dbA + "-wal", dbA + "-shm", dbA + "-journal"} {
+			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+		}
+
+		cmd := main.NewReplicateCommand()
+		replicaURL := "file://" + filepath.ToSlash(replicaDir)
+		if err := cmd.ParseFlags(t.Context(), []string{"-restore-if-db-not-exists", dbA, replicaURL}); err != nil {
+			t.Fatalf("parse flags: %v", err)
+		}
+		if err := cmd.Run(t.Context()); err != nil {
+			t.Fatalf("unexpected error with clean sidecars: %v", err)
+		}
+		if err := cmd.Close(t.Context()); err != nil {
+			t.Fatalf("close: %v", err)
+		}
+
+		if got := queryRowCount(t, dbA); got != 5 {
+			t.Fatalf("restored db row count = %d, want 5", got)
+		}
+		if got := restoreAndCount(t, replicaDir); got != 5 {
+			t.Fatalf("backup row count after clean restore = %d, want 5", got)
+		}
+	})
+
+	t.Run("ExistingDBWithSidecarsSkipsRestore", func(t *testing.T) {
+		replicaDir := t.TempDir()
+		seedPath := filepath.Join(t.TempDir(), "seed.db")
+		lsSeed := openFileReplicaDB(t, seedPath, replicaDir)
+		sqlSeed := testingutil.MustOpenSQLDB(t, seedPath)
+		if _, err := sqlSeed.ExecContext(t.Context(), `CREATE TABLE test (value TEXT); INSERT INTO test (value) VALUES ('from-backup')`); err != nil {
+			t.Fatal(err)
+		}
+		if err := lsSeed.SyncAndWait(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := sqlSeed.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := lsSeed.Close(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		dbPath := filepath.Join(t.TempDir(), "app.db")
+		createWALSQLiteDB(t, dbPath, "local-only")
+		// Ensure a sidecar exists alongside the existing DB.
+		if err := os.WriteFile(dbPath+"-wal", []byte{}, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		cmd := main.NewReplicateCommand()
+		replicaURL := "file://" + filepath.ToSlash(replicaDir)
+		if err := cmd.ParseFlags(t.Context(), []string{"-restore-if-db-not-exists", dbPath, replicaURL}); err != nil {
+			t.Fatalf("parse flags: %v", err)
+		}
+		if err := cmd.Run(t.Context()); err != nil {
+			t.Fatalf("unexpected error when db already exists: %v", err)
+		}
+		if err := cmd.Close(t.Context()); err != nil {
+			t.Fatalf("close: %v", err)
+		}
+
+		sqldb, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatalf("open sqlite %s: %v", dbPath, err)
+		}
+		defer func() { _ = sqldb.Close() }()
+		var val string
+		if err := sqldb.QueryRowContext(t.Context(), `SELECT value FROM test`).Scan(&val); err != nil {
+			t.Fatalf("query local db: %v", err)
+		}
+		if val != "local-only" {
+			t.Fatalf("existing db value = %q, want %q", val, "local-only")
 		}
 	})
 }

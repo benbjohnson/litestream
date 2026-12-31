@@ -56,6 +56,10 @@ type ReplicateCommand struct {
 	// Done channel for interrupt handling during shutdown. When closed,
 	// the shutdown sync retry loop exits and any in-flight sync is cancelled.
 	done <-chan struct{}
+
+	// Optional test hook invoked in restoreIfNeeded after the initial missing-DB
+	// check and before the read-only sidecar preflight check.
+	beforeRestorePreflightFn func()
 }
 
 func NewReplicateCommand() *ReplicateCommand {
@@ -620,16 +624,30 @@ func (c *ReplicateCommand) SetDone(done <-chan struct{}) {
 // restoreIfNeeded restores a database from its replica if the database doesn't
 // exist and the RestoreIfDBNotExists option is enabled. If no backup exists
 // (first start scenario), it returns nil to allow fresh replication to begin.
-func (c *ReplicateCommand) restoreIfNeeded(ctx context.Context, dbConfig *DBConfig) error {
+func (c *ReplicateCommand) restoreIfNeeded(ctx context.Context, dbConfig *DBConfig) (err error) {
 	dbPath, err := expand(dbConfig.Path)
 	if err != nil {
 		return err
 	}
 
-	// Skip if database already exists
-	if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+	// Skip if database already exists.
+	if _, statErr := os.Stat(dbPath); statErr == nil {
 		slog.Info("database exists, skipping restore", "path", dbPath)
 		return nil
+	} else if !os.IsNotExist(statErr) {
+		return fmt.Errorf("cannot access database path: %w", statErr)
+	}
+
+	if c.beforeRestorePreflightFn != nil {
+		c.beforeRestorePreflightFn()
+	}
+
+	// Refuse to restore if orphaned SQLite sidecar files (-wal, -shm, -journal)
+	// exist next to the missing database path, which SQLite would replay on top
+	// of the restored database. This check is strictly read-only so a file
+	// created concurrently at dbPath is never unlinked during preflight.
+	if sidecarErr := checkRestoreSidecars(dbPath); sidecarErr != nil {
+		return sidecarErr
 	}
 
 	// Get replica config (handles both Replica and Replicas fields)
@@ -647,21 +665,37 @@ func (c *ReplicateCommand) restoreIfNeeded(ctx context.Context, dbConfig *DBConf
 	if err != nil {
 		return fmt.Errorf("cannot create replica for restore: %w", err)
 	}
+	defer func() {
+		if closeErr := closeReplicaClient(r.Client); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close replica client: %w", closeErr))
+		}
+	}()
 
 	// Attempt restore
 	opt := litestream.NewRestoreOptions()
 	opt.OutputPath = dbPath
 
 	slog.Info("attempting restore before replication", "path", dbPath)
-	if err := r.Restore(ctx, opt); errors.Is(err, litestream.ErrTxNotAvailable) {
+	if restoreErr := r.Restore(ctx, opt); errors.Is(restoreErr, litestream.ErrTxNotAvailable) {
 		// No backup exists yet (first start) - this is OK
 		slog.Info("no backup found, starting fresh", "path", dbPath)
 		return nil
-	} else if err != nil {
-		return fmt.Errorf("restore failed: %w", err)
+	} else if restoreErr != nil {
+		return fmt.Errorf("restore failed: %w", restoreErr)
 	}
 
 	slog.Info("restore completed", "path", dbPath)
+	return nil
+}
+
+func checkRestoreSidecars(dbPath string) error {
+	sidecars, err := findSQLiteSidecars(dbPath)
+	if err != nil {
+		return err
+	}
+	if len(sidecars) > 0 {
+		return fmt.Errorf("cannot restore, SQLite sidecar path already exists: %s; stop writers and inspect or remove sidecars, or run 'litestream restore -force'", sidecars[0])
+	}
 	return nil
 }
 
