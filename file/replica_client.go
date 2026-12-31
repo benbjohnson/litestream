@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"syscall"
 	"time"
 
 	"github.com/superfly/ltx"
@@ -36,6 +37,7 @@ type ReplicaClient struct {
 
 	Replica *litestream.Replica
 	logger  *slog.Logger
+	linkFn  func(oldname, newname string) error
 }
 
 // NewReplicaClient returns a new instance of ReplicaClient.
@@ -247,13 +249,22 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 			return nil, err
 		}
 	} else {
-		if err := os.Link(tmpFilename, filename); err != nil {
+		link := c.linkFn
+		if link == nil {
+			link = os.Link
+		}
+		if err := link(tmpFilename, filename); err != nil {
 			if errors.Is(err, os.ErrExist) {
 				return nil, fmt.Errorf("file: ltx file already exists %s: %w: %w", filename, litestream.ErrLTXExists, err)
 			}
-			return nil, err
-		}
-		if err := os.Remove(tmpFilename); err != nil && !os.IsNotExist(err) {
+			if isLinkUnsupported(err) {
+				if err := renameIfNotExists(tmpFilename, filename); err != nil {
+					return nil, err
+				}
+			} else {
+				return nil, err
+			}
+		} else if err := os.Remove(tmpFilename); err != nil && !os.IsNotExist(err) {
 			return nil, err
 		}
 	}
@@ -262,6 +273,23 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 	}
 
 	return info, nil
+}
+
+func isLinkUnsupported(err error) bool {
+	return errors.Is(err, errors.ErrUnsupported) ||
+		errors.Is(err, syscall.EPERM) ||
+		errors.Is(err, syscall.EOPNOTSUPP) ||
+		errors.Is(err, syscall.ENOSYS) ||
+		errors.Is(err, syscall.EXDEV)
+}
+
+func renameIfNotExists(tmpFilename, filename string) error {
+	if _, err := os.Stat(filename); err == nil {
+		return fmt.Errorf("file: ltx file already exists %s: %w", filename, litestream.ErrLTXExists)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return os.Rename(tmpFilename, filename)
 }
 
 // DeleteLTXFiles deletes LTX files.

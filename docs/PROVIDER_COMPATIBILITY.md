@@ -18,14 +18,14 @@ levels (`level != SnapshotLevel`, i.e., L0–L8). Full snapshots at `SnapshotLev
 
 | Backend | Non-Snapshot (`L0–L8`) Mechanism | Caveats and Limitations |
 |---------|----------------------------------|-------------------------|
-| **S3 & S3-compatible** | `If-None-Match: *` on `PutObject` and `CompleteMultipartUpload` | Atomic when supported. Legacy S3-compatible servers that return `501 NotImplemented` or ignore `If-None-Match` cannot enforce atomic create-only writes. |
+| **S3 & S3-compatible** | `If-None-Match: *` on `PutObject` and `CompleteMultipartUpload` | Atomic when supported. If an endpoint rejects `If-None-Match` with `501 NotImplemented`, Litestream logs a warning and falls back to unconditional writes for subsequent uploads (servers that ignore or reject `If-None-Match` cannot enforce atomic create-only writes). |
 | **Google Cloud Storage** | `DoesNotExist: true` (`ifGenerationMatch=0`) | Atomic across GCS APIs. |
 | **Azure Blob Storage** | `If-None-Match: *` access condition | Atomic across single-shot and block-list uploads. |
 | **Alibaba Cloud OSS** | `x-oss-forbid-overwrite: true` | Atomic on unversioned buckets. **OSS ignores `x-oss-forbid-overwrite` when bucket versioning is enabled or suspended.** |
 | **SFTP** | `hardlink@openssh.com` (`Link` + `Remove`) | Atomic when the server advertises `hardlink@openssh.com`. Falls back to `Stat` + `Rename` (best-effort TOCTOU window) on servers without that extension. |
 | **WebDAV** | `If-None-Match: *` on non-snapshot `PUT` | Atomic on RFC 7232/9110-compliant WebDAV servers (`412 Precondition Failed`). |
 | **NATS JetStream ObjectStore** | Preflight `GetInfo` before `Put` | NATS ObjectStore lacks an atomic conditional-put API; the preflight check blocks late overwrites of existing objects but leaves a TOCTOU race window for simultaneous writers. |
-| **Local File** | Unique temp file + `os.Link` | Atomic on POSIX and Windows NTFS. |
+| **Local File** | Unique temp file + `os.Link` | Atomic on POSIX and Windows NTFS. Falls back to `Stat` + `Rename` (best-effort TOCTOU window) on filesystems without hard links (e.g., exFAT/FAT or FUSE/network mounts returning `EPERM`/`EOPNOTSUPP`/`ENOSYS`/`EXDEV`). |
 
 ## Provider-Specific Configuration
 

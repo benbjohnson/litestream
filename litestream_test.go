@@ -134,6 +134,16 @@ func TestLTXErrorHints(t *testing.T) {
 			t.Errorf("hint should mention reset command, got: %s", err.Hint)
 		}
 	})
+
+	t.Run("ErrLTXConflict", func(t *testing.T) {
+		err := litestream.NewLTXError("upload", "/path/to/file.ltx", 0, 2, 2, litestream.ErrLTXConflict)
+		if err.Hint == "" {
+			t.Fatal("expected hint for ErrLTXConflict")
+		}
+		if !strings.Contains(err.Hint, "litestream reset") {
+			t.Errorf("hint should mention reset command, got: %s", err.Hint)
+		}
+	})
 }
 
 func TestLTXError_IsAutoRecoverable(t *testing.T) {
@@ -148,6 +158,8 @@ func TestLTXError_IsAutoRecoverable(t *testing.T) {
 		{"ChecksumMismatch", litestream.ErrChecksumMismatch, true},
 		{"WrappedCorrupted", fmt.Errorf("%w: bad data", litestream.ErrLTXCorrupted), true},
 		{"PermissionDenied", os.ErrPermission, false},
+		{"LTXExists", litestream.ErrLTXExists, false},
+		{"LTXConflict", litestream.ErrLTXConflict, false},
 		{"GenericError", errors.New("something went wrong"), false},
 		{"IOError", fmt.Errorf("disk failure: %w", errors.New("EIO")), false},
 	}

@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -95,6 +96,9 @@ type ReplicaClient struct {
 	transport  *http.Transport
 	logger     *slog.Logger
 	rootPrefix internal.RootPrefixResolver
+
+	conditionalPutUnsupported atomic.Bool
+	conditionalPutWarnOnce    sync.Once
 
 	// AWS authentication keys.
 	AccessKeyID     string
@@ -1022,8 +1026,18 @@ func (c *ReplicaClient) uploadSizedLTX(ctx context.Context, level int, key strin
 	if size < partSize || (c.PutObjectContentMD5 && size == partSize) {
 		input.ContentLength = aws.Int64(size)
 		out, err := c.putObject(ctx, input)
+		if err != nil && input.IfNoneMatch != nil && isNotImplemented(err) {
+			c.disableConditionalPut(key, err)
+			if _, seekErr := rs.Seek(start, io.SeekStart); seekErr != nil {
+				return 0, time.Time{}, nil, fmt.Errorf("s3: rewind ltx file %s: %w", key, seekErr)
+			}
+			input = c.putObjectInput(key, level, timestamp)
+			input.Body = rs
+			input.ContentLength = aws.Int64(size)
+			out, err = c.putObject(ctx, input)
+		}
 		if err != nil {
-			if isPreconditionFailedOrConflict(err) {
+			if isLTXPreconditionFailed(err) {
 				return 0, time.Time{}, nil, fmt.Errorf("s3: put object %s: %w: %w", key, litestream.ErrLTXExists, err)
 			}
 			return 0, time.Time{}, nil, fmt.Errorf("s3: put object %s: %w", key, err)
@@ -1034,8 +1048,17 @@ func (c *ReplicaClient) uploadSizedLTX(ctx context.Context, level int, key strin
 	// At or above the part size the uploader splits the seekable body into
 	// section readers without copying it into part buffers.
 	out, err := c.uploader.Upload(ctx, input)
+	if err != nil && input.IfNoneMatch != nil && isNotImplemented(err) {
+		c.disableConditionalPut(key, err)
+		if _, seekErr := rs.Seek(start, io.SeekStart); seekErr != nil {
+			return 0, time.Time{}, nil, fmt.Errorf("s3: rewind ltx file %s: %w", key, seekErr)
+		}
+		input = c.putObjectInput(key, level, timestamp)
+		input.Body = rs
+		out, err = c.uploader.Upload(ctx, input)
+	}
 	if err != nil {
-		if isPreconditionFailedOrConflict(err) {
+		if isLTXPreconditionFailed(err) {
 			return 0, time.Time{}, nil, fmt.Errorf("s3: put object %s: %w: %w", key, litestream.ErrLTXExists, err)
 		}
 		return 0, time.Time{}, nil, fmt.Errorf("s3: upload to %s: %w", key, err)
@@ -1065,8 +1088,15 @@ func (c *ReplicaClient) uploadStreamedLTX(ctx context.Context, level int, key st
 		input.Body = bytes.NewReader(buf.Bytes())
 		input.ContentLength = aws.Int64(size)
 		out, err := c.putObject(ctx, input)
+		if err != nil && input.IfNoneMatch != nil && isNotImplemented(err) {
+			c.disableConditionalPut(key, err)
+			input = c.putObjectInput(key, level, timestamp)
+			input.Body = bytes.NewReader(buf.Bytes())
+			input.ContentLength = aws.Int64(size)
+			out, err = c.putObject(ctx, input)
+		}
 		if err != nil {
-			if isPreconditionFailedOrConflict(err) {
+			if isLTXPreconditionFailed(err) {
 				return 0, time.Time{}, nil, fmt.Errorf("s3: put object %s: %w: %w", key, litestream.ErrLTXExists, err)
 			}
 			return 0, time.Time{}, nil, fmt.Errorf("s3: put object %s: %w", key, err)
@@ -1079,7 +1109,10 @@ func (c *ReplicaClient) uploadStreamedLTX(ctx context.Context, level int, key st
 	input.Body = rc
 	out, err := c.uploader.Upload(ctx, input)
 	if err != nil {
-		if isPreconditionFailedOrConflict(err) {
+		if input.IfNoneMatch != nil && isNotImplemented(err) {
+			c.disableConditionalPut(key, err)
+		}
+		if isLTXPreconditionFailed(err) {
 			return 0, time.Time{}, nil, fmt.Errorf("s3: put object %s: %w: %w", key, litestream.ErrLTXExists, err)
 		}
 		return 0, time.Time{}, nil, fmt.Errorf("s3: upload to %s: %w", key, err)
@@ -1118,7 +1151,7 @@ func (c *ReplicaClient) putObjectInput(key string, level int, timestamp time.Tim
 			MetadataKeyTimestamp: timestamp.Format(time.RFC3339Nano),
 		},
 	}
-	if level != litestream.SnapshotLevel {
+	if level != litestream.SnapshotLevel && !c.conditionalPutUnsupported.Load() {
 		input.IfNoneMatch = aws.String("*")
 	}
 	if c.StorageClass != "" {
@@ -2119,18 +2152,33 @@ func isNotExists(err error) bool {
 	return false
 }
 
-func isPreconditionFailedOrConflict(err error) bool {
-	if apiErr, ok := errors.AsType[smithy.APIError](err); ok {
-		switch apiErr.ErrorCode() {
-		case "PreconditionFailed", "ConditionalRequestConflict":
-			return true
+func (c *ReplicaClient) disableConditionalPut(key string, err error) {
+	c.conditionalPutUnsupported.Store(true)
+	c.conditionalPutWarnOnce.Do(func() {
+		if c.logger != nil {
+			c.logger.Warn("s3 endpoint does not support If-None-Match conditional writes; falling back to unconditional writes",
+				"key", key,
+				"error", err)
 		}
+	})
+}
+
+func isLTXPreconditionFailed(err error) bool {
+	if apiErr, ok := errors.AsType[smithy.APIError](err); ok && apiErr.ErrorCode() == "PreconditionFailed" {
+		return true
 	}
 	if respErr, ok := errors.AsType[*smithyhttp.ResponseError](err); ok {
-		switch respErr.HTTPStatusCode() {
-		case http.StatusPreconditionFailed, http.StatusConflict:
-			return true
-		}
+		return respErr.HTTPStatusCode() == http.StatusPreconditionFailed
+	}
+	return false
+}
+
+func isNotImplemented(err error) bool {
+	if apiErr, ok := errors.AsType[smithy.APIError](err); ok && apiErr.ErrorCode() == "NotImplemented" {
+		return true
+	}
+	if respErr, ok := errors.AsType[*smithyhttp.ResponseError](err); ok {
+		return respErr.HTTPStatusCode() == http.StatusNotImplemented
 	}
 	return false
 }

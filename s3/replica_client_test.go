@@ -5137,12 +5137,12 @@ func TestReplicaClient_WriteLTXFile_NoOverwrite(t *testing.T) {
 			conflictCode:   "PreconditionFailed",
 		},
 		{
-			name:           "SinglePart_Streamed_409ConditionalRequestConflict",
+			name:           "SinglePart_Streamed_412PreconditionFailed",
 			payloadSize1:   4096,
 			payloadSize2:   2048,
 			streamed:       true,
-			conflictStatus: http.StatusConflict,
-			conflictCode:   "ConditionalRequestConflict",
+			conflictStatus: http.StatusPreconditionFailed,
+			conflictCode:   "PreconditionFailed",
 		},
 		{
 			name:           "Multipart_Seekable_412PreconditionFailed",
@@ -5153,13 +5153,13 @@ func TestReplicaClient_WriteLTXFile_NoOverwrite(t *testing.T) {
 			conflictCode:   "PreconditionFailed",
 		},
 		{
-			name:           "Multipart_Streamed_409ConditionalRequestConflict",
+			name:           "Multipart_Streamed_412PreconditionFailed",
 			partSize:       manager.MinUploadPartSize,
 			payloadSize1:   int(manager.MinUploadPartSize) + 1024,
 			payloadSize2:   int(manager.MinUploadPartSize) + 512,
 			streamed:       true,
-			conflictStatus: http.StatusConflict,
-			conflictCode:   "ConditionalRequestConflict",
+			conflictStatus: http.StatusPreconditionFailed,
+			conflictCode:   "PreconditionFailed",
 		},
 	}
 
@@ -5304,6 +5304,209 @@ func TestReplicaClient_WriteLTXFile_AllowsSnapshotOverwrite(t *testing.T) {
 
 		if got := readObject(t, c, litestream.SnapshotLevel, 1, 5); !bytes.Equal(got, secondData) {
 			t.Fatalf("snapshot not overwritten: got %d bytes, want %d bytes", len(got), len(secondData))
+		}
+	})
+}
+
+func TestReplicaClient_WriteLTXFile_409ConditionalRequestConflictNotExists(t *testing.T) {
+	srv := newConditionalS3Server(t, http.StatusConflict, "ConditionalRequestConflict")
+	c := newTestReplicaClient(t, srv.srv)
+
+	firstData := mustLTXWithSize(t, 4096)
+	secondData := mustLTXWithSize(t, 2048)
+
+	if _, err := c.WriteLTXFile(t.Context(), 0, 1, 1, bytes.NewReader(firstData)); err != nil {
+		t.Fatalf("first WriteLTXFile() error: %v", err)
+	}
+	_, err := c.WriteLTXFile(t.Context(), 0, 1, 1, bytes.NewReader(secondData))
+	if err == nil {
+		t.Fatal("expected error on HTTP 409 ConditionalRequestConflict, got nil")
+	}
+	if errors.Is(err, litestream.ErrLTXExists) || errors.Is(err, os.ErrExist) {
+		t.Fatalf("HTTP 409 ConditionalRequestConflict must not map to ErrLTXExists: %v", err)
+	}
+}
+
+func TestReplicaClient_WriteLTXFile_501NotImplementedFallback(t *testing.T) {
+	newNotImplementedServer := func(t *testing.T) (*httptest.Server, *sync.Mutex, *[]string, *[]string, map[string][]byte) {
+		t.Helper()
+		var mu sync.Mutex
+		objects := make(map[string][]byte)
+		uploads := make(map[string]map[int][]byte)
+		uploadCounter := 0
+		var putHeaders []string
+		var compHeaders []string
+
+		extractKey := func(r *http.Request) string {
+			key := strings.TrimPrefix(r.URL.EscapedPath(), "/test-bucket/")
+			if unesc, err := url.PathUnescape(key); err == nil {
+				return unesc
+			}
+			return key
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer r.Body.Close()
+			q := r.URL.Query()
+			key := extractKey(r)
+
+			switch {
+			case r.Method == http.MethodPost && q.Has("uploads"):
+				_, _ = io.Copy(io.Discard, r.Body)
+				mu.Lock()
+				uploadCounter++
+				uploadID := fmt.Sprintf("upload-%d", uploadCounter)
+				uploads[uploadID] = make(map[int][]byte)
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/xml")
+				fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult><Bucket>test-bucket</Bucket><Key>%s</Key><UploadId>%s</UploadId></InitiateMultipartUploadResult>`, key, uploadID)
+
+			case r.Method == http.MethodPut && q.Get("partNumber") != "":
+				body, _ := io.ReadAll(r.Body)
+				partNum, _ := strconv.Atoi(q.Get("partNumber"))
+				mu.Lock()
+				uploads[q.Get("uploadId")][partNum] = body
+				mu.Unlock()
+				w.Header().Set("ETag", fmt.Sprintf(`"part-%d"`, partNum))
+				w.WriteHeader(http.StatusOK)
+
+			case r.Method == http.MethodPost && q.Get("uploadId") != "":
+				_, _ = io.Copy(io.Discard, r.Body)
+				inm := r.Header.Get("If-None-Match")
+				mu.Lock()
+				compHeaders = append(compHeaders, inm)
+				if inm != "" {
+					mu.Unlock()
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(http.StatusNotImplemented)
+					_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>NotImplemented</Code><Message>If-None-Match is not implemented</Message></Error>`)
+					return
+				}
+				parts := uploads[q.Get("uploadId")]
+				var partNums []int
+				for n := range parts {
+					partNums = append(partNums, n)
+				}
+				slices.Sort(partNums)
+				var assembled []byte
+				for _, n := range partNums {
+					assembled = append(assembled, parts[n]...)
+				}
+				objects[key] = assembled
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/xml")
+				fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult><Bucket>test-bucket</Bucket><Key>%s</Key><ETag>"mp-etag"</ETag></CompleteMultipartUploadResult>`, key)
+
+			case r.Method == http.MethodDelete && q.Get("uploadId") != "":
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.WriteHeader(http.StatusNoContent)
+
+			case r.Method == http.MethodPut:
+				body, _ := io.ReadAll(r.Body)
+				inm := r.Header.Get("If-None-Match")
+				mu.Lock()
+				putHeaders = append(putHeaders, inm)
+				if inm != "" {
+					mu.Unlock()
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(http.StatusNotImplemented)
+					_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>NotImplemented</Code><Message>If-None-Match is not implemented</Message></Error>`)
+					return
+				}
+				objects[key] = body
+				mu.Unlock()
+				w.Header().Set("ETag", `"put-etag"`)
+				w.WriteHeader(http.StatusOK)
+
+			default:
+				w.WriteHeader(http.StatusMethodNotAllowed)
+			}
+		}))
+		t.Cleanup(srv.Close)
+		return srv, &mu, &putHeaders, &compHeaders, objects
+	}
+
+	t.Run("SinglePart_Seekable", func(t *testing.T) {
+		srv, mu, putHeaders, _, objects := newNotImplementedServer(t)
+		c := newTestReplicaClient(t, srv)
+
+		data1 := mustLTXWithSize(t, 4096)
+		data2 := mustLTXWithSize(t, 2048)
+
+		if _, err := c.WriteLTXFile(t.Context(), 0, 1, 1, bytes.NewReader(data1)); err != nil {
+			t.Fatalf("first WriteLTXFile() error: %v", err)
+		}
+		if _, err := c.WriteLTXFile(t.Context(), 0, 2, 2, bytes.NewReader(data2)); err != nil {
+			t.Fatalf("second WriteLTXFile() error: %v", err)
+		}
+
+		mu.Lock()
+		gotHeaders := slices.Clone(*putHeaders)
+		got1 := slices.Clone(objects["replica/0000/0000000000000001-0000000000000001.ltx"])
+		got2 := slices.Clone(objects["replica/0000/0000000000000002-0000000000000002.ltx"])
+		mu.Unlock()
+
+		// First upload tries "*", receives 501, retries without header; second upload
+		// omits If-None-Match immediately.
+		wantHeaders := []string{"*", "", ""}
+		if !slices.Equal(gotHeaders, wantHeaders) {
+			t.Fatalf("PutObject If-None-Match headers = %v, want %v", gotHeaders, wantHeaders)
+		}
+		if !bytes.Equal(got1, data1) || !bytes.Equal(got2, data2) {
+			t.Fatalf("uploaded payloads did not match input")
+		}
+	})
+
+	t.Run("SinglePart_Streamed", func(t *testing.T) {
+		srv, mu, putHeaders, _, objects := newNotImplementedServer(t)
+		c := newTestReplicaClient(t, srv)
+
+		data := mustLTXWithSize(t, 4096)
+		pr, pw := io.Pipe()
+		go func() {
+			_, err := pw.Write(data)
+			_ = pw.CloseWithError(err)
+		}()
+
+		if _, err := c.WriteLTXFile(t.Context(), 0, 1, 1, pr); err != nil {
+			t.Fatalf("streamed WriteLTXFile() error: %v", err)
+		}
+
+		mu.Lock()
+		gotHeaders := slices.Clone(*putHeaders)
+		got := slices.Clone(objects["replica/0000/0000000000000001-0000000000000001.ltx"])
+		mu.Unlock()
+
+		wantHeaders := []string{"*", ""}
+		if !slices.Equal(gotHeaders, wantHeaders) {
+			t.Fatalf("PutObject If-None-Match headers = %v, want %v", gotHeaders, wantHeaders)
+		}
+		if !bytes.Equal(got, data) {
+			t.Fatalf("uploaded payload did not match input")
+		}
+	})
+
+	t.Run("Multipart_Seekable", func(t *testing.T) {
+		srv, mu, _, compHeaders, objects := newNotImplementedServer(t)
+		c := newTestReplicaClient(t, srv)
+		c.PartSize = manager.MinUploadPartSize
+
+		data := mustLTXWithSize(t, int(manager.MinUploadPartSize)+1024)
+		if _, err := c.WriteLTXFile(t.Context(), 0, 1, 1, bytes.NewReader(data)); err != nil {
+			t.Fatalf("multipart WriteLTXFile() error: %v", err)
+		}
+
+		mu.Lock()
+		gotHeaders := slices.Clone(*compHeaders)
+		got := slices.Clone(objects["replica/0000/0000000000000001-0000000000000001.ltx"])
+		mu.Unlock()
+
+		wantHeaders := []string{"*", ""}
+		if !slices.Equal(gotHeaders, wantHeaders) {
+			t.Fatalf("CompleteMultipartUpload If-None-Match headers = %v, want %v", gotHeaders, wantHeaders)
+		}
+		if !bytes.Equal(got, data) {
+			t.Fatalf("uploaded multipart payload did not match input")
 		}
 	})
 }

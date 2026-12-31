@@ -1113,6 +1113,9 @@ func (db *DB) SyncStatus(ctx context.Context) (SyncStatus, error) {
 	if err != nil {
 		return SyncStatus{}, fmt.Errorf("remote position: %w", err)
 	}
+	if err := db.Replica.verifyRemoteHead(ctx, remotePos.TXID); err != nil {
+		return SyncStatus{}, err
+	}
 
 	return SyncStatus{
 		LocalTXID:  localPos.TXID,

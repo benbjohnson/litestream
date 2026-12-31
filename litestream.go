@@ -100,6 +100,10 @@ func NewLTXError(op, path string, level int, minTXID, maxTXID uint64, err error)
 			"Run 'litestream reset <db>' or delete the .sqlite-litestream directory and restart."
 	} else if errors.Is(err, ErrLTXCorrupted) || errors.Is(err, ErrChecksumMismatch) {
 		ltxErr.Hint = "LTX file is corrupted. Delete the .sqlite-litestream directory and restart to recover from replica."
+	} else if errors.Is(err, ErrLTXConflict) {
+		ltxErr.Hint = "Remote LTX file already exists with different content (e.g., from a late upload or another writer). " +
+			"Ensure only one Litestream instance is replicating to this destination, then run 'litestream reset <db>' " +
+			"to re-baseline from the current database or remove the conflicting remote LTX file."
 	}
 
 	return ltxErr
