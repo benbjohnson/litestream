@@ -89,7 +89,7 @@ func TestRegisterCommand_Run(t *testing.T) {
 		backupDir := filepath.Join(t.TempDir(), "backup")
 
 		cmd := &main.RegisterCommand{}
-		err := cmd.Run(context.Background(), []string{"-socket", server.SocketPath, "-replica", "file://" + backupDir, dbPath})
+		err := cmd.Run(context.Background(), []string{"-socket", server.SocketPath, "-replica", testingutil.FileURL(backupDir), dbPath})
 		if err != nil {
 			t.Errorf("unexpected error: %v", err)
 		}
@@ -123,7 +123,7 @@ func TestRegisterCommand_Run(t *testing.T) {
 
 		cmd := &main.RegisterCommand{}
 		output := captureStdout(t, func() {
-			err := cmd.Run(context.Background(), []string{"-socket", server.SocketPath, "-replica", "file://" + backupDir, db.Path()})
+			err := cmd.Run(context.Background(), []string{"-socket", server.SocketPath, "-replica", testingutil.FileURL(backupDir), db.Path()})
 			if err != nil {
 				t.Errorf("unexpected error: %v", err)
 			}
@@ -156,7 +156,7 @@ func TestRegisterCommand_Run(t *testing.T) {
 		db, sqldb := testingutil.MustOpenDBs(t)
 		testingutil.MustCloseDBs(t, db, sqldb)
 		backupDir := filepath.Join(t.TempDir(), "backup")
-		replicaURL := "file://" + backupDir
+		replicaURL := testingutil.FileURL(backupDir)
 
 		output := captureStdout(t, func() {
 			cmd := &main.RegisterCommand{}
@@ -204,7 +204,7 @@ func TestRegisterCommand_Run(t *testing.T) {
 
 		output := captureStdout(t, func() {
 			cmd := &main.RegisterCommand{}
-			err := cmd.Run(context.Background(), []string{"-json", "-socket", server.SocketPath, "-replica", "file://" + t.TempDir(), db.Path()})
+			err := cmd.Run(context.Background(), []string{"-json", "-socket", server.SocketPath, "-replica", testingutil.FileURL(t.TempDir()), db.Path()})
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}

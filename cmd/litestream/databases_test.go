@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	main "github.com/benbjohnson/litestream/cmd/litestream"
+	"github.com/benbjohnson/litestream/internal/testingutil"
 )
 
 func TestDatabasesCommand_Run(t *testing.T) {
@@ -36,7 +37,7 @@ func TestDatabasesCommand_Run(t *testing.T) {
     pattern: "*.db"
     recursive: true
     replica:
-      url: file://` + filepath.Join(dir, "replica") + `
+      url: ` + testingutil.FileURL(filepath.Join(dir, "replica")) + `
 `
 		if err := os.WriteFile(configPath, []byte(config), 0644); err != nil {
 			t.Fatal(err)
@@ -75,7 +76,7 @@ func TestDatabasesCommand_Run(t *testing.T) {
 		config := `dbs:
   - path: ` + dbPath + `
     replicas:
-      - url: file://` + filepath.Join(dir, "replica") + `
+      - url: ` + testingutil.FileURL(filepath.Join(dir, "replica")) + `
 `
 		if err := os.WriteFile(configPath, []byte(config), 0644); err != nil {
 			t.Fatal(err)
@@ -117,7 +118,7 @@ func TestDatabasesCommand_Run(t *testing.T) {
 		withStdin(t, `dbs:
   - path: `+dbPath+`
     replicas:
-      - url: file://`+filepath.Join(dir, "replica")+`
+      - url: `+testingutil.FileURL(filepath.Join(dir, "replica"))+`
 `)
 
 		output := captureStdout(t, func() {

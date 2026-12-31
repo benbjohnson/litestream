@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"testing"
 
@@ -17,7 +19,11 @@ var testSocketCounter atomic.Uint64
 func testSocketPath(t *testing.T) string {
 	t.Helper()
 	n := testSocketCounter.Add(1)
-	path := fmt.Sprintf("/tmp/ls-cmd-test-%d.sock", n)
+	dir := "/tmp"
+	if runtime.GOOS == "windows" {
+		dir = os.TempDir()
+	}
+	path := filepath.Join(dir, fmt.Sprintf("ls-cmd-test-%d-%d.sock", os.Getpid(), n))
 	t.Cleanup(func() { os.Remove(path) })
 	return path
 }

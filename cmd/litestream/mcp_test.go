@@ -27,6 +27,7 @@ import (
 
 	"github.com/benbjohnson/litestream"
 	"github.com/benbjohnson/litestream/file"
+	"github.com/benbjohnson/litestream/internal/testingutil"
 )
 
 func setupMCPFixture(t *testing.T, dbName string) (dbPath, replicaDir, configPath string) {
@@ -284,7 +285,7 @@ func TestMCPInProcessToolsWithoutPATH(t *testing.T) {
 			t.Fatal("expected LTX files for configured DB path")
 		}
 
-		urlRes := callMCPTool(t, session, "litestream_ltx", map[string]any{"path": "file://" + replicaDir})
+		urlRes := callMCPTool(t, session, "litestream_ltx", map[string]any{"path": testingutil.FileURL(replicaDir)})
 		urlFiles := urlRes.StructuredContent.(map[string]any)["files"].([]any)
 		if len(urlFiles) != len(files) {
 			t.Fatalf("URL LTX file count=%d, want %d", len(urlFiles), len(files))
@@ -345,7 +346,7 @@ func TestMCPInProcessToolsWithoutPATH(t *testing.T) {
 
 		legacyOut := filepath.Join(t.TempDir(), "legacy.db")
 		legacyRes := callMCPTool(t, session, "litestream_restore", map[string]any{
-			"path": "file://" + replicaDir,
+			"path": testingutil.FileURL(replicaDir),
 			"o":    legacyOut,
 		})
 		if legacyRes.StructuredContent.(map[string]any)["db_path"] != legacyOut {
@@ -357,7 +358,7 @@ func TestMCPInProcessToolsWithoutPATH(t *testing.T) {
 		emptyReplica := t.TempDir()
 		outPath := filepath.Join(t.TempDir(), "empty.db")
 		res := callMCPTool(t, session, "litestream_restore", map[string]any{
-			"path":              "file://" + emptyReplica,
+			"path":              testingutil.FileURL(emptyReplica),
 			"output":            outPath,
 			"if_replica_exists": true,
 		})
@@ -392,7 +393,7 @@ func TestMCPInProcessToolsWithoutPATH(t *testing.T) {
 			t.Fatal(err)
 		}
 		planRes := callMCPTool(t, session, "litestream_restore_plan", map[string]any{
-			"path":   "file://" + replicaDir,
+			"path":   testingutil.FileURL(replicaDir),
 			"output": existingOut,
 		})
 		sc := planRes.StructuredContent.(map[string]any)
@@ -411,13 +412,13 @@ func TestMCPInProcessToolsWithoutPATH(t *testing.T) {
 			t.Fatal(err)
 		}
 		callMCPToolError(t, session, "litestream_restore_plan", map[string]any{
-			"path":   "file://" + replicaDir,
+			"path":   testingutil.FileURL(replicaDir),
 			"output": existingOut,
 		}, "legacy v0.3")
 
 		maxTXID := sc["max_txid"].(string)
 		txidPlan := callMCPTool(t, session, "litestream_restore_plan", map[string]any{
-			"path":   "file://" + replicaDir,
+			"path":   testingutil.FileURL(replicaDir),
 			"output": existingOut,
 			"txid":   maxTXID,
 		})
@@ -1190,8 +1191,8 @@ func TestMCPRemotePolicyInProcess(t *testing.T) {
 		AuthToken:         "secret-token",
 		AllowedRestoreDir: allowedDir,
 	})
-	callMCPToolError(t, session, "litestream_ltx", map[string]any{"path": "file://" + replicaDir}, "replica URLs are not permitted")
-	callMCPToolError(t, session, "litestream_restore", map[string]any{"path": "file://" + replicaDir, "output": filepath.Join(allowedDir, "ok.db")}, "replica URLs are not permitted")
+	callMCPToolError(t, session, "litestream_ltx", map[string]any{"path": testingutil.FileURL(replicaDir)}, "replica URLs are not permitted")
+	callMCPToolError(t, session, "litestream_restore", map[string]any{"path": testingutil.FileURL(replicaDir), "output": filepath.Join(allowedDir, "ok.db")}, "replica URLs are not permitted")
 	callMCPToolError(t, session, "litestream_restore", map[string]any{"path": dbPath, "output": filepath.Join(outsideDir, "bad.db")}, "outside allowed restore directory")
 	callMCPToolError(t, session, "litestream_restore", map[string]any{"path": dbPath}, "outside allowed restore directory")
 

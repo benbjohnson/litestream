@@ -488,7 +488,7 @@ func TestReplicateShutdown(t *testing.T) {
 			}
 			if tt.mode == "file" || tt.mode == "exec-graceful" {
 				restored := filepath.Join(dir, "restored.db")
-				if err := (&RestoreCommand{}).Run(t.Context(), []string{"-o", restored, "file://" + filepath.Join(dir, "replica")}); err != nil {
+				if err := (&RestoreCommand{}).Run(t.Context(), []string{"-o", restored, testingutil.FileURL(filepath.Join(dir, "replica"))}); err != nil {
 					t.Fatal(err)
 				}
 				db, err := sql.Open("sqlite", restored)

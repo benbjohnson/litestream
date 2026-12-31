@@ -126,7 +126,7 @@ jobs:
         with:
           go-version-file: "go.mod"
 
-      - run: go test -v ./internal
+      - run: go test -v ./internal ./cmd/litestream
 
   docker-smoke-test:
     name: Docker Smoke Test
