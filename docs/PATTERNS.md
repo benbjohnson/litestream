@@ -166,7 +166,7 @@ r.pos = pos   // Writing with RLock!
 
 ## Resumable Reader Pattern
 
-During restore, LTX file streams from S3/Tigris may sit idle while the compactor processes lower-numbered pages from the snapshot. Storage providers close these idle connections, causing "unexpected EOF" errors.
+During restore, LTX file streams from S3/Tigris may sit idle while restore processes lower-numbered pages from the snapshot. Storage providers close these idle connections, causing "unexpected EOF" errors.
 
 The `ResumableReader` (`internal/resumable_reader.go`) wraps `io.ReadCloser` with automatic reconnection:
 
