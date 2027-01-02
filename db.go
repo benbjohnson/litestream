@@ -49,6 +49,9 @@ const (
 	// Buffer size for staged LTX writes during full snapshot capture.
 	snapshotLTXWriteBufferSize = 1 << 20
 
+	// Buffer size for verifying the newest L0 LTX file in DB.Pos.
+	posVerifyReadBufferSize = 64 << 10
+
 	// Sync error backoff configuration.
 	// When sync errors occur repeatedly (e.g., disk full), backoff doubles each time.
 	DefaultSyncBackoffMax = 5 * time.Minute  // Maximum backoff between retries
@@ -762,7 +765,11 @@ func (db *DB) deleteLocalLTXFile(level int, minTXID, maxTXID ltx.TXID) error {
 		return err
 	}
 	if level == 0 {
-		db.invalidatePosCache()
+		db.pos.Lock()
+		if db.pos.value != nil && maxTXID >= db.pos.value.TXID {
+			db.pos.value = nil
+		}
+		db.pos.Unlock()
 	}
 	return nil
 }
@@ -1027,7 +1034,7 @@ func (db *DB) Pos() (ltx.Pos, error) {
 	}
 	defer func() { _ = f.Close() }()
 
-	dec := ltx.NewDecoder(f)
+	dec := ltx.NewDecoder(bufio.NewReaderSize(f, posVerifyReadBufferSize))
 	if err := dec.Verify(); err != nil {
 		return ltx.Pos{}, NewLTXError("verify", ltxPath, 0, uint64(minTXID), uint64(maxTXID), fmt.Errorf("%w: %w", ErrLTXCorrupted, err))
 	}
