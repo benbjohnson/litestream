@@ -34,6 +34,9 @@ const (
 	// metadataConcurrency caps concurrent LTX header reads when listing with
 	// useMetadata. It is below S3's 50 because WebDAV servers are often small.
 	metadataConcurrency = 10
+
+	// deleteConcurrency caps concurrent DELETE requests in DeleteLTXFiles.
+	deleteConcurrency = 10
 )
 
 var _ litestream.ReplicaClient = (*ReplicaClient)(nil)
@@ -396,17 +399,30 @@ func (c *ReplicaClient) DeleteLTXFiles(ctx context.Context, a []*ltx.FileInfo) e
 	if err != nil {
 		return err
 	}
-
-	for _, info := range a {
-		filename := litestream.LTXFilePath(c.Path, info.Level, info.MinTXID, info.MaxTXID)
-
-		c.logger.Debug("deleting ltx file", "level", info.Level, "minTXID", info.MinTXID, "maxTXID", info.MaxTXID, "path", filename)
-
-		if err := client.Remove(filename); err != nil && !os.IsNotExist(err) && !gowebdav.IsErrNotFound(err) {
-			return fmt.Errorf("webdav: cannot delete ltx file %q: %w", filename, err)
-		}
-		internal.OperationTotalCounterVec.WithLabelValues(ReplicaClientType, "DELETE").Inc()
+	if len(a) == 0 {
+		return nil
 	}
 
-	return nil
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(deleteConcurrency)
+
+	for _, info := range a {
+		g.Go(func() error {
+			if err := gctx.Err(); err != nil {
+				return err
+			}
+
+			filename := litestream.LTXFilePath(c.Path, info.Level, info.MinTXID, info.MaxTXID)
+
+			c.logger.Debug("deleting ltx file", "level", info.Level, "minTXID", info.MinTXID, "maxTXID", info.MaxTXID, "path", filename)
+
+			if err := client.Remove(filename); err != nil && !os.IsNotExist(err) && !gowebdav.IsErrNotFound(err) {
+				return fmt.Errorf("webdav: cannot delete ltx file %q: %w", filename, err)
+			}
+			internal.OperationTotalCounterVec.WithLabelValues(ReplicaClientType, "DELETE").Inc()
+			return nil
+		})
+	}
+
+	return g.Wait()
 }

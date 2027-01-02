@@ -19,6 +19,7 @@ import (
 	"github.com/pkg/sftp"
 	"github.com/superfly/ltx"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/benbjohnson/litestream"
 	"github.com/benbjohnson/litestream/internal"
@@ -34,6 +35,9 @@ const ReplicaClientType = "sftp"
 // Default settings for replica client.
 const (
 	DefaultDialTimeout = 30 * time.Second
+
+	// deleteConcurrency bounds concurrent SFTP remove requests in DeleteLTXFiles.
+	deleteConcurrency = 16
 )
 
 var _ litestream.ReplicaClient = (*ReplicaClient)(nil)
@@ -470,18 +474,32 @@ func (c *ReplicaClient) DeleteLTXFiles(ctx context.Context, a []*ltx.FileInfo) (
 	}
 	defer func() { c.discardConnIfLost(conn, err) }()
 
-	for _, info := range a {
-		filename := litestream.LTXFilePath(c.Path, info.Level, info.MinTXID, info.MaxTXID)
-
-		c.logger.Debug("deleting ltx file", "level", info.Level, "minTXID", info.MinTXID, "maxTXID", info.MaxTXID, "path", filename)
-
-		if err := conn.sftp.Remove(filename); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("sftp: cannot delete ltx file %q: %w", filename, err)
-		}
-		internal.OperationTotalCounterVec.WithLabelValues(ReplicaClientType, "DELETE").Inc()
+	if len(a) == 0 {
+		return nil
 	}
 
-	return nil
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(deleteConcurrency)
+
+	for _, info := range a {
+		g.Go(func() error {
+			if err := gctx.Err(); err != nil {
+				return err
+			}
+
+			filename := litestream.LTXFilePath(c.Path, info.Level, info.MinTXID, info.MaxTXID)
+
+			c.logger.Debug("deleting ltx file", "level", info.Level, "minTXID", info.MinTXID, "maxTXID", info.MaxTXID, "path", filename)
+
+			if err := conn.sftp.Remove(filename); err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("sftp: cannot delete ltx file %q: %w", filename, err)
+			}
+			internal.OperationTotalCounterVec.WithLabelValues(ReplicaClientType, "DELETE").Inc()
+			return nil
+		})
+	}
+
+	return g.Wait()
 }
 
 // Cleanup deletes path & directories after empty.
