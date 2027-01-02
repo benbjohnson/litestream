@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1403,6 +1404,336 @@ func BenchmarkReplicaClient_WriteLTXFile(b *testing.B) {
 				b.StopTimer()
 				_ = os.Remove(c.LTXFilePath(0, txid, txid))
 				b.StartTimer()
+			}
+		})
+	}
+}
+
+func TestReplicaClient_LTXFiles(t *testing.T) {
+	t.Run("MissingLevelDir", func(t *testing.T) {
+		c := file.NewReplicaClient(t.TempDir())
+		itr, err := c.LTXFiles(context.Background(), 0, 0, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer itr.Close()
+
+		if itr.Next() {
+			t.Fatalf("expected empty iterator, got %+v", itr.Item())
+		}
+		if err := itr.Err(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("SortedOrderAndSeek", func(t *testing.T) {
+		c := file.NewReplicaClient(t.TempDir())
+		levelDir := c.LTXLevelDir(0)
+		if err := os.MkdirAll(levelDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// Create LTX files out of order along with non-LTX entries.
+		txids := []ltx.TXID{5, 1, 10, 3, 2}
+		for _, txid := range txids {
+			p := c.LTXFilePath(0, txid, txid)
+			if err := os.WriteFile(p, []byte("payload"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(levelDir, "0000000000000006-0000000000000006.ltx.tmp"), []byte("tmp"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(levelDir, "ignore.txt"), []byte("ignore"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(filepath.Join(levelDir, "subdir"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		tests := []struct {
+			name string
+			seek ltx.TXID
+			want []ltx.TXID
+		}{
+			{name: "Full", seek: 0, want: []ltx.TXID{1, 2, 3, 5, 10}},
+			{name: "Middle", seek: 3, want: []ltx.TXID{3, 5, 10}},
+			{name: "NearHead", seek: 10, want: []ltx.TXID{10}},
+			{name: "PastHead", seek: 11, want: nil},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				itr, err := c.LTXFiles(context.Background(), 0, tt.seek, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer itr.Close()
+
+				var got []ltx.TXID
+				for itr.Next() {
+					info := itr.Item()
+					if info.Level != 0 {
+						t.Fatalf("Level=%d, want 0", info.Level)
+					}
+					if info.MinTXID != info.MaxTXID {
+						t.Fatalf("unexpected TXID range %d-%d", info.MinTXID, info.MaxTXID)
+					}
+					got = append(got, info.MinTXID)
+				}
+				if err := itr.Err(); err != nil {
+					t.Fatal(err)
+				}
+				if len(got) != len(tt.want) {
+					t.Fatalf("got %v, want %v", got, tt.want)
+				}
+				for i := range tt.want {
+					if got[i] != tt.want[i] {
+						t.Fatalf("got[%d]=%d, want %d (full=%v)", i, got[i], tt.want[i], got)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("ExactTimestampsAndSize", func(t *testing.T) {
+		c := file.NewReplicaClient(t.TempDir())
+		ctx := context.Background()
+
+		ts1 := time.Date(2026, 3, 14, 15, 9, 26, 123_000_000, time.UTC)
+		ts2 := time.Date(2026, 3, 15, 16, 10, 27, 456_000_000, time.UTC)
+
+		writeWithTimestamp := func(txid ltx.TXID, ts time.Time, payload []byte) int64 {
+			t.Helper()
+			hdr := ltx.Header{
+				Version:   ltx.Version,
+				PageSize:  4096,
+				Commit:    1,
+				MinTXID:   txid,
+				MaxTXID:   txid,
+				Timestamp: ts.UnixMilli(),
+			}
+			if txid > 1 {
+				hdr.PreApplyChecksum = ltx.ChecksumFlag
+			}
+			headerBytes, err := hdr.MarshalBinary()
+			if err != nil {
+				t.Fatal(err)
+			}
+			data := append(headerBytes, payload...)
+			info, err := c.WriteLTXFile(ctx, 0, txid, txid, bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return info.Size
+		}
+
+		size1 := writeWithTimestamp(1, ts1, []byte("alpha"))
+		size2 := writeWithTimestamp(2, ts2, []byte("beta-longer"))
+
+		// Read back actual ModTime from disk to account for filesystem timestamp precision.
+		fi1, err := os.Stat(c.LTXFilePath(0, 1, 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		fi2, err := os.Stat(c.LTXFilePath(0, 2, 2))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for _, useMetadata := range []bool{false, true} {
+			itr, err := c.LTXFiles(ctx, 0, 0, useMetadata)
+			if err != nil {
+				t.Fatalf("useMetadata=%v: %v", useMetadata, err)
+			}
+			var got []*ltx.FileInfo
+			for itr.Next() {
+				got = append(got, itr.Item())
+			}
+			if err := itr.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 2 {
+				t.Fatalf("useMetadata=%v: got %d files, want 2", useMetadata, len(got))
+			}
+			if got[0].Size != size1 || !got[0].CreatedAt.Equal(fi1.ModTime().UTC()) || got[0].CreatedAt.Location() != time.UTC {
+				t.Fatalf("useMetadata=%v: got[0]=(size=%d, createdAt=%v), want (size=%d, createdAt=%v)",
+					useMetadata, got[0].Size, got[0].CreatedAt, size1, fi1.ModTime().UTC())
+			}
+			if got[1].Size != size2 || !got[1].CreatedAt.Equal(fi2.ModTime().UTC()) || got[1].CreatedAt.Location() != time.UTC {
+				t.Fatalf("useMetadata=%v: got[1]=(size=%d, createdAt=%v), want (size=%d, createdAt=%v)",
+					useMetadata, got[1].Size, got[1].CreatedAt, size2, fi2.ModTime().UTC())
+			}
+		}
+	})
+
+	t.Run("ConcurrentlyDeletedFiles", func(t *testing.T) {
+		c := file.NewReplicaClient(t.TempDir())
+		levelDir := c.LTXLevelDir(0)
+		if err := os.MkdirAll(levelDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// Seed stable files so near-head seeks always observe valid entries too.
+		const stableN = 64
+		for i := 1; i <= stableN; i++ {
+			if err := os.WriteFile(c.LTXFilePath(0, ltx.TXID(i), ltx.TXID(i)), []byte("stable"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			const churnN = 32
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				for i := stableN + 1; i <= stableN+churnN; i++ {
+					p := c.LTXFilePath(0, ltx.TXID(i), ltx.TXID(i))
+					_ = os.WriteFile(p, []byte("churn"), 0o644)
+				}
+				for i := stableN + 1; i <= stableN+churnN; i++ {
+					p := c.LTXFilePath(0, ltx.TXID(i), ltx.TXID(i))
+					_ = os.Remove(p)
+				}
+			}
+		}()
+
+		ctx := context.Background()
+		for i := range 200 {
+			seek := ltx.TXID(0)
+			if i%2 == 1 {
+				seek = ltx.TXID(stableN)
+			}
+			itr, err := c.LTXFiles(ctx, 0, seek, false)
+			if err != nil {
+				close(stop)
+				wg.Wait()
+				t.Fatalf("iteration %d (seek=%d): unexpected error: %v", i, seek, err)
+			}
+			var prev ltx.TXID
+			for itr.Next() {
+				info := itr.Item()
+				if info.MinTXID < seek {
+					_ = itr.Close()
+					close(stop)
+					wg.Wait()
+					t.Fatalf("returned TXID %d < seek %d", info.MinTXID, seek)
+				}
+				if info.MinTXID < prev {
+					_ = itr.Close()
+					close(stop)
+					wg.Wait()
+					t.Fatalf("unsorted TXIDs: %d after %d", info.MinTXID, prev)
+				}
+				prev = info.MinTXID
+			}
+			if err := itr.Close(); err != nil {
+				close(stop)
+				wg.Wait()
+				t.Fatalf("iteration %d: close error: %v", i, err)
+			}
+		}
+
+		close(stop)
+		wg.Wait()
+	})
+
+	t.Run("ErrorPropagation", func(t *testing.T) {
+		t.Run("LevelPathIsFile", func(t *testing.T) {
+			c := file.NewReplicaClient(t.TempDir())
+			levelDir := c.LTXLevelDir(0)
+			if err := os.MkdirAll(filepath.Dir(levelDir), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(levelDir, []byte("not-a-dir"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := c.LTXFiles(context.Background(), 0, 0, false); err == nil {
+				t.Fatal("expected error when level path is a regular file")
+			}
+		})
+
+		t.Run("UnreadableLevelDir", func(t *testing.T) {
+			if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+				t.Skip("chmod 0000 permission test requires non-root unix")
+			}
+			c := file.NewReplicaClient(t.TempDir())
+			levelDir := c.LTXLevelDir(0)
+			if err := os.MkdirAll(levelDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(levelDir, 0o000); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = os.Chmod(levelDir, 0o755) }()
+
+			_, err := c.LTXFiles(context.Background(), 0, 0, false)
+			if err == nil {
+				t.Fatal("expected permission error for unreadable level directory")
+			}
+			if errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected non-ErrNotExist error, got: %v", err)
+			}
+		})
+	})
+}
+
+func BenchmarkReplicaClient_LTXFiles(b *testing.B) {
+	ctx := context.Background()
+	for _, n := range []int{64, 512, 4096} {
+		b.Run(fmt.Sprintf("Files=%d", n), func(b *testing.B) {
+			c := file.NewReplicaClient(b.TempDir())
+			levelDir := c.LTXLevelDir(0)
+			if err := os.MkdirAll(levelDir, 0o755); err != nil {
+				b.Fatal(err)
+			}
+			for i := 1; i <= n; i++ {
+				p := c.LTXFilePath(0, ltx.TXID(i), ltx.TXID(i))
+				if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+					b.Fatal(err)
+				}
+			}
+
+			cases := []struct {
+				name string
+				seek ltx.TXID
+				want int
+			}{
+				{name: "Full", seek: 0, want: n},
+				{name: "NearHead", seek: ltx.TXID(n), want: 1},
+				{name: "PastHead", seek: ltx.TXID(n + 1), want: 0},
+			}
+
+			for _, tc := range cases {
+				b.Run(tc.name, func(b *testing.B) {
+					b.ReportAllocs()
+					b.ResetTimer()
+					for range b.N {
+						itr, err := c.LTXFiles(ctx, 0, tc.seek, false)
+						if err != nil {
+							b.Fatal(err)
+						}
+						var count int
+						for itr.Next() {
+							_ = itr.Item()
+							count++
+						}
+						if err := itr.Close(); err != nil {
+							b.Fatal(err)
+						}
+						if count != tc.want {
+							b.Fatalf("got %d files, want %d", count, tc.want)
+						}
+					}
+				})
 			}
 		})
 	}
