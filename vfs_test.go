@@ -4264,6 +4264,7 @@ func TestHydrator_ApplyLTX_CrashBeforeClose(t *testing.T) {
 	if err := h.file.Close(); err != nil {
 		t.Fatal(err)
 	}
+	h.releasePath() // simulate process exit releasing in-process path ownership
 	if applyErr == nil {
 		t.Fatal("expected corrupt file rejection")
 	}
@@ -6465,6 +6466,241 @@ func TestVFSFile_WriteAt_FullPageSkipsReadAndPartialPropagatesErrors(t *testing.
 		}
 		if want := fmt.Sprintf("b-new-25-%s", strings.Repeat("M", 900)); body != want {
 			t.Fatalf("beta id=25 mismatch: got len=%d prefix=%q", len(body), body[:16])
+		}
+	})
+}
+
+func TestCrossHandles(t *testing.T) {
+	c := newMockReplicaClient()
+	c.addFixture(t, buildLTXFixture(t, 1, 'a'))
+	v := NewVFS(c, slog.Default())
+	v.HydrationEnabled = true
+	v.PollInterval = time.Hour
+	open := func() *VFSFile {
+		f, _, e := v.Open("cross.db", sqlite3vfs.OpenMainDB|sqlite3vfs.OpenReadOnly)
+		if e != nil {
+			t.Fatal(e)
+		}
+		h := f.(*VFSFile)
+		t.Cleanup(func() { h.Close() })
+		waitForHydration(t, h)
+		return h
+	}
+	a := open()
+	if e := a.Lock(sqlite3vfs.LockShared); e != nil {
+		t.Fatal(e)
+	}
+	defer a.Unlock(sqlite3vfs.LockNone)
+	read := func() byte {
+		p := make([]byte, 4096)
+		n, e := a.ReadAt(p, 0)
+		if n != 4096 || e != nil {
+			t.Fatal(n, e)
+		}
+		return p[100]
+	}
+	first := read()
+	c.addFixture(t, buildLTXFixture(t, 2, 'b'))
+	b := open()
+	second := read()
+	t.Logf("shared path %v pinned first %c then %c, txids %d and %d", a.hydrationPath == b.hydrationPath, first, second, a.pos.TXID, b.pos.TXID)
+	if first != second {
+		t.Fatal("pinned view changed")
+	}
+}
+
+func TestVFS_HydrationPersistentPathExclusion(t *testing.T) {
+	c := newMockReplicaClient()
+	c.addFixture(t, buildLTXFixture(t, 1, 'a'))
+
+	hydrationPath := filepath.Join(t.TempDir(), "hydrated.db")
+	v := NewVFS(c, slog.Default())
+	v.HydrationEnabled = true
+	v.HydrationPath = hydrationPath
+	v.PollInterval = time.Hour
+
+	fa, _, err := v.Open("persist.db", sqlite3vfs.OpenMainDB|sqlite3vfs.OpenReadOnly)
+	if err != nil {
+		t.Fatalf("open a: %v", err)
+	}
+	a := fa.(*VFSFile)
+	waitForHydration(t, a)
+
+	if err := a.Lock(sqlite3vfs.LockShared); err != nil {
+		t.Fatalf("lock a: %v", err)
+	}
+
+	readPage1Byte := func(f *VFSFile) byte {
+		t.Helper()
+		p := make([]byte, 4096)
+		n, err := f.ReadAt(p, 0)
+		if n != 4096 || err != nil {
+			t.Fatalf("ReadAt = (%d, %v), want (4096, nil)", n, err)
+		}
+		return p[100]
+	}
+
+	if got := readPage1Byte(a); got != 'a' {
+		t.Fatalf("initial read on a = %c, want a", got)
+	}
+
+	// Publish TXID 2 and open a second handle configured with the same persistent path.
+	c.addFixture(t, buildLTXFixture(t, 2, 'b'))
+	fb, _, err := v.Open("persist.db", sqlite3vfs.OpenMainDB|sqlite3vfs.OpenReadOnly)
+	if err != nil {
+		t.Fatalf("open b: %v", err)
+	}
+	b := fb.(*VFSFile)
+
+	// Second handle must not take over or touch the in-use persistent hydration file.
+	if b.hydrator != nil {
+		t.Fatalf("expected second handle to continue without hydration while persistent path is in use")
+	}
+	if b.hydrationPath != "" {
+		t.Fatalf("second handle hydrationPath = %q, want empty", b.hydrationPath)
+	}
+	if got := readPage1Byte(b); got != 'b' {
+		t.Fatalf("read on b = %c, want b", got)
+	}
+
+	// First handle's pinned snapshot must remain untouched.
+	if got := readPage1Byte(a); got != 'a' {
+		t.Fatalf("pinned read on a changed to %c, want a", got)
+	}
+
+	// Closing b must not disturb a's hydration file.
+	if err := b.Close(); err != nil {
+		t.Fatalf("close b: %v", err)
+	}
+	if got := readPage1Byte(a); got != 'a' {
+		t.Fatalf("pinned read on a after closing b = %c, want a", got)
+	}
+
+	// Unlock and close a so it persists .meta and releases ownership.
+	if err := a.Unlock(sqlite3vfs.LockNone); err != nil {
+		t.Fatalf("unlock a: %v", err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatalf("close a: %v", err)
+	}
+	assertHydrationMeta(t, hydrationPath, "1")
+
+	// A new handle opened after a closes can claim the persistent path and resume.
+	fc, _, err := v.Open("persist.db", sqlite3vfs.OpenMainDB|sqlite3vfs.OpenReadOnly)
+	if err != nil {
+		t.Fatalf("open c: %v", err)
+	}
+	h3 := fc.(*VFSFile)
+	t.Cleanup(func() { _ = h3.Close() })
+	waitForHydration(t, h3)
+	if got := readPage1Byte(h3); got != 'b' {
+		t.Fatalf("read on c = %c, want b", got)
+	}
+}
+
+func TestHydrator_PathExclusion(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "hydration.db")
+	client := newMockReplicaClient()
+
+	h1 := NewHydrator(path, true, 4096, client, slog.Default())
+	if err := h1.Init(); err != nil {
+		t.Fatalf("h1.Init: %v", err)
+	}
+
+	// Equivalent non-clean path must also be rejected while h1 is open.
+	aliasPath := filepath.Join(dir, ".", "hydration.db")
+	h2 := NewHydrator(aliasPath, true, 4096, client, slog.Default())
+	if err := h2.Init(); err == nil {
+		_ = h2.Close()
+		_ = h1.Close()
+		t.Fatal("expected h2.Init to fail while h1 owns path")
+	}
+
+	if err := h1.Close(); err != nil {
+		t.Fatalf("h1.Close: %v", err)
+	}
+
+	// After h1 closes, another hydrator can claim the same path.
+	h3 := NewHydrator(path, true, 4096, client, slog.Default())
+	if err := h3.Init(); err != nil {
+		t.Fatalf("h3.Init after h1.Close: %v", err)
+	}
+	if err := h3.Close(); err != nil {
+		t.Fatalf("h3.Close: %v", err)
+	}
+}
+
+func TestVFSFile_ReadAt_ValidatesDecodedPage(t *testing.T) {
+	t.Run("page_number_mismatch", func(t *testing.T) {
+		client := &hookOpenReplicaClient{mockReplicaClient: newMockReplicaClient()}
+		fx := buildLTXFixtureWithPages(t, 1, 4096, []uint32{1, 2}, 'a')
+		client.addFixture(t, fx)
+
+		f := NewVFSFile(client, "validate-pgno.db", slog.Default())
+		f.PollInterval = time.Hour
+		if err := f.Open(); err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		t.Cleanup(func() { _ = f.Close() })
+
+		// Intercept page 1 range read and return a valid frame for page 2 instead.
+		elem1 := f.index[1]
+		elem2 := f.index[2]
+		badFrame := fx.data[elem2.Offset : elem2.Offset+elem2.Size]
+		client.onOpen = func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, bool, error) {
+			if offset == elem1.Offset && size == elem1.Size {
+				return io.NopCloser(bytes.NewReader(badFrame)), true, nil
+			}
+			return nil, false, nil
+		}
+
+		buf := make([]byte, 4096)
+		if _, err := f.ReadAt(buf, 0); err == nil || !strings.Contains(err.Error(), "page number mismatch") {
+			t.Fatalf("ReadAt err = %v, want page number mismatch", err)
+		}
+		if _, ok := f.cache.Get(1); ok {
+			t.Fatal("mismatched page must not be cached")
+		}
+	})
+
+	t.Run("short_page_data", func(t *testing.T) {
+		client := &hookOpenReplicaClient{mockReplicaClient: newMockReplicaClient()}
+		fx := buildLTXFixtureWithPages(t, 1, 4096, []uint32{1}, 'a')
+		client.addFixture(t, fx)
+
+		shortClient := newMockReplicaClient()
+		shortFX := buildLTXFixtureWithPages(t, 1, 512, []uint32{1}, 's')
+		shortClient.addFixture(t, shortFX)
+		shortIdx, err := FetchPageIndex(t.Context(), shortClient, shortFX.info)
+		if err != nil {
+			t.Fatalf("fetch short index: %v", err)
+		}
+		shortElem := shortIdx[1]
+		shortFrame := shortFX.data[shortElem.Offset : shortElem.Offset+shortElem.Size]
+
+		f := NewVFSFile(client, "validate-size.db", slog.Default())
+		f.PollInterval = time.Hour
+		if err := f.Open(); err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		t.Cleanup(func() { _ = f.Close() })
+
+		// Intercept page 1 range read and return a valid LTX page frame with only 512 bytes.
+		elem := f.index[1]
+		client.onOpen = func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, bool, error) {
+			if offset == elem.Offset && size == elem.Size {
+				return io.NopCloser(bytes.NewReader(shortFrame)), true, nil
+			}
+			return nil, false, nil
+		}
+
+		buf := make([]byte, 4096)
+		if _, err := f.ReadAt(buf, 0); err == nil || !strings.Contains(err.Error(), "page size mismatch") {
+			t.Fatalf("ReadAt err = %v, want page size mismatch", err)
+		}
+		if _, ok := f.cache.Get(1); ok {
+			t.Fatal("short page must not be cached")
 		}
 	})
 }

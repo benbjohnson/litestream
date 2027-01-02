@@ -114,6 +114,7 @@ type VFS struct {
 	writeFile      *VFSFile // current RESERVED lock holder (nil if none)
 	lastSyncedTXID map[string]ltx.TXID
 	writeSeq       uint64 // atomic counter for unique buffer paths
+	hydrationSeq   uint64 // atomic counter for unique ephemeral hydration paths
 
 	tempDirOnce sync.Once
 	tempDir     string
@@ -262,7 +263,8 @@ func (vfs *VFS) openMainDB(name string, uriParameters map[string]string, flags s
 			if err != nil {
 				return nil, 0, fmt.Errorf("create temp dir for hydration: %w", err)
 			}
-			f.hydrationPath = filepath.Join(dir, "hydration.db")
+			hydrationSeq := atomic.AddUint64(&vfs.hydrationSeq, 1)
+			f.hydrationPath = filepath.Join(dir, "hydration-"+strconv.FormatUint(hydrationSeq, 10)+".db")
 		}
 	}
 
@@ -667,9 +669,26 @@ type VFSFile struct {
 	compactionCancel context.CancelFunc
 }
 
+var (
+	hydrationPathsMu sync.Mutex
+	hydrationPaths   = make(map[string]struct{})
+)
+
+func canonicalHydrationPath(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return filepath.Clean(path)
+	}
+	if resolvedDir, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
+		return filepath.Join(resolvedDir, filepath.Base(abs))
+	}
+	return abs
+}
+
 // Hydrator handles background hydration of the database to a local file.
 type Hydrator struct {
 	path            string      // Full path to hydration file
+	ownedPath       string      // Canonical path claimed in hydrationPaths; cleared on Close
 	persistent      bool        // True when file should survive across restarts
 	file            *os.File    // Local database file
 	complete        atomic.Bool // True when restore completes
@@ -733,11 +752,41 @@ func NewHydrator(path string, persistent bool, pageSize uint32, client ReplicaCl
 	}
 }
 
+func (h *Hydrator) claimPath() error {
+	key := canonicalHydrationPath(h.path)
+	hydrationPathsMu.Lock()
+	defer hydrationPathsMu.Unlock()
+	if _, exists := hydrationPaths[key]; exists {
+		return fmt.Errorf("hydration path %q is already in use", h.path)
+	}
+	hydrationPaths[key] = struct{}{}
+	h.ownedPath = key
+	return nil
+}
+
+func (h *Hydrator) releasePath() {
+	hydrationPathsMu.Lock()
+	if h.ownedPath != "" {
+		delete(hydrationPaths, h.ownedPath)
+		h.ownedPath = ""
+	}
+	hydrationPathsMu.Unlock()
+}
+
 // Init opens or creates the hydration file.
-func (h *Hydrator) Init() error {
+func (h *Hydrator) Init() (retErr error) {
 	if err := os.MkdirAll(filepath.Dir(h.path), 0755); err != nil {
 		return fmt.Errorf("create hydration directory: %w", err)
 	}
+
+	if err := h.claimPath(); err != nil {
+		return err
+	}
+	defer func() {
+		if retErr != nil {
+			h.releasePath()
+		}
+	}()
 
 	if h.persistent {
 		if txid, err := h.loadMeta(); err == nil {
@@ -1259,9 +1308,15 @@ func (h *Hydrator) applyUpdates(ctx context.Context, updates map[uint32]ltx.Page
 		if groups[key].shouldFetchWholeFile() {
 			continue
 		}
-		_, data, err := FetchPage(ctx, h.client, elem.Level, elem.MinTXID, elem.MaxTXID, elem.Offset, elem.Size)
+		hdr, data, err := FetchPage(ctx, h.client, elem.Level, elem.MinTXID, elem.MaxTXID, elem.Offset, elem.Size)
 		if err != nil {
 			return fmt.Errorf("fetch updated page %d: %w", pgno, err)
+		}
+		if hdr.Pgno != pgno {
+			return fmt.Errorf("fetch updated page %d: page number mismatch: got %d", pgno, hdr.Pgno)
+		}
+		if uint32(len(data)) != h.pageSize {
+			return fmt.Errorf("fetch updated page %d: page size mismatch: got %d, expected %d", pgno, len(data), h.pageSize)
 		}
 		if err := h.writePages([]hydrationPage{{pgno: pgno, data: data}}, &mutated); err != nil {
 			return err
@@ -1482,6 +1537,7 @@ func (h *Hydrator) finalizeDeferredTruncate(size int64) error {
 // Close closes the hydration file. For persistent hydrators, the file and a
 // companion .meta file are preserved so hydration can resume on the next open.
 func (h *Hydrator) Close() (err error) {
+	defer h.releasePath()
 	defer func() { err = errors.Join(err, h.endSnapshot()) }()
 	if h.file == nil {
 		return nil
@@ -1715,6 +1771,7 @@ func (f *VFSFile) Open() error {
 		if err := f.initHydration(infos); err != nil {
 			f.logger.Warn("hydration initialization failed, continuing without hydration", "error", err)
 			f.hydrationPath = ""
+			f.hydrationPersistent = false
 		}
 	}
 
@@ -1949,10 +2006,11 @@ func (f *VFSFile) buildIndex(ctx context.Context, infos []*ltx.FileInfo) error {
 
 // initHydration starts the background hydration process.
 func (f *VFSFile) initHydration(infos []*ltx.FileInfo) error {
-	f.hydrator = NewHydrator(f.hydrationPath, f.hydrationPersistent, f.pageSize, f.client, f.logger)
-	if err := f.hydrator.Init(); err != nil {
+	h := NewHydrator(f.hydrationPath, f.hydrationPersistent, f.pageSize, f.client, f.logger)
+	if err := h.Init(); err != nil {
 		return err
 	}
+	f.hydrator = h
 
 	// Start background restore
 	f.wg.Add(1)
@@ -2192,11 +2250,12 @@ func (f *VFSFile) ReadAt(p []byte, off int64) (n int, err error) {
 		return 0, fmt.Errorf("page not found: %d", pgno)
 	}
 
+	var hdr ltx.PageHeader
 	var data []byte
 	var lastErr error
 	ctx := f.ctx
 	for attempt := range pageFetchRetryAttempts {
-		_, data, lastErr = FetchPage(ctx, f.client, elem.Level, elem.MinTXID, elem.MaxTXID, elem.Offset, elem.Size)
+		hdr, data, lastErr = FetchPage(ctx, f.client, elem.Level, elem.MinTXID, elem.MaxTXID, elem.Offset, elem.Size)
 		if lastErr == nil {
 			break
 		}
@@ -2221,6 +2280,13 @@ func (f *VFSFile) ReadAt(p []byte, off int64) (n int, err error) {
 			return 0, fmt.Errorf("fetch page: %w", lastErr)
 		}
 		timer.Stop()
+	}
+
+	if hdr.Pgno != pgno {
+		return 0, fmt.Errorf("fetch page: page number mismatch: got %d, expected %d", hdr.Pgno, pgno)
+	}
+	if uint32(len(data)) != pageSize {
+		return 0, fmt.Errorf("fetch page: page size mismatch: got %d, expected %d", len(data), pageSize)
 	}
 
 	// Only cache if the page index entry is still current (guards against
@@ -2329,11 +2395,14 @@ func (f *VFSFile) readPageForWrite(pgno uint32, buf []byte) error {
 	}
 
 	// Fetch from remote
-	_, data, err := FetchPage(f.ctx, f.client, elem.Level, elem.MinTXID, elem.MaxTXID, elem.Offset, elem.Size)
+	hdr, data, err := FetchPage(f.ctx, f.client, elem.Level, elem.MinTXID, elem.MaxTXID, elem.Offset, elem.Size)
 	if err != nil {
 		return err
 	}
 
+	if hdr.Pgno != pgno {
+		return fmt.Errorf("page number mismatch: got %d, expected %d", hdr.Pgno, pgno)
+	}
 	if uint32(len(data)) != pageSize {
 		return fmt.Errorf("page size mismatch: got %d, expected %d", len(data), pageSize)
 	}
