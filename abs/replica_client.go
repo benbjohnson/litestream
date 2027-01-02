@@ -238,7 +238,7 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 
 	// Upload blob with proper content type, access tier, and metadata
 	// Azure metadata keys cannot contain hyphens, so use litestreamtimestamp
-	_, err = c.client.UploadStream(ctx, c.Bucket, key, rc, &azblob.UploadStreamOptions{
+	opts := &azblob.UploadStreamOptions{
 		HTTPHeaders: &blob.HTTPHeaders{
 			BlobContentType: new("application/octet-stream"),
 		},
@@ -246,8 +246,20 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 		Metadata: map[string]*string{
 			MetadataKeyTimestamp: new(timestamp.Format(time.RFC3339Nano)),
 		},
-	})
+	}
+	if level != litestream.SnapshotLevel {
+		opts.AccessConditions = &blob.AccessConditions{
+			ModifiedAccessConditions: &blob.ModifiedAccessConditions{
+				IfNoneMatch: to.Ptr(azcore.ETagAny),
+			},
+		}
+	}
+
+	_, err = c.client.UploadStream(ctx, c.Bucket, key, rc, opts)
 	if err != nil {
+		if isPreconditionFailedOrConflict(err) {
+			return nil, fmt.Errorf("abs: cannot upload ltx file %q: %w: %w", key, litestream.ErrLTXExists, err)
+		}
 		return nil, fmt.Errorf("abs: cannot upload ltx file %q: %w", key, err)
 	}
 
@@ -493,6 +505,16 @@ func (itr *ltxFileIterator) Item() *ltx.FileInfo {
 func isNotExists(err error) bool {
 	if respErr, ok := errors.AsType[*azcore.ResponseError](err); ok {
 		return respErr.ErrorCode == string(bloberror.BlobNotFound) || respErr.ErrorCode == string(bloberror.ContainerNotFound)
+	}
+	return false
+}
+
+func isPreconditionFailedOrConflict(err error) bool {
+	if bloberror.HasCode(err, bloberror.BlobAlreadyExists, bloberror.ConditionNotMet) {
+		return true
+	}
+	if respErr, ok := errors.AsType[*azcore.ResponseError](err); ok {
+		return respErr.StatusCode == http.StatusConflict || respErr.StatusCode == http.StatusPreconditionFailed
 	}
 	return false
 }

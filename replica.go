@@ -42,8 +42,11 @@ type Replica struct {
 	db                  *DB
 	snapshotTransitions snapshotTransitionLog
 
-	mu  sync.RWMutex
-	pos ltx.Pos // current replicated position
+	mu               sync.RWMutex
+	pos              ltx.Pos // current replicated position
+	conflictTXID     ltx.TXID
+	conflictErr      error
+	verifiedHeadTXID ltx.TXID // last remote head TXID verified equal to local L0
 
 	syncSem       *semaphore.Weighted
 	syncWaiters   atomic.Int64   // diagnostic instrumentation: goroutines queued on syncSem
@@ -202,6 +205,10 @@ func (r *Replica) syncOnce(ctx context.Context, maxSyncLTXFiles int) (result rep
 		return result, errReplicaWaitForData
 	}
 
+	if err := r.checkConflict(ctx); err != nil {
+		return result, err
+	}
+
 	// Calculate current replica position if unknown or externally invalidated
 	// (e.g., when compaction detects a TXID gap in remote L0 files).
 	resume := r.posInvalid.Swap(false) || r.Pos().IsZero()
@@ -209,6 +216,9 @@ func (r *Replica) syncOnce(ctx context.Context, maxSyncLTXFiles int) (result rep
 		pos, remoteL0Files, err := r.calcPos(ctx)
 		if err != nil {
 			return result, fmt.Errorf("calc pos: %w", err)
+		}
+		if err := r.verifyRemoteHead(ctx, pos.TXID); err != nil {
+			return result, err
 		}
 		r.SetPos(pos)
 		r.remoteL0Files = remoteL0Files
@@ -309,6 +319,9 @@ func (r *Replica) syncOnce(ctx context.Context, maxSyncLTXFiles int) (result rep
 			break
 		}
 		r.SetPos(ltx.Pos{TXID: maxTXID})
+		if remoteLevel == 0 {
+			r.setVerifiedHeadTXID(maxTXID)
+		}
 		result.synced = true
 		syncedFileN++
 
@@ -351,6 +364,9 @@ func (r *Replica) uploadLTXFile(ctx context.Context, localLevel, remoteLevel int
 
 	info, err := r.Client.WriteLTXFile(ctx, remoteLevel, minTXID, maxTXID, f)
 	if err != nil {
+		if IsLTXExistsError(err) {
+			return r.resolveExistingLTXFile(ctx, remoteLevel, minTXID, maxTXID, filename)
+		}
 		return fmt.Errorf("write ltx file: %w", err)
 	}
 	r.Logger().Debug("ltx file uploaded",
@@ -370,6 +386,226 @@ func (r *Replica) uploadLTXFile(ctx context.Context, localLevel, remoteLevel int
 	//replicaWALOffsetGaugeVec.WithLabelValues(r.db.Path(), r.Name()).Set(float64(rd.Pos().Offset))
 
 	return nil
+}
+
+const ltxCompareChunkSize = 32 * 1024
+
+func (r *Replica) recordConflict(level int, minTXID, maxTXID ltx.TXID, filename, reason string) error {
+	conflictErr := NewLTXError(
+		"upload",
+		filename,
+		level,
+		uint64(minTXID),
+		uint64(maxTXID),
+		fmt.Errorf("%w: level=%d minTXID=%s maxTXID=%s: %s", ErrLTXConflict, level, minTXID, maxTXID, reason),
+	)
+	if level == 0 {
+		r.mu.Lock()
+		r.conflictTXID = maxTXID
+		r.conflictErr = conflictErr
+		r.verifiedHeadTXID = 0
+		r.mu.Unlock()
+	}
+	return conflictErr
+}
+
+func (r *Replica) resolveExistingLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, filename string) error {
+	remoteRC, err := r.Client.OpenLTXFile(ctx, level, minTXID, maxTXID, 0, 0)
+	if err != nil {
+		return fmt.Errorf("open remote ltx file for conflict check: %w", err)
+	}
+	defer func() { _ = remoteRC.Close() }()
+
+	localF, err := os.Open(filename)
+	if err != nil {
+		return NewLTXError("open", filename, level, uint64(minTXID), uint64(maxTXID), err)
+	}
+	defer func() { _ = localF.Close() }()
+
+	equal, reason, err := compareLTXStreams(localF, remoteRC)
+	if err != nil {
+		return err
+	}
+	if !equal {
+		return r.recordConflict(level, minTXID, maxTXID, filename, reason)
+	}
+
+	r.Logger().Debug("remote ltx file matches local file, treating as idempotent retry",
+		"ltx_level", level,
+		"minTXID", minTXID,
+		"maxTXID", maxTXID)
+	return nil
+}
+
+// verifyRemoteHead checks that if a local L0 file exists at remoteTXID, it
+// matches the remote L0 file at remoteTXID. This derives Ordering B conflicts
+// from durable local and remote L0 state across restarts or when a late upload
+// lands before calcPos runs. Once a given remoteTXID has been verified (or
+// uploaded by this Replica), subsequent calls for the same TXID are a no-op
+// until reset or conflict.
+func (r *Replica) verifyRemoteHead(ctx context.Context, remoteTXID ltx.TXID) error {
+	if r.db == nil || remoteTXID == 0 {
+		return nil
+	}
+
+	r.mu.RLock()
+	alreadyVerified := r.verifiedHeadTXID == remoteTXID
+	r.mu.RUnlock()
+	if alreadyVerified {
+		return nil
+	}
+
+	localPath := r.db.LTXPath(0, remoteTXID, remoteTXID)
+	localF, err := os.Open(localPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return NewLTXError("open", localPath, 0, uint64(remoteTXID), uint64(remoteTXID), err)
+	}
+	defer func() { _ = localF.Close() }()
+
+	remoteRC, err := r.Client.OpenLTXFile(ctx, 0, remoteTXID, remoteTXID, 0, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("open remote ltx file for head verification: %w", err)
+	}
+	defer func() { _ = remoteRC.Close() }()
+
+	equal, reason, err := compareLTXStreams(localF, remoteRC)
+	if err != nil {
+		return err
+	}
+	if !equal {
+		return r.recordConflict(0, remoteTXID, remoteTXID, localPath, reason)
+	}
+
+	r.setVerifiedHeadTXID(remoteTXID)
+	return nil
+}
+
+func (r *Replica) setVerifiedHeadTXID(txid ltx.TXID) {
+	r.mu.Lock()
+	r.verifiedHeadTXID = txid
+	r.mu.Unlock()
+}
+
+func (r *Replica) checkConflict(ctx context.Context) error {
+	r.mu.RLock()
+	conflictTXID := r.conflictTXID
+	conflictErr := r.conflictErr
+	r.mu.RUnlock()
+	if conflictErr == nil {
+		return nil
+	}
+	if r.db == nil || conflictTXID == 0 {
+		return conflictErr
+	}
+
+	localPath := r.db.LTXPath(0, conflictTXID, conflictTXID)
+	if _, err := os.Stat(localPath); errors.Is(err, os.ErrNotExist) {
+		r.clearConflictIfTXID(conflictTXID)
+		return nil
+	} else if err != nil {
+		return conflictErr
+	}
+
+	remoteRC, err := r.Client.OpenLTXFile(ctx, 0, conflictTXID, conflictTXID, 0, 0)
+	if err != nil {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			r.clearConflictIfTXID(conflictTXID)
+			return nil
+		}
+		return conflictErr
+	}
+	defer func() { _ = remoteRC.Close() }()
+
+	localF, err := os.Open(localPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			r.clearConflictIfTXID(conflictTXID)
+			return nil
+		}
+		return conflictErr
+	}
+	defer func() { _ = localF.Close() }()
+
+	equal, _, err := compareLTXStreams(localF, remoteRC)
+	if err != nil && ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	if err == nil && equal {
+		r.clearConflictIfTXID(conflictTXID)
+		return nil
+	}
+	return conflictErr
+}
+
+// ConflictErr returns the active LTX content conflict error, if any.
+func (r *Replica) ConflictErr() error {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.conflictErr
+}
+
+func (r *Replica) clearConflict() {
+	r.mu.Lock()
+	r.conflictTXID = 0
+	r.conflictErr = nil
+	r.verifiedHeadTXID = 0
+	r.mu.Unlock()
+}
+
+func (r *Replica) clearConflictIfTXID(txid ltx.TXID) {
+	r.mu.Lock()
+	if r.conflictTXID == txid {
+		r.conflictTXID = 0
+		r.conflictErr = nil
+	}
+	r.mu.Unlock()
+}
+
+func compareLTXStreams(local, remote io.Reader) (equal bool, reason string, err error) {
+	bufA := make([]byte, ltxCompareChunkSize)
+	bufB := make([]byte, ltxCompareChunkSize)
+	var offset int64
+
+	for {
+		nA, errA := io.ReadFull(local, bufA)
+		nB, errB := io.ReadFull(remote, bufB)
+
+		if errA != nil && errA != io.EOF && errA != io.ErrUnexpectedEOF {
+			return false, "", fmt.Errorf("read local ltx file: %w", errA)
+		}
+		if errB != nil && errB != io.EOF && errB != io.ErrUnexpectedEOF {
+			return false, "", fmt.Errorf("read remote ltx file: %w", errB)
+		}
+
+		common := min(nA, nB)
+		if !bytes.Equal(bufA[:common], bufB[:common]) {
+			for i := range common {
+				if bufA[i] != bufB[i] {
+					return false, fmt.Sprintf("byte mismatch at offset %d", offset+int64(i)), nil
+				}
+			}
+		}
+		if nA != nB {
+			return false, fmt.Sprintf("size mismatch at offset %d (local=%d, remote=%d)", offset, offset+int64(nA), offset+int64(nB)), nil
+		}
+
+		offset += int64(nA)
+		eofA := errA == io.EOF || errA == io.ErrUnexpectedEOF
+		eofB := errB == io.EOF || errB == io.ErrUnexpectedEOF
+		if eofA && eofB {
+			return true, "", nil
+		}
+		if eofA != eofB {
+			return false, fmt.Sprintf("size mismatch at offset %d", offset), nil
+		}
+	}
 }
 
 // calcPos returns the position replication should resume from for level 0.

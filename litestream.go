@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -35,8 +36,15 @@ var (
 	ErrChecksumMismatch = errors.New("invalid replica, checksum mismatch")
 	ErrLTXCorrupted     = errors.New("ltx file corrupted")
 	ErrLTXMissing       = errors.New("ltx file missing")
+	ErrLTXExists        = fmt.Errorf("ltx file already exists: %w", os.ErrExist)
+	ErrLTXConflict      = errors.New("ltx file content conflict")
 	ErrDiskFull         = errors.New("disk full")
 )
+
+// IsLTXExistsError reports whether err indicates an LTX file already exists.
+func IsLTXExistsError(err error) bool {
+	return errors.Is(err, os.ErrExist) || errors.Is(err, ErrLTXExists)
+}
 
 // LTXError provides detailed context for LTX file errors with recovery hints.
 type LTXError struct {
@@ -63,6 +71,9 @@ func (e *LTXError) Unwrap() error { return e.Err }
 // Returns false for transient OS errors (EMFILE, EIO, EACCES) that should be
 // retried with backoff instead.
 func (e *LTXError) IsAutoRecoverable() bool {
+	if errors.Is(e.Err, ErrLTXExists) || errors.Is(e.Err, os.ErrExist) || errors.Is(e.Err, ErrLTXConflict) {
+		return false
+	}
 	if os.IsNotExist(e.Err) || errors.Is(e.Err, ErrLTXMissing) {
 		return true
 	}
@@ -89,6 +100,10 @@ func NewLTXError(op, path string, level int, minTXID, maxTXID uint64, err error)
 			"Run 'litestream reset <db>' or delete the .sqlite-litestream directory and restart."
 	} else if errors.Is(err, ErrLTXCorrupted) || errors.Is(err, ErrChecksumMismatch) {
 		ltxErr.Hint = "LTX file is corrupted. Delete the .sqlite-litestream directory and restart to recover from replica."
+	} else if errors.Is(err, ErrLTXConflict) {
+		ltxErr.Hint = "Remote LTX file already exists with different content (e.g., from a late upload or another writer). " +
+			"Ensure only one Litestream instance is replicating to this destination, then run 'litestream reset <db>' " +
+			"to re-baseline from the current database or remove the conflicting remote LTX file."
 	}
 
 	return ltxErr

@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"os"
 	"path"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -114,6 +116,42 @@ func (c *ReplicaClient) init(ctx context.Context) (_ *gowebdav.Client, err error
 	c.client = gowebdav.NewClient(c.URL, c.Username, c.Password)
 
 	c.client.SetTimeout(c.Timeout)
+
+	// Set If-None-Match: * on PUT requests for non-snapshot LTX files so
+	// late or conflicting writes cannot overwrite immutable LTX levels.
+	// SnapshotLevel (L9) overwrites remain allowed.
+	type ltxPathPrefix struct {
+		ltxDir      string
+		snapshotDir string
+	}
+	var prefixes []ltxPathPrefix
+	addPrefix := func(base string) {
+		base = path.Join("/", base)
+		prefixes = append(prefixes, ltxPathPrefix{
+			ltxDir:      path.Join(base, litestream.LTXDir(c.Path)) + "/",
+			snapshotDir: path.Join(base, litestream.LTXLevelDir(c.Path, litestream.SnapshotLevel)) + "/",
+		})
+	}
+	if u, err := url.Parse(c.URL); err == nil {
+		addPrefix(u.Path)
+		if escapedPath := u.EscapedPath(); escapedPath != u.Path {
+			addPrefix(escapedPath)
+		}
+	} else {
+		addPrefix("")
+	}
+	c.client.SetInterceptor(func(method string, rq *http.Request) {
+		if method != http.MethodPut {
+			return
+		}
+		reqPath := path.Join("/", rq.URL.Path)
+		for _, p := range prefixes {
+			if strings.HasPrefix(reqPath, p.ltxDir) && !strings.HasPrefix(reqPath, p.snapshotDir) {
+				rq.Header.Set("If-None-Match", "*")
+				return
+			}
+		}
+	})
 
 	if err := c.client.Connect(); err != nil {
 		c.client = nil
@@ -324,6 +362,9 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 	// which we now have from the temp file. This avoids chunked encoding
 	// and ensures reliable uploads across all WebDAV server configurations.
 	if err := client.WriteStreamWithLength(filename, tmpFile, size, 0644); err != nil {
+		if gowebdav.IsErrCode(err, http.StatusPreconditionFailed) {
+			return nil, fmt.Errorf("webdav: cannot write file %q: %w", filename, litestream.ErrLTXExists)
+		}
 		return nil, fmt.Errorf("webdav: cannot write file %q: %w", filename, err)
 	}
 

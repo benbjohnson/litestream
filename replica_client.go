@@ -37,6 +37,9 @@ type ReplicaClient interface {
 	OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error)
 
 	// WriteLTXFile writes an LTX file to the replica.
+	// Implementations must not overwrite an existing file when level != SnapshotLevel;
+	// if the destination file already exists, they must return an error matching os.ErrExist
+	// (such as ErrLTXExists). Overwrites remain allowed when level == SnapshotLevel.
 	// Returns metadata for the written file.
 	WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error)
 

@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -11,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"syscall"
 	"time"
 
 	"github.com/superfly/ltx"
@@ -35,6 +39,7 @@ type ReplicaClient struct {
 
 	Replica *litestream.Replica
 	logger  *slog.Logger
+	linkFn  func(oldname, newname string) error
 }
 
 // NewReplicaClient returns a new instance of ReplicaClient.
@@ -181,25 +186,29 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 
 	// Ensure parent directory exists.
 	filename := c.LTXFilePath(level, minTXID, maxTXID)
-	if err := internal.MkdirAll(filepath.Dir(filename), dirInfo); err != nil {
+	dir := filepath.Dir(filename)
+	if err := internal.MkdirAll(dir, dirInfo); err != nil {
 		return nil, err
 	}
 
-	// Write LTX file to temporary file next to destination path, using a
+	// Write LTX file to a unique temporary file next to destination path, using a
 	// copy-on-write clone when supported for eligible whole-file sources.
-	tmpFilename := filename + ".tmp"
+	tmpFilename, err := uniqueTempLTXPath(filename)
+	if err != nil {
+		return nil, err
+	}
 	f, err := writeTempLTXFile(tmpFilename, srcFile, fullReader, fileInfo)
 	if err != nil {
 		return nil, err
 	}
 
-	// Clean up temp file on error. On successful rename, the temp file
-	// becomes the final file and should not be removed.
+	// Clean up temp file on error or after hard-linking. On successful rename,
+	// tmpFilename no longer exists so os.Remove is a safe no-op.
 	defer func() {
-		_ = f.Close()
-		if err != nil {
-			_ = os.Remove(tmpFilename)
+		if f != nil {
+			_ = f.Close()
 		}
+		_ = os.Remove(tmpFilename)
 	}()
 
 	if err := f.Sync(); err != nil {
@@ -219,24 +228,73 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 		CreatedAt: timestamp,
 	}
 
-	if err := f.Close(); err != nil {
+	closeErr := f.Close()
+	f = nil
+	if closeErr != nil {
+		return nil, closeErr
+	}
+
+	// Set ModTime before publishing so readers never observe an unadjusted timestamp
+	// and failed creates never mutate an existing file's metadata.
+	if err := os.Chtimes(tmpFilename, timestamp, timestamp); err != nil {
 		return nil, err
 	}
 
-	// Move LTX file to final path when it has been written & synced to disk.
-	if err := os.Rename(tmpFilename, filename); err != nil {
-		return nil, err
+	// Publish LTX file when it has been written, synced, and timestamped.
+	if level == litestream.SnapshotLevel {
+		if err := os.Rename(tmpFilename, filename); err != nil {
+			return nil, err
+		}
+	} else {
+		link := c.linkFn
+		if link == nil {
+			link = os.Link
+		}
+		if err := link(tmpFilename, filename); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return nil, fmt.Errorf("file: ltx file already exists %s: %w: %w", filename, litestream.ErrLTXExists, err)
+			}
+			if isLinkUnsupported(err) {
+				if err := renameIfNotExists(tmpFilename, filename); err != nil {
+					return nil, err
+				}
+			} else {
+				return nil, err
+			}
+		} else if err := os.Remove(tmpFilename); err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
 	}
-	if err := internal.FsyncDir(filepath.Dir(filename)); err != nil {
-		return nil, err
-	}
-
-	// Set file ModTime to preserve original timestamp
-	if err := os.Chtimes(filename, timestamp, timestamp); err != nil {
+	if err := internal.FsyncDir(dir); err != nil {
 		return nil, err
 	}
 
 	return info, nil
+}
+
+func uniqueTempLTXPath(filename string) (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return filename + "." + hex.EncodeToString(b[:]) + ".tmp", nil
+}
+
+func isLinkUnsupported(err error) bool {
+	return errors.Is(err, errors.ErrUnsupported) ||
+		errors.Is(err, syscall.EPERM) ||
+		errors.Is(err, syscall.EOPNOTSUPP) ||
+		errors.Is(err, syscall.ENOSYS) ||
+		errors.Is(err, syscall.EXDEV)
+}
+
+func renameIfNotExists(tmpFilename, filename string) error {
+	if _, err := os.Stat(filename); err == nil {
+		return fmt.Errorf("file: ltx file already exists %s: %w", filename, litestream.ErrLTXExists)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return os.Rename(tmpFilename, filename)
 }
 
 // cloneableSourceFile returns the underlying *os.File if rd is a regular file

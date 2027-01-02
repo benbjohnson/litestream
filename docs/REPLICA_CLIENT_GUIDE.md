@@ -11,7 +11,7 @@ A replica backend implements the interface in [`replica_client.go`](../replica_c
 | `SetLogger(logger)` | Sets the logger used by the backend. |
 | `LTXFiles(ctx, level, seek, useMetadata)` | Lists files at a level in TXID order, beginning at the requested minimum TXID or the next available one. Zero starts at the beginning. |
 | `OpenLTXFile(ctx, level, minTXID, maxTXID, offset, size)` | Opens an LTX byte range. A zero size reads from the offset through the end. A missing LTX file returns an error matching `os.ErrNotExist`. |
-| `WriteLTXFile(ctx, level, minTXID, maxTXID, r)` | Writes an LTX stream and returns its level, TXID range, size in bytes, and original timestamp. |
+| `WriteLTXFile(ctx, level, minTXID, maxTXID, r)` | Writes an LTX stream and returns its level, TXID range, size in bytes, and original timestamp. Must not overwrite existing files when `level != SnapshotLevel` (returns an error matching `os.ErrExist`, such as `litestream.ErrLTXExists`); overwrites remain allowed when `level == SnapshotLevel`. |
 | `DeleteLTXFiles(ctx, files)` | Deletes the specified files and surfaces failures, including errors for individual items in a batch response. |
 | `DeleteAll(ctx)` | Deletes files for this replica's database prefix or directory. |
 
@@ -33,6 +33,8 @@ Stream uploads and range reads where the backend allows. File and SFTP clients s
 
 Pass the caller's context to storage requests and preserve underlying errors with `%w`. Return an error matching `os.ErrNotExist` for a missing file. Surface iteration errors and release iterator resources. Paginate remote listings when supported and preserve TXID order across pages. See [`replica_client.go`](../replica_client.go) and [`s3/replica_client.go`](../s3/replica_client.go).
 
+Enforce create-only writes in `WriteLTXFile` for all non-snapshot levels (`level != litestream.SnapshotLevel`, i.e. L0–L8): if the destination file or object already exists, do not overwrite or truncate it, and return an error matching `os.ErrExist` (for example wrapping `litestream.ErrLTXExists`). Allow overwrites only when `level == litestream.SnapshotLevel` (L9). Failed writes—including precondition conflicts and source read errors—must not leave partial target files behind. See [`litestream.go`](../litestream.go) and [`replica_client.go`](../replica_client.go).
+
 Long restore and compaction streams can be interrupted midway. `ResumableReader` can reopen a stream at the current byte offset after a read failure or a premature EOF when the expected size is known. Correct byte-range behavior is required for the resumed stream to reconstruct the original data. See [`internal/resumable_reader.go`](../internal/resumable_reader.go), [`replica.go`](../replica.go), and [`compactor.go`](../compactor.go).
 
 ## Testing
@@ -49,7 +51,8 @@ Set `-replica-clients` to the backend under test and configure its test credenti
 
 - Implement every `ReplicaClient` method and register both structured-config and URL construction where supported.
 - Preserve the backend's existing object layout, ordered listings, LTX header timestamps, and zero-size range-read semantics.
-- Propagate cancellation, upload/close errors, iterator errors, and per-object deletion failures; test missing objects and interrupted streams.
+- Enforce create-only `WriteLTXFile` semantics for `level != litestream.SnapshotLevel` (returning `os.ErrExist` / `litestream.ErrLTXExists` without overwriting) while keeping `SnapshotLevel` overwrites allowed.
+- Propagate cancellation, upload/close errors, iterator errors, and per-object deletion failures; test missing objects, rejected non-snapshot overwrites, allowed snapshot overwrites, and interrupted streams.
 - Add the client to the shared test harness and exercise writes, restore, listing, ranges, timestamps, and deletion against a disposable destination.
 
 ## ReplicaClientV3 Interface (v0.3.x Restore)
