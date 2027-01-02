@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -194,6 +195,9 @@ func (tr *recordingUploadTransport) totalRequests() int64 {
 }
 
 func (tr *recordingUploadTransport) Do(req *http.Request) (*http.Response, error) {
+	if req.Body != nil {
+		defer func() { _ = req.Body.Close() }()
+	}
 	if req.Method != http.MethodPut {
 		return nil, fmt.Errorf("unexpected method %s", req.Method)
 	}
@@ -306,7 +310,6 @@ func (tr *recordingUploadTransport) readBody(req *http.Request) ([]byte, error) 
 	if req.Body == nil {
 		return nil, nil
 	}
-	defer req.Body.Close()
 	if tr.captureData {
 		return io.ReadAll(req.Body)
 	}
@@ -419,8 +422,8 @@ func TestReplicaClient_WriteLTXFile_SingleBlock(t *testing.T) {
 func TestReplicaClient_WriteLTXFile_MultiBlockConcurrent(t *testing.T) {
 	ts := time.Date(2026, time.August, 21, 12, 34, 56, 789000000, time.UTC)
 
-	t.Run("20MiB_ConcurrentWithDelay", func(t *testing.T) {
-		tr := newRecordingUploadTransport(20*time.Millisecond, true)
+	t.Run("20MiB_Reassembly", func(t *testing.T) {
+		tr := newRecordingUploadTransport(0, true)
 		rc := newRecordingReplicaClient(t, tr)
 		payload := newTestLTXPayload(t, 20*1024*1024, ts)
 
@@ -437,9 +440,6 @@ func TestReplicaClient_WriteLTXFile_MultiBlockConcurrent(t *testing.T) {
 		}
 		if got := tr.commitBlockListCalls.Load(); got != 1 {
 			t.Fatalf("CommitBlockList calls = %d, want 1", got)
-		}
-		if got := tr.maxConcurrency.Load(); got < 2 || got > 4 {
-			t.Fatalf("peak StageBlock concurrency = %d, want in [2, 4]", got)
 		}
 		if !bytes.Equal(tr.finalData, payload) {
 			t.Fatalf("reassembled payload mismatch: got %d bytes, want %d bytes", len(tr.finalData), len(payload))
@@ -459,46 +459,56 @@ func TestReplicaClient_WriteLTXFile_MultiBlockConcurrent(t *testing.T) {
 	})
 
 	t.Run("100MiB_RequestCount", func(t *testing.T) {
-		tr := newRecordingUploadTransport(0, false)
-		rc := newRecordingReplicaClient(t, tr)
-		payload := newTestLTXPayload(t, 100*1024*1024, ts)
+		synctest.Test(t, func(t *testing.T) {
+			tr := newRecordingUploadTransport(20*time.Millisecond, false)
+			rc := newRecordingReplicaClient(t, tr)
+			payload := newTestLTXPayload(t, 100*1024*1024, ts)
 
-		info, err := rc.WriteLTXFile(t.Context(), litestream.SnapshotLevel, 1, 10, bytes.NewReader(payload))
-		if err != nil {
-			t.Fatalf("WriteLTXFile: %v", err)
-		}
+			info, err := rc.WriteLTXFile(t.Context(), litestream.SnapshotLevel, 1, 10, bytes.NewReader(payload))
+			if err != nil {
+				t.Fatalf("WriteLTXFile: %v", err)
+			}
 
-		if got := tr.stageBlockCalls.Load(); got != 13 {
-			t.Fatalf("StageBlock calls = %d, want 13 (ceil(100 MiB / 8 MiB))", got)
-		}
-		if got := tr.commitBlockListCalls.Load(); got != 1 {
-			t.Fatalf("CommitBlockList calls = %d, want 1", got)
-		}
-		if info.Size != int64(len(payload)) {
-			t.Fatalf("FileInfo.Size = %d, want %d", info.Size, len(payload))
-		}
+			if got := tr.stageBlockCalls.Load(); got != 13 {
+				t.Fatalf("StageBlock calls = %d, want 13 (ceil(100 MiB / 8 MiB))", got)
+			}
+			if got := tr.commitBlockListCalls.Load(); got != 1 {
+				t.Fatalf("CommitBlockList calls = %d, want 1", got)
+			}
+			if got := tr.maxConcurrency.Load(); got != 4 {
+				t.Fatalf("peak StageBlock concurrency = %d, want 4", got)
+			}
+			if info.Size != int64(len(payload)) {
+				t.Fatalf("FileInfo.Size = %d, want %d", info.Size, len(payload))
+			}
+		})
 	})
 }
 
 func TestReplicaClient_WriteLTXFile_Cancellation(t *testing.T) {
-	ts := time.Date(2026, time.August, 21, 12, 34, 56, 789000000, time.UTC)
-	tr := newRecordingUploadTransport(50*time.Millisecond, false)
-	rc := newRecordingReplicaClient(t, tr)
-	payload := newTestLTXPayload(t, 20*1024*1024, ts)
+	synctest.Test(t, func(t *testing.T) {
+		ts := time.Date(2026, time.August, 21, 12, 34, 56, 789000000, time.UTC)
+		tr := newRecordingUploadTransport(50*time.Millisecond, false)
+		rc := newRecordingReplicaClient(t, tr)
+		payload := newTestLTXPayload(t, 20*1024*1024, ts)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Millisecond)
-	defer cancel()
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Millisecond)
+		defer cancel()
 
-	_, err := rc.WriteLTXFile(ctx, litestream.SnapshotLevel, 1, 10, bytes.NewReader(payload))
-	if err == nil {
-		t.Fatal("expected cancellation error, got nil")
-	}
-	if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected context cancellation error, got %v", err)
-	}
-	if got := tr.commitBlockListCalls.Load(); got != 0 {
-		t.Fatalf("CommitBlockList calls = %d after cancellation, want 0", got)
-	}
+		_, err := rc.WriteLTXFile(ctx, litestream.SnapshotLevel, 1, 10, bytes.NewReader(payload))
+		if err == nil {
+			t.Fatal("expected cancellation error, got nil")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context cancellation error, got %v", err)
+		}
+		if tr.stageBlockCalls.Load() == 0 {
+			t.Fatal("canceled before staging any blocks")
+		}
+		if got := tr.commitBlockListCalls.Load(); got != 0 {
+			t.Fatalf("CommitBlockList calls = %d after cancellation, want 0", got)
+		}
+	})
 }
 
 func BenchmarkReplicaClient_WriteLTXFile(b *testing.B) {
