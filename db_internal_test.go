@@ -8734,3 +8734,506 @@ func TestDB_SyncIncrementalAvoidsSnapshotWriteBuffer(t *testing.T) {
 		t.Fatalf("small incremental sync allocated %d bytes, want < %d", allocDelta, 1<<20)
 	}
 }
+
+func TestDB_SyncIncrementalBuffersLargeWrites(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "db")
+
+	sqldb, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqldb.Close()
+
+	if _, err := sqldb.Exec(`PRAGMA journal_mode = wal; CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB); INSERT INTO t VALUES (1, randomblob(100));`); err != nil {
+		t.Fatal(err)
+	}
+
+	db := NewDB(dbPath)
+	db.MonitorInterval = 0
+	db.ShutdownSyncTimeout = 0
+	db.Replica = NewReplica(db)
+	db.Replica.Client = &testReplicaClient{dir: t.TempDir()}
+	db.Replica.MonitorEnabled = false
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close(ctx) }()
+
+	if err := db.Sync(ctx); err != nil {
+		t.Fatalf("initial sync failed: %v", err)
+	}
+
+	// Write enough distinct pages (~2 MiB) to exceed the incremental buffering threshold.
+	const addedRows = 500
+	if _, err := sqldb.Exec(`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < ?) INSERT INTO t (v) SELECT randomblob(3000) FROM c`, addedRows); err != nil {
+		t.Fatal(err)
+	}
+
+	var counter *countingLTXStagingFile
+	db.openLTXFile = func(name string, flag int, perm os.FileMode) (ltxStagingFile, error) {
+		f, err := defaultOpenLTXFile(name, flag, perm)
+		if err != nil {
+			return nil, err
+		}
+		if isLTXStagingPath(name) {
+			counter = &countingLTXStagingFile{ltxStagingFile: f}
+			return counter, nil
+		}
+		return f, nil
+	}
+
+	if err := db.Sync(ctx); err != nil {
+		t.Fatalf("large incremental sync failed: %v", err)
+	}
+	if counter == nil {
+		t.Fatal("expected incremental staging file to be opened")
+	}
+
+	gotCalls := counter.writeCalls.Load()
+	gotBytes := counter.writeBytes.Load()
+	maxExpectedCalls := gotBytes/(1<<20) + 2
+	if gotCalls > maxExpectedCalls {
+		t.Fatalf("large incremental staging write calls=%d for %d bytes, want <= %d", gotCalls, gotBytes, maxExpectedCalls)
+	}
+
+	// Replicate and restore to verify data integrity and row count.
+	if err := db.Replica.Sync(ctx); err != nil {
+		t.Fatalf("replica sync failed: %v", err)
+	}
+	restorePath := filepath.Join(dir, "restored.db")
+	if err := db.Replica.Restore(ctx, RestoreOptions{OutputPath: restorePath}); err != nil {
+		t.Fatalf("restore failed: %v", err)
+	}
+
+	restoredDB, err := sql.Open("sqlite", restorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restoredDB.Close()
+
+	var integrity string
+	if err := restoredDB.QueryRow(`PRAGMA integrity_check;`).Scan(&integrity); err != nil {
+		t.Fatal(err)
+	}
+	if integrity != "ok" {
+		t.Fatalf("integrity_check=%q, want ok", integrity)
+	}
+	var gotRows int
+	if err := restoredDB.QueryRow(`SELECT COUNT(*) FROM t;`).Scan(&gotRows); err != nil {
+		t.Fatal(err)
+	}
+	if wantRows := addedRows + 1; gotRows != wantRows {
+		t.Fatalf("restored row count=%d, want %d", gotRows, wantRows)
+	}
+}
+
+func TestDB_SyncIncrementalBufferingGate(t *testing.T) {
+	tests := []struct {
+		name         string
+		pageSize     int
+		write        func(t *testing.T, sqldb *sql.DB)
+		wantBuffered bool
+	}{
+		{
+			name:     "Page64K_SinglePage",
+			pageSize: 65536,
+			write: func(t *testing.T, sqldb *sql.DB) {
+				if _, err := sqldb.Exec(`UPDATE t SET v = randomblob(100) WHERE id = 1`); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantBuffered: false,
+		},
+		{
+			name:     "OverwritesFewPages",
+			pageSize: 4096,
+			write: func(t *testing.T, sqldb *sql.DB) {
+				for range 50 {
+					if _, err := sqldb.Exec(`UPDATE t SET v = randomblob(100) WHERE id = 1`); err != nil {
+						t.Fatal(err)
+					}
+				}
+			},
+			wantBuffered: false,
+		},
+		{
+			name:     "BelowPageThreshold",
+			pageSize: 4096,
+			write: func(t *testing.T, sqldb *sql.DB) {
+				if _, err := sqldb.Exec(`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 5) INSERT INTO t (v) SELECT randomblob(3000) FROM c`); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantBuffered: false,
+		},
+		{
+			name:     "AbovePageThreshold",
+			pageSize: 4096,
+			write: func(t *testing.T, sqldb *sql.DB) {
+				if _, err := sqldb.Exec(`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 20) INSERT INTO t (v) SELECT randomblob(3000) FROM c`); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantBuffered: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			dir := t.TempDir()
+			dbPath := filepath.Join(dir, "db")
+
+			sqldb, err := sql.Open("sqlite", dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sqldb.Close()
+
+			if _, err := sqldb.Exec(fmt.Sprintf(`PRAGMA page_size = %d; PRAGMA journal_mode = wal; PRAGMA wal_autocheckpoint = 0; CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB); INSERT INTO t (id, v) VALUES (1, randomblob(100));`, tt.pageSize)); err != nil {
+				t.Fatal(err)
+			}
+
+			db := NewDB(dbPath)
+			db.MonitorInterval = 0
+			db.ShutdownSyncTimeout = 0
+			db.Replica = NewReplica(db)
+			db.Replica.Client = &testReplicaClient{dir: t.TempDir()}
+			db.Replica.MonitorEnabled = false
+			if err := db.Open(); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close(ctx) }()
+
+			if err := db.Sync(ctx); err != nil {
+				t.Fatalf("initial sync failed: %v", err)
+			}
+
+			var counter *countingLTXStagingFile
+			db.openLTXFile = func(name string, flag int, perm os.FileMode) (ltxStagingFile, error) {
+				f, err := defaultOpenLTXFile(name, flag, perm)
+				if err != nil {
+					return nil, err
+				}
+				if isLTXStagingPath(name) {
+					counter = &countingLTXStagingFile{ltxStagingFile: f}
+					return counter, nil
+				}
+				return f, nil
+			}
+
+			tt.write(t, sqldb)
+			if err := db.Sync(ctx); err != nil {
+				t.Fatalf("incremental sync failed: %v", err)
+			}
+			if counter == nil {
+				t.Fatal("expected incremental staging file to be opened")
+			}
+
+			gotCalls := counter.writeCalls.Load()
+			if tt.wantBuffered {
+				if gotCalls > 2 {
+					t.Fatalf("expected buffered incremental writes (<=2 calls), got %d", gotCalls)
+				}
+			} else {
+				if gotCalls <= 2 {
+					t.Fatalf("expected unbuffered incremental writes (>2 calls), got %d", gotCalls)
+				}
+			}
+		})
+	}
+}
+
+func TestDB_SyncIncrementalFlushFailureDoesNotPublishOrAdvance(t *testing.T) {
+	injectedIOErr := errors.New("injected incremental staging flush error")
+	tests := []struct {
+		name         string
+		failErr      error
+		wantDiskFull bool
+	}{
+		{name: "DiskFull", failErr: syscall.ENOSPC, wantDiskFull: true},
+		{name: "IOError", failErr: injectedIOErr, wantDiskFull: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			dir := t.TempDir()
+			dbPath := filepath.Join(dir, "db")
+
+			sqldb, err := sql.Open("sqlite", dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sqldb.Close()
+
+			if _, err := sqldb.Exec(`PRAGMA journal_mode = wal; CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB); INSERT INTO t VALUES (1, randomblob(100));`); err != nil {
+				t.Fatal(err)
+			}
+
+			db := NewDB(dbPath)
+			db.MonitorInterval = 0
+			db.ShutdownSyncTimeout = 0
+			db.Replica = NewReplica(db)
+			db.Replica.Client = &testReplicaClient{dir: t.TempDir()}
+			db.Replica.MonitorEnabled = false
+			if err := db.Open(); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close(ctx) }()
+
+			if err := db.Sync(ctx); err != nil {
+				t.Fatalf("initial sync failed: %v", err)
+			}
+			initialPos, err := db.Pos()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if initialPos.TXID != 1 {
+				t.Fatalf("initial pos.TXID=%d, want 1", initialPos.TXID)
+			}
+
+			// Write enough distinct pages to trigger incremental buffering, while staying
+			// within a single buffer so the failure happens during bw.Flush().
+			const addedRows = 30
+			if _, err := sqldb.Exec(`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < ?) INSERT INTO t (v) SELECT randomblob(3000) FROM c`, addedRows); err != nil {
+				t.Fatal(err)
+			}
+
+			var counter *countingLTXStagingFile
+			db.openLTXFile = func(name string, flag int, perm os.FileMode) (ltxStagingFile, error) {
+				f, err := defaultOpenLTXFile(name, flag, perm)
+				if err != nil {
+					return nil, err
+				}
+				if isLTXStagingPath(name) {
+					counter = &countingLTXStagingFile{ltxStagingFile: f, failErr: tt.failErr}
+					return counter, nil
+				}
+				return f, nil
+			}
+
+			err = db.Sync(ctx)
+			if err == nil {
+				t.Fatal("expected sync error")
+			}
+			if counter == nil {
+				t.Fatal("expected staging file to be opened")
+			}
+			if gotCalls := counter.writeCalls.Load(); gotCalls != 1 {
+				t.Fatalf("expected single buffered flush write call, got %d", gotCalls)
+			}
+			if !errors.Is(err, tt.failErr) {
+				t.Fatalf("error=%v, want %v", err, tt.failErr)
+			}
+			if tt.wantDiskFull {
+				var ltxErr *LTXError
+				if !errors.As(err, &ltxErr) {
+					t.Fatalf("expected *LTXError, got %T: %v", err, err)
+				}
+				if !errors.Is(err, ErrDiskFull) {
+					t.Fatalf("expected ErrDiskFull, got %v", err)
+				}
+				if ltxErr.Op != "stage-write" {
+					t.Fatalf("op=%q, want stage-write", ltxErr.Op)
+				}
+			}
+
+			// Verify position did not advance and only the initial L0 file exists (no .tmp or TXID 2).
+			if pos, err := db.Pos(); err != nil {
+				t.Fatal(err)
+			} else if pos.TXID != initialPos.TXID {
+				t.Fatalf("pos.TXID=%d, want %d", pos.TXID, initialPos.TXID)
+			}
+			entries, err := os.ReadDir(db.LTXLevelDir(0))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 1 {
+				t.Fatalf("expected only initial L0 file after failed flush, found %d", len(entries))
+			}
+
+			// Clear fault injection and verify recovery + restore integrity.
+			db.openLTXFile = defaultOpenLTXFile
+			if err := db.Sync(ctx); err != nil {
+				t.Fatalf("recovery sync failed: %v", err)
+			}
+			if err := db.Replica.Sync(ctx); err != nil {
+				t.Fatalf("replica sync failed: %v", err)
+			}
+			restorePath := filepath.Join(dir, "restored.db")
+			if err := db.Replica.Restore(ctx, RestoreOptions{OutputPath: restorePath}); err != nil {
+				t.Fatalf("restore failed: %v", err)
+			}
+			restoredDB, err := sql.Open("sqlite", restorePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer restoredDB.Close()
+
+			var gotRows int
+			if err := restoredDB.QueryRow(`SELECT COUNT(*) FROM t;`).Scan(&gotRows); err != nil {
+				t.Fatal(err)
+			}
+			if wantRows := addedRows + 1; gotRows != wantRows {
+				t.Fatalf("restored row count=%d, want %d", gotRows, wantRows)
+			}
+		})
+	}
+}
+
+func BenchmarkDB_SyncIncremental(b *testing.B) {
+	cases := []struct {
+		name     string
+		pageSize int
+		seedRows int
+		write    func(b *testing.B, sqldb *sql.DB, iter int)
+	}{
+		{
+			name:     "frames1",
+			pageSize: 4096,
+			seedRows: 1,
+			write: func(b *testing.B, sqldb *sql.DB, _ int) {
+				if _, err := sqldb.Exec(`UPDATE t SET v = randomblob(100) WHERE id = 1`); err != nil {
+					b.Fatal(err)
+				}
+			},
+		},
+		{
+			name:     "frames15",
+			pageSize: 4096,
+			seedRows: 20,
+			write: func(b *testing.B, sqldb *sql.DB, _ int) {
+				// Updating 15 pre-populated 3KB rows touches 15 distinct 4KiB pages (below 16-page gate).
+				if _, err := sqldb.Exec(`UPDATE t SET v = randomblob(3000) WHERE id <= 15`); err != nil {
+					b.Fatal(err)
+				}
+			},
+		},
+		{
+			name:     "frames16",
+			pageSize: 4096,
+			seedRows: 20,
+			write: func(b *testing.B, sqldb *sql.DB, _ int) {
+				// Updating 16 pre-populated 3KB rows touches 16 distinct 4KiB pages (at 16-page gate).
+				if _, err := sqldb.Exec(`UPDATE t SET v = randomblob(3000) WHERE id <= 16`); err != nil {
+					b.Fatal(err)
+				}
+			},
+		},
+		{
+			name:     "page64k_frames1",
+			pageSize: 65536,
+			seedRows: 1,
+			write: func(b *testing.B, sqldb *sql.DB, _ int) {
+				if _, err := sqldb.Exec(`UPDATE t SET v = randomblob(100) WHERE id = 1`); err != nil {
+					b.Fatal(err)
+				}
+			},
+		},
+		{
+			name:     "overwrites",
+			pageSize: 4096,
+			seedRows: 1,
+			write: func(b *testing.B, sqldb *sql.DB, _ int) {
+				for range 50 {
+					if _, err := sqldb.Exec(`UPDATE t SET v = randomblob(100) WHERE id = 1`); err != nil {
+						b.Fatal(err)
+					}
+				}
+			},
+		},
+		{
+			name:     "frames20000",
+			pageSize: 4096,
+			seedRows: 1,
+			write: func(b *testing.B, sqldb *sql.DB, _ int) {
+				if _, err := sqldb.Exec(`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 20000) INSERT INTO t (v) SELECT randomblob(3000) FROM c`); err != nil {
+					b.Fatal(err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			ctx := context.Background()
+			dir := b.TempDir()
+			dbPath := filepath.Join(dir, "db")
+
+			sqldb, err := sql.Open("sqlite", dbPath)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer sqldb.Close()
+
+			if _, err := sqldb.Exec(fmt.Sprintf(`PRAGMA page_size = %d; PRAGMA journal_mode = wal; PRAGMA wal_autocheckpoint = 0; CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB);`, tc.pageSize)); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := sqldb.Exec(`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < ?) INSERT INTO t (id, v) SELECT x, randomblob(3000) FROM c`, tc.seedRows); err != nil {
+				b.Fatal(err)
+			}
+
+			db := NewDB(dbPath)
+			db.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+			db.MonitorInterval = 0
+			db.ShutdownSyncTimeout = 0
+			db.MinCheckpointPageN = 1 << 20
+			db.TruncatePageN = 0
+			db.CheckpointInterval = 0
+			db.Replica = NewReplica(db)
+			db.Replica.Client = &testReplicaClient{dir: b.TempDir()}
+			db.Replica.MonitorEnabled = false
+			if err := db.Open(); err != nil {
+				b.Fatal(err)
+			}
+			defer func() { _ = db.Close(ctx) }()
+
+			// Perform initial snapshot sync.
+			if err := db.Sync(ctx); err != nil {
+				b.Fatal(err)
+			}
+
+			var counters []*countingLTXStagingFile
+			db.openLTXFile = func(name string, flag int, perm os.FileMode) (ltxStagingFile, error) {
+				f, err := defaultOpenLTXFile(name, flag, perm)
+				if err != nil {
+					return nil, err
+				}
+				if isLTXStagingPath(name) {
+					c := &countingLTXStagingFile{ltxStagingFile: f}
+					counters = append(counters, c)
+					return c, nil
+				}
+				return f, nil
+			}
+
+			var totalWrites int64
+			var iters int
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				b.StopTimer()
+				tc.write(b, sqldb, iters)
+				counters = counters[:0]
+				b.StartTimer()
+
+				if err := db.Sync(ctx); err != nil {
+					b.Fatal(err)
+				}
+
+				b.StopTimer()
+				for _, c := range counters {
+					totalWrites += c.writeCalls.Load()
+				}
+				iters++
+				b.StartTimer()
+			}
+			if iters > 0 {
+				b.ReportMetric(float64(totalWrites)/float64(iters), "writes/op")
+			}
+		})
+	}
+}
