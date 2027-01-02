@@ -46,8 +46,15 @@ const (
 	// Minimum interval between idle local LTX directory scans for metrics.
 	defaultLocalLTXMetricsInterval = 15 * time.Second
 
-	// Buffer size for staged LTX writes during full snapshot capture.
+	// Buffer size for staged LTX writes during full snapshot capture,
+	// and upper bound for buffered incremental LTX writes.
 	snapshotLTXWriteBufferSize = 1 << 20
+
+	// Minimum distinct pages and estimated payload bytes before buffering
+	// incremental LTX writes, keeping tiny syncs and few-page overwrites
+	// free of buffer allocations.
+	incrementalLTXBufferMinPages = 16
+	incrementalLTXBufferMinBytes = 64 << 10
 
 	// Sync error backoff configuration.
 	// When sync errors occur repeatedly (e.g., disk full), backoff doubles each time.
@@ -2949,6 +2956,14 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 	var ltxWriter io.Writer = ltxFile
 	if info.snapshotting {
 		ltxWriter = bufio.NewWriterSize(ltxFile, snapshotLTXWriteBufferSize)
+	} else {
+		pageN := int64(len(pageMap))
+		if commit > info.prevCommit {
+			pageN = max(pageN, int64(commit-info.prevCommit))
+		}
+		if estBytes := pageN * int64(db.pageSize); pageN >= incrementalLTXBufferMinPages && estBytes >= incrementalLTXBufferMinBytes {
+			ltxWriter = bufio.NewWriterSize(ltxFile, int(min(int64(snapshotLTXWriteBufferSize), estBytes)))
+		}
 	}
 
 	timestamp := time.Now()
