@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc64"
 	"io"
 	"log/slog"
 	"math/rand/v2"
@@ -2266,4 +2267,1703 @@ func TestReplica_CalcPosPeriodicSnapshotDoesNotSkipIncrements(t *testing.T) {
 			t.Fatalf("l0Files=%v, want [3, 4]", l0Files)
 		}
 	})
+}
+
+func TestRestoreInputBufferSizes(t *testing.T) {
+	t.Run("CapsByMaxAndFileSize", func(t *testing.T) {
+		infos := []*ltx.FileInfo{
+			{Size: 100 << 20}, // large snapshot -> capped at 64 KiB
+			{Size: 4096},      // small incremental -> capped at file size
+		}
+		got := restoreInputBufferSizes(infos)
+		want := []int{restoreInputMaxBufferSize, 4096}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got=%v, want %v", got, want)
+		}
+	})
+
+	t.Run("BoundsLongRestorePlans", func(t *testing.T) {
+		// 1 large snapshot + 1,000 large incrementals would be 64 MiB unbounded.
+		infos := make([]*ltx.FileInfo, 1001)
+		for i := range infos {
+			infos[i] = &ltx.FileInfo{Size: 10 << 20}
+		}
+		got := restoreInputBufferSizes(infos)
+		var total int64
+		for _, sz := range got {
+			if sz <= 0 || sz > restoreInputMaxBufferSize {
+				t.Fatalf("unexpected buffer size %d", sz)
+			}
+			total += int64(sz)
+		}
+		if total > restoreInputBufferBudget {
+			t.Fatalf("total input buffer memory %d exceeds budget %d", total, restoreInputBufferBudget)
+		}
+	})
+
+	t.Run("ProportionalScalingPreservesLargerSnapshot", func(t *testing.T) {
+		// 1 large snapshot + 2,000 8 KiB incrementals -> snapshot keeps larger buffer than incrementals.
+		infos := make([]*ltx.FileInfo, 2001)
+		infos[0] = &ltx.FileInfo{Size: 200 << 20}
+		for i := 1; i < len(infos); i++ {
+			infos[i] = &ltx.FileInfo{Size: 8192}
+		}
+		got := restoreInputBufferSizes(infos)
+		var total int64
+		for _, sz := range got {
+			total += int64(sz)
+		}
+		if total > restoreInputBufferBudget {
+			t.Fatalf("total=%d exceeds budget %d", total, restoreInputBufferBudget)
+		}
+		if got[0] <= got[1] {
+			t.Fatalf("snapshot buffer %d should exceed incremental buffer %d", got[0], got[1])
+		}
+	})
+
+	t.Run("SkipsSubMinimumBuffers", func(t *testing.T) {
+		// 300,000 files * 64 KiB exceeds budget so per-file scaled size < 16 -> skipped (0).
+		infos := make([]*ltx.FileInfo, 300_000)
+		info := &ltx.FileInfo{Size: 64 << 10}
+		for i := range infos {
+			infos[i] = info
+		}
+		got := restoreInputBufferSizes(infos)
+		for i, sz := range got {
+			if sz != 0 {
+				t.Fatalf("sizes[%d]=%d, want 0", i, sz)
+			}
+		}
+	})
+}
+
+type shortReadCloser struct {
+	r        io.Reader
+	maxChunk int
+}
+
+func (s *shortReadCloser) Read(p []byte) (int, error) {
+	if len(p) > s.maxChunk {
+		p = p[:s.maxChunk]
+	}
+	return s.r.Read(p)
+}
+
+func (s *shortReadCloser) Close() error { return nil }
+
+type preBufferedReadCloser struct {
+	*bufio.Reader
+	closed bool
+}
+
+func (p *preBufferedReadCloser) Close() error {
+	p.closed = true
+	return nil
+}
+
+type failAfterNWriter struct {
+	w         io.Writer
+	failAfter int
+	written   int
+	err       error
+}
+
+func (f *failAfterNWriter) Write(p []byte) (int, error) {
+	if f.written >= f.failAfter {
+		return 0, f.err
+	}
+	rem := f.failAfter - f.written
+	if len(p) > rem {
+		n, _ := f.w.Write(p[:rem])
+		f.written += n
+		return n, f.err
+	}
+	n, err := f.w.Write(p)
+	f.written += n
+	return n, err
+}
+
+type blockingReadCloser struct {
+	ctx     context.Context
+	prefix  []byte
+	offset  int
+	blocked chan struct{}
+	once    bool
+}
+
+func (b *blockingReadCloser) Read(p []byte) (int, error) {
+	if b.offset < len(b.prefix) {
+		n := copy(p, b.prefix[b.offset:])
+		b.offset += n
+		return n, nil
+	}
+	if !b.once {
+		b.once = true
+		close(b.blocked)
+	}
+	<-b.ctx.Done()
+	return 0, b.ctx.Err()
+}
+
+func (b *blockingReadCloser) Close() error { return nil }
+
+func TestReplica_RestorePlan_BufferedIO(t *testing.T) {
+	const pageSize = 4096
+
+	t.Run("ShortReadsAndPreBufferedReaders", func(t *testing.T) {
+		pages := [][]byte{
+			newSQLiteHeaderPage(pageSize),
+			bytes.Repeat([]byte{0x11}, pageSize),
+			bytes.Repeat([]byte{0x22}, pageSize),
+		}
+		snap := mustBuildSnapshotLTX(t, 1, 1, pageSize, pages)
+		inc := mustBuildIncrementalLTX(t, 2, 2, pageSize, 3, 0x99)
+		fixtures := map[string][]byte{
+			ltxFixtureKey(SnapshotLevel, 1, 1): snap,
+			ltxFixtureKey(0, 2, 2):             inc,
+		}
+		infos := []*ltx.FileInfo{
+			{Level: SnapshotLevel, MinTXID: 1, MaxTXID: 1, Size: int64(len(snap))},
+			{Level: 0, MinTXID: 2, MaxTXID: 2, Size: int64(len(inc))},
+		}
+
+		for _, mode := range []string{"short_reads", "pre_buffered"} {
+			t.Run(mode, func(t *testing.T) {
+				preBufCh := make(chan *preBufferedReadCloser, len(infos))
+				client := &followTestReplicaClient{
+					OpenLTXFileFunc: func(_ context.Context, level int, minTXID, maxTXID ltx.TXID, offset, _ int64) (io.ReadCloser, error) {
+						data, ok := fixtures[ltxFixtureKey(level, minTXID, maxTXID)]
+						if !ok {
+							return nil, os.ErrNotExist
+						}
+						r := bytes.NewReader(data[offset:])
+						if mode == "short_reads" {
+							return &shortReadCloser{r: r, maxChunk: 7}, nil
+						}
+						pb := &preBufferedReadCloser{Reader: bufio.NewReaderSize(r, 256*1024)}
+						preBufCh <- pb
+						return pb, nil
+					},
+				}
+				r := NewReplicaWithClient(nil, client)
+				var out bytes.Buffer
+				if err := r.restorePlanTo(t.Context(), &out, t.TempDir(), infos); err != nil {
+					t.Fatalf("restorePlanTo: %v", err)
+				}
+				if got, want := out.Len(), len(pages)*pageSize; got != want {
+					t.Fatalf("output size=%d, want %d", got, want)
+				}
+				if !bytes.Equal(out.Bytes()[:pageSize], pages[0]) {
+					t.Fatal("page 1 mismatch")
+				}
+				if !bytes.Equal(out.Bytes()[pageSize:2*pageSize], pages[1]) {
+					t.Fatal("page 2 mismatch")
+				}
+				if !bytes.Equal(out.Bytes()[2*pageSize:3*pageSize], bytes.Repeat([]byte{0x99}, pageSize)) {
+					t.Fatal("page 3 does not contain incremental update")
+				}
+				close(preBufCh)
+				for pb := range preBufCh {
+					if !pb.closed {
+						t.Fatal("pre-buffered reader was not closed")
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("OutputFlushFailure", func(t *testing.T) {
+		// Small DB fits entirely within restoreOutputBufferSize (256 KiB), so
+		// DecodeDatabaseTo writes only to bufio.Writer and the error surfaces
+		// exclusively during out.Flush().
+		pages := [][]byte{
+			newSQLiteHeaderPage(pageSize),
+			bytes.Repeat([]byte{0xAA}, pageSize),
+		}
+		snap := mustBuildSnapshotLTX(t, 1, 1, pageSize, pages)
+		client := &followTestReplicaClient{
+			OpenLTXFileFunc: func(_ context.Context, level int, minTXID, maxTXID ltx.TXID, offset, _ int64) (io.ReadCloser, error) {
+				if level == SnapshotLevel && minTXID == 1 && maxTXID == 1 {
+					return io.NopCloser(bytes.NewReader(snap[offset:])), nil
+				}
+				return nil, os.ErrNotExist
+			},
+		}
+		infos := []*ltx.FileInfo{
+			{Level: SnapshotLevel, MinTXID: 1, MaxTXID: 1, Size: int64(len(snap))},
+		}
+		r := NewReplicaWithClient(nil, client)
+		flushErr := errors.New("disk full on flush")
+		w := &failAfterNWriter{w: io.Discard, failAfter: 0, err: flushErr}
+		err := r.restorePlanTo(t.Context(), w, t.TempDir(), infos)
+		if !errors.Is(err, flushErr) {
+			t.Fatalf("expected flush error %v, got: %v", flushErr, err)
+		}
+	})
+
+	t.Run("EarlyDecoderExitUnblocksProducer", func(t *testing.T) {
+		// Build a snapshot larger than 2 * restorePipeBufferSize so the
+		// producer must block on pw.Write when the consumer exits early.
+		const numPages = 300 // ~1.2 MiB uncompressed, >512 KiB compressed with random payload
+		rng := rand.New(rand.NewPCG(1, 2))
+		pages := make([][]byte, numPages)
+		pages[0] = newSQLiteHeaderPage(pageSize)
+		for i := 1; i < numPages; i++ {
+			p := make([]byte, pageSize)
+			for j := 0; j < len(p); j += 8 {
+				binary.LittleEndian.PutUint64(p[j:j+8], rng.Uint64())
+			}
+			pages[i] = p
+		}
+		snap := mustBuildSnapshotLTX(t, 1, 1, pageSize, pages)
+		client := &followTestReplicaClient{
+			OpenLTXFileFunc: func(_ context.Context, level int, minTXID, maxTXID ltx.TXID, offset, _ int64) (io.ReadCloser, error) {
+				if level == SnapshotLevel && minTXID == 1 && maxTXID == 1 {
+					return io.NopCloser(bytes.NewReader(snap[offset:])), nil
+				}
+				return nil, os.ErrNotExist
+			},
+		}
+		infos := []*ltx.FileInfo{
+			{Level: SnapshotLevel, MinTXID: 1, MaxTXID: 1, Size: int64(len(snap))},
+		}
+		r := NewReplicaWithClient(nil, client)
+		spillDir := t.TempDir()
+		writeErr := errors.New("injected write error")
+		// Fail on the first flush of the output buffer (mid-stream).
+		w := &failAfterNWriter{w: io.Discard, failAfter: 4096, err: writeErr}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- r.restorePlanTo(t.Context(), w, spillDir, infos)
+		}()
+
+		select {
+		case err := <-done:
+			if !errors.Is(err, writeErr) {
+				t.Fatalf("expected writeErr, got: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("restorePlanTo hung after early decoder exit")
+		}
+
+		entries, err := os.ReadDir(spillDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("spill dir not clean after early exit: %d entries", len(entries))
+		}
+	})
+
+	t.Run("ContextCancellation", func(t *testing.T) {
+		pages := [][]byte{
+			newSQLiteHeaderPage(pageSize),
+			bytes.Repeat([]byte{0xBB}, pageSize),
+		}
+		snap := mustBuildSnapshotLTX(t, 1, 1, pageSize, pages)
+		blocked := make(chan struct{})
+		client := &followTestReplicaClient{
+			OpenLTXFileFunc: func(ctx context.Context, _ int, _, _ ltx.TXID, _ int64, _ int64) (io.ReadCloser, error) {
+				return &blockingReadCloser{
+					ctx:     ctx,
+					prefix:  snap[:ltx.HeaderSize],
+					blocked: blocked,
+				}, nil
+			},
+		}
+		client.LTXFilesFunc = func(_ context.Context, level int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
+			if level == SnapshotLevel {
+				return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{
+					{Level: SnapshotLevel, MinTXID: 1, MaxTXID: 1, Size: int64(len(snap)), CreatedAt: time.Now()},
+				}), nil
+			}
+			return ltx.NewFileInfoSliceIterator(nil), nil
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		outPath := filepath.Join(t.TempDir(), "restored.db")
+		r := NewReplicaWithClient(nil, client)
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- r.Restore(ctx, RestoreOptions{OutputPath: outPath})
+		}()
+
+		select {
+		case <-blocked:
+		case <-time.After(5 * time.Second):
+			cancel()
+			t.Fatal("timed out waiting for restore reader to block")
+		}
+		cancel()
+
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected context.Canceled, got: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Restore did not exit after context cancellation")
+		}
+
+		if _, err := os.Stat(outPath); !os.IsNotExist(err) {
+			t.Fatalf("incomplete output published at %s", outPath)
+		}
+		if _, err := os.Stat(outPath + ".tmp"); !os.IsNotExist(err) {
+			t.Fatalf("temp file left behind at %s.tmp", outPath)
+		}
+	})
+
+	t.Run("IncompleteOutputNeverPublishedOnCorruptInput", func(t *testing.T) {
+		pages := [][]byte{
+			newSQLiteHeaderPage(pageSize),
+			bytes.Repeat([]byte{0xCC}, pageSize),
+		}
+		snap := mustBuildSnapshotLTX(t, 1, 1, pageSize, pages)
+		corrupt := bytes.Clone(snap)
+		corrupt[len(corrupt)-1] ^= 0xFF // corrupt trailer checksum
+
+		client := &followTestReplicaClient{
+			OpenLTXFileFunc: func(_ context.Context, level int, minTXID, maxTXID ltx.TXID, offset, _ int64) (io.ReadCloser, error) {
+				if level == SnapshotLevel && minTXID == 1 && maxTXID == 1 {
+					return io.NopCloser(bytes.NewReader(corrupt[offset:])), nil
+				}
+				return nil, os.ErrNotExist
+			},
+		}
+		client.LTXFilesFunc = func(_ context.Context, level int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
+			if level == SnapshotLevel {
+				return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{
+					{Level: SnapshotLevel, MinTXID: 1, MaxTXID: 1, Size: int64(len(corrupt)), CreatedAt: time.Now()},
+				}), nil
+			}
+			return ltx.NewFileInfoSliceIterator(nil), nil
+		}
+
+		outPath := filepath.Join(t.TempDir(), "restored.db")
+		r := NewReplicaWithClient(nil, client)
+		if err := r.Restore(t.Context(), RestoreOptions{OutputPath: outPath}); err == nil {
+			t.Fatal("expected error restoring corrupt snapshot")
+		}
+		if _, err := os.Stat(outPath); !os.IsNotExist(err) {
+			t.Fatalf("corrupt output published at %s", outPath)
+		}
+		if _, err := os.Stat(outPath + ".tmp"); !os.IsNotExist(err) {
+			t.Fatalf("temp file left behind at %s.tmp", outPath)
+		}
+	})
+}
+
+func TestIsDirectSnapshotRestore(t *testing.T) {
+	validHdr := ltx.Header{
+		Version:  ltx.Version,
+		PageSize: 4096,
+		Commit:   2,
+		MinTXID:  1,
+		MaxTXID:  5,
+	}
+	validInfo := &ltx.FileInfo{Level: SnapshotLevel, MinTXID: 1, MaxTXID: 5, Size: 1024}
+
+	tests := []struct {
+		name string
+		info *ltx.FileInfo
+		hdr  ltx.Header
+		want bool
+	}{
+		{
+			name: "valid snapshot matching plan",
+			info: validInfo,
+			hdr:  validHdr,
+			want: true,
+		},
+		{
+			name: "valid level 0 snapshot matching plan",
+			info: &ltx.FileInfo{Level: 0, MinTXID: 1, MaxTXID: 1, Size: 1024},
+			hdr:  ltx.Header{Version: ltx.Version, PageSize: 4096, Commit: 2, MinTXID: 1, MaxTXID: 1},
+			want: true,
+		},
+		{
+			name: "lone delta in plan and header",
+			info: &ltx.FileInfo{Level: 0, MinTXID: 2, MaxTXID: 5, Size: 1024},
+			hdr:  ltx.Header{Version: ltx.Version, Flags: ltx.HeaderFlagNoChecksum, PageSize: 4096, Commit: 2, MinTXID: 2, MaxTXID: 5},
+			want: false,
+		},
+		{
+			name: "non-snapshot header despite plan min txid 1",
+			info: validInfo,
+			hdr:  ltx.Header{Version: ltx.Version, Flags: ltx.HeaderFlagNoChecksum, PageSize: 4096, Commit: 2, MinTXID: 2, MaxTXID: 5},
+			want: false,
+		},
+		{
+			name: "header max txid disagrees with plan",
+			info: validInfo,
+			hdr:  ltx.Header{Version: ltx.Version, PageSize: 4096, Commit: 2, MinTXID: 1, MaxTXID: 4},
+			want: false,
+		},
+		{
+			name: "invalid header pre-apply checksum on snapshot",
+			info: validInfo,
+			hdr:  ltx.Header{Version: ltx.Version, PageSize: 4096, Commit: 2, MinTXID: 1, MaxTXID: 5, PreApplyChecksum: ltx.ChecksumFlag | 1},
+			want: false,
+		},
+		{
+			name: "invalid header page size",
+			info: validInfo,
+			hdr:  ltx.Header{Version: ltx.Version, PageSize: 1234, Commit: 2, MinTXID: 1, MaxTXID: 5},
+			want: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isDirectSnapshotRestore(tt.info, tt.hdr); got != tt.want {
+				t.Fatalf("isDirectSnapshotRestore() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestReplica_Restore_DirectSnapshot(t *testing.T) {
+	const pageSize = 4096
+	pages := [][]byte{
+		newSQLiteHeaderPage(pageSize),
+		bytes.Repeat([]byte{0xA1}, pageSize),
+		bytes.Repeat([]byte{0xB2}, pageSize),
+		bytes.Repeat([]byte{0xC3}, pageSize),
+	}
+	wantDB := bytes.Join(pages, nil)
+
+	newSingleFileClient := func(info *ltx.FileInfo, data []byte) *followTestReplicaClient {
+		infoCopy := *info
+		infoCopy.Size = int64(len(data))
+		return &followTestReplicaClient{
+			LTXFilesFunc: func(_ context.Context, level int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
+				if level == infoCopy.Level {
+					return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{&infoCopy}), nil
+				}
+				return ltx.NewFileInfoSliceIterator(nil), nil
+			},
+			OpenLTXFileFunc: func(_ context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+				if level != infoCopy.Level || minTXID != infoCopy.MinTXID || maxTXID != infoCopy.MaxTXID {
+					return nil, os.ErrNotExist
+				}
+				if offset > int64(len(data)) {
+					return io.NopCloser(bytes.NewReader(nil)), nil
+				}
+				rem := data[offset:]
+				if size > 0 && int64(len(rem)) > size {
+					rem = rem[:size]
+				}
+				return io.NopCloser(bytes.NewReader(rem)), nil
+			},
+		}
+	}
+
+	newLoggingReplica := func(t *testing.T, client ReplicaClient) (*Replica, *bytes.Buffer) {
+		t.Helper()
+		db := NewDB(filepath.Join(t.TempDir(), "test.db"))
+		var logBuf bytes.Buffer
+		db.Logger = slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		return NewReplicaWithClient(db, client), &logBuf
+	}
+
+	t.Run("ChecksummedMatchesCompactorByteForByte", func(t *testing.T) {
+		snap := mustBuildChecksummedSnapshotLTX(t, pageSize, pages, 0)
+		client := newSingleFileClient(&ltx.FileInfo{Level: SnapshotLevel, MinTXID: 1, MaxTXID: 1}, snap)
+
+		outPath := filepath.Join(t.TempDir(), "restored.db")
+		r, logBuf := newLoggingReplica(t, client)
+		if err := r.Restore(t.Context(), RestoreOptions{OutputPath: outPath}); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(logBuf.String(), "decoding snapshot directly") {
+			t.Fatalf("expected direct snapshot decode path, logs:\n%s", logBuf.String())
+		}
+
+		got, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, wantDB) {
+			t.Fatalf("restored db mismatch: got %d bytes, want %d bytes", len(got), len(wantDB))
+		}
+
+		// Verify byte-for-byte parity with the compactor path.
+		var compacted bytes.Buffer
+		c, err := newRestoreCompactor(&compacted, []io.Reader{bytes.NewReader(snap)}, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Compact(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		var compactedDB bytes.Buffer
+		if err := newRestoreDecoder(bytes.NewReader(compacted.Bytes())).DecodeDatabaseTo(&compactedDB); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, compactedDB.Bytes()) {
+			t.Fatal("direct snapshot restore differs from compacted restore")
+		}
+	})
+
+	t.Run("NoChecksumSnapshot", func(t *testing.T) {
+		snap := mustBuildSnapshotLTX(t, 1, 5, pageSize, pages)
+		client := newSingleFileClient(&ltx.FileInfo{Level: SnapshotLevel, MinTXID: 1, MaxTXID: 5}, snap)
+
+		outPath := filepath.Join(t.TempDir(), "restored.db")
+		r, logBuf := newLoggingReplica(t, client)
+		if err := r.Restore(t.Context(), RestoreOptions{OutputPath: outPath}); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(logBuf.String(), "decoding snapshot directly") {
+			t.Fatalf("expected direct snapshot decode path, logs:\n%s", logBuf.String())
+		}
+
+		got, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, wantDB) {
+			t.Fatalf("restored db mismatch: got %d bytes, want %d bytes", len(got), len(wantDB))
+		}
+	})
+
+	t.Run("NoChecksumSnapshotWithNonZeroPostApplyChecksumRejected", func(t *testing.T) {
+		// Build a HeaderFlagNoChecksum snapshot with a valid FileChecksum but a
+		// non-zero PostApplyChecksum in the trailer. Decoder.Close validates
+		// FileChecksum, and Trailer.Validate must reject the non-zero PostApplyChecksum.
+		snap := bytes.Clone(mustBuildSnapshotLTX(t, 1, 5, pageSize, pages))
+		trailerOff := len(snap) - ltx.TrailerSize
+		postBytes := make([]byte, 8)
+		binary.BigEndian.PutUint64(postBytes, uint64(ltx.ChecksumFlag|1))
+		copy(snap[trailerOff:trailerOff+8], postBytes)
+
+		tab := crc64.MakeTable(crc64.ISO)
+		oldFileChksum := binary.BigEndian.Uint64(snap[trailerOff+8:]) &^ uint64(ltx.ChecksumFlag)
+		newFileChksum := uint64(ltx.ChecksumFlag) | (oldFileChksum ^ crc64.Checksum(postBytes, tab) ^ crc64.Checksum(make([]byte, 8), tab))
+		binary.BigEndian.PutUint64(snap[trailerOff+8:], newFileChksum)
+
+		outPath := filepath.Join(t.TempDir(), "restored.db")
+		r, logBuf := newLoggingReplica(t, newSingleFileClient(&ltx.FileInfo{Level: SnapshotLevel, MinTXID: 1, MaxTXID: 5}, snap))
+		err := r.Restore(t.Context(), RestoreOptions{OutputPath: outPath})
+		if err == nil || !strings.Contains(err.Error(), "post-apply checksum not allowed") {
+			t.Fatalf("expected post-apply checksum not allowed error, got: %v", err)
+		}
+		if !strings.Contains(logBuf.String(), "decoding snapshot directly") {
+			t.Fatalf("expected direct snapshot decode path, logs:\n%s", logBuf.String())
+		}
+		if _, statErr := os.Stat(outPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("output file should not exist after invalid trailer: %v", statErr)
+		}
+	})
+
+	t.Run("CorruptFileChecksumTrailer", func(t *testing.T) {
+		snap := mustBuildChecksummedSnapshotLTX(t, pageSize, pages, 0)
+		corrupt := bytes.Clone(snap)
+		corrupt[len(corrupt)-1] ^= 0xFF
+
+		dir := t.TempDir()
+		outPath := filepath.Join(dir, "restored.db")
+		r := NewReplicaWithClient(nil, newSingleFileClient(&ltx.FileInfo{Level: SnapshotLevel, MinTXID: 1, MaxTXID: 1}, corrupt))
+		err := r.Restore(t.Context(), RestoreOptions{OutputPath: outPath})
+		if !errors.Is(err, ltx.ErrChecksumMismatch) {
+			t.Fatalf("expected ErrChecksumMismatch, got: %v", err)
+		}
+		if _, statErr := os.Stat(outPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("output file should not exist after corrupt restore: %v", statErr)
+		}
+		if _, statErr := os.Stat(outPath + ".tmp"); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("temp file should be cleaned up after corrupt restore: %v", statErr)
+		}
+	})
+
+	t.Run("CorruptPostApplyChecksumTrailer", func(t *testing.T) {
+		corrupt := mustBuildChecksummedSnapshotLTX(t, pageSize, pages, 1<<1)
+		outPath := filepath.Join(t.TempDir(), "restored.db")
+		r := NewReplicaWithClient(nil, newSingleFileClient(&ltx.FileInfo{Level: SnapshotLevel, MinTXID: 1, MaxTXID: 1}, corrupt))
+		err := r.Restore(t.Context(), RestoreOptions{OutputPath: outPath})
+		if err == nil || !strings.Contains(err.Error(), "post-apply checksum") {
+			t.Fatalf("expected post-apply checksum error, got: %v", err)
+		}
+		if _, statErr := os.Stat(outPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("output file should not exist after corrupt restore: %v", statErr)
+		}
+	})
+
+	t.Run("TruncatedTrailer", func(t *testing.T) {
+		snap := mustBuildChecksummedSnapshotLTX(t, pageSize, pages, 0)
+		truncated := snap[:len(snap)-4]
+		outPath := filepath.Join(t.TempDir(), "restored.db")
+		r := NewReplicaWithClient(nil, newSingleFileClient(&ltx.FileInfo{Level: SnapshotLevel, MinTXID: 1, MaxTXID: 1}, truncated))
+		if err := r.Restore(t.Context(), RestoreOptions{OutputPath: outPath}); err == nil {
+			t.Fatal("expected error for truncated trailer")
+		}
+		if _, statErr := os.Stat(outPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("output file should not exist: %v", statErr)
+		}
+	})
+
+	t.Run("TrailingDataAfterTrailer", func(t *testing.T) {
+		snap := mustBuildChecksummedSnapshotLTX(t, pageSize, pages, 0)
+		withTrailing := append(bytes.Clone(snap), 0x01)
+		outPath := filepath.Join(t.TempDir(), "restored.db")
+		r := NewReplicaWithClient(nil, newSingleFileClient(&ltx.FileInfo{Level: SnapshotLevel, MinTXID: 1, MaxTXID: 1}, withTrailing))
+		if err := r.Restore(t.Context(), RestoreOptions{OutputPath: outPath}); err == nil {
+			t.Fatal("expected error for trailing data after trailer")
+		}
+	})
+
+	t.Run("CorruptPageIndex", func(t *testing.T) {
+		snap := mustBuildChecksummedSnapshotLTX(t, pageSize, pages, 0)
+		sizeField := binary.BigEndian.Uint64(snap[len(snap)-ltx.TrailerSize-8:])
+		indexStart := len(snap) - ltx.TrailerSize - 8 - int(sizeField)
+		corrupt := bytes.Clone(snap)
+		corrupt[indexStart] = 0x03
+
+		outPath := filepath.Join(t.TempDir(), "restored.db")
+		r := NewReplicaWithClient(nil, newSingleFileClient(&ltx.FileInfo{Level: SnapshotLevel, MinTXID: 1, MaxTXID: 1}, corrupt))
+		err := r.Restore(t.Context(), RestoreOptions{OutputPath: outPath})
+		if err == nil || !strings.Contains(err.Error(), "page index") {
+			t.Fatalf("expected page index error, got: %v", err)
+		}
+	})
+
+	t.Run("LoneDeltaRejected", func(t *testing.T) {
+		delta := mustBuildIncrementalLTX(t, 2, 2, pageSize, 2, 0xEE)
+		info := &ltx.FileInfo{Level: 0, MinTXID: 2, MaxTXID: 2, Size: int64(len(delta))}
+		r, logBuf := newLoggingReplica(t, newSingleFileClient(info, delta))
+
+		f, err := os.Create(filepath.Join(t.TempDir(), "restored.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = f.Close() }()
+
+		err = r.restorePlan(t.Context(), f, []*ltx.FileInfo{info})
+		if err == nil || !strings.Contains(err.Error(), "non-snapshot") {
+			t.Fatalf("expected non-snapshot error for lone delta, got: %v", err)
+		}
+		if strings.Contains(logBuf.String(), "decoding snapshot directly") {
+			t.Fatalf("lone delta should not take direct snapshot path, logs:\n%s", logBuf.String())
+		}
+	})
+
+	t.Run("DeltaMasqueradingAsSnapshotRejected", func(t *testing.T) {
+		delta := mustBuildIncrementalLTX(t, 2, 5, pageSize, 2, 0xEE)
+		outPath := filepath.Join(t.TempDir(), "restored.db")
+		r, logBuf := newLoggingReplica(t, newSingleFileClient(&ltx.FileInfo{Level: SnapshotLevel, MinTXID: 1, MaxTXID: 5}, delta))
+		err := r.Restore(t.Context(), RestoreOptions{OutputPath: outPath})
+		if err == nil || !strings.Contains(err.Error(), "non-snapshot") {
+			t.Fatalf("expected non-snapshot error, got: %v", err)
+		}
+		if strings.Contains(logBuf.String(), "decoding snapshot directly") {
+			t.Fatalf("masquerading delta should not take direct snapshot path, logs:\n%s", logBuf.String())
+		}
+	})
+
+	t.Run("MismatchedHeaderMaxTXIDFallsBackToCompactor", func(t *testing.T) {
+		// Header says MaxTXID=4 while plan FileInfo says MaxTXID=5; direct path
+		// must decline and fall back to the existing compactor path.
+		snap := mustBuildSnapshotLTX(t, 1, 4, pageSize, pages)
+		info := &ltx.FileInfo{Level: SnapshotLevel, MinTXID: 1, MaxTXID: 5, Size: int64(len(snap))}
+		r, logBuf := newLoggingReplica(t, newSingleFileClient(info, snap))
+
+		outPath := filepath.Join(t.TempDir(), "restored.db")
+		f, err := os.Create(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.restorePlan(t.Context(), f, []*ltx.FileInfo{info}); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(logBuf.String(), "decoding snapshot directly") {
+			t.Fatalf("mismatched MaxTXID should fall back to compactor, logs:\n%s", logBuf.String())
+		}
+
+		got, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, wantDB) {
+			t.Fatal("fallback restore db mismatch")
+		}
+	})
+
+	t.Run("ResumableReadMidTransfer", func(t *testing.T) {
+		snap := mustBuildChecksummedSnapshotLTX(t, pageSize, pages, 0)
+		var opens int
+		splitAt := len(snap) / 2
+		client := &followTestReplicaClient{
+			LTXFilesFunc: func(_ context.Context, level int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
+				if level == SnapshotLevel {
+					return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{{
+						Level:   SnapshotLevel,
+						MinTXID: 1,
+						MaxTXID: 1,
+						Size:    int64(len(snap)),
+					}}), nil
+				}
+				return ltx.NewFileInfoSliceIterator(nil), nil
+			},
+			OpenLTXFileFunc: func(_ context.Context, _ int, _, _ ltx.TXID, offset, _ int64) (io.ReadCloser, error) {
+				opens++
+				if opens == 1 {
+					// Return a premature EOF halfway through the snapshot.
+					return io.NopCloser(bytes.NewReader(snap[offset:splitAt])), nil
+				}
+				return io.NopCloser(bytes.NewReader(snap[offset:])), nil
+			},
+		}
+
+		outPath := filepath.Join(t.TempDir(), "restored.db")
+		r := NewReplicaWithClient(nil, client)
+		if err := r.Restore(t.Context(), RestoreOptions{OutputPath: outPath}); err != nil {
+			t.Fatal(err)
+		}
+		if opens < 2 {
+			t.Fatalf("expected resumable reconnect (>=2 opens), got %d", opens)
+		}
+		got, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, wantDB) {
+			t.Fatal("restored db mismatch after resumable reconnect")
+		}
+	})
+
+	t.Run("ContextCancellation", func(t *testing.T) {
+		snap := mustBuildChecksummedSnapshotLTX(t, pageSize, pages, 0)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		blocked := make(chan struct{})
+		closed := make(chan struct{})
+		client := &followTestReplicaClient{
+			LTXFilesFunc: func(_ context.Context, level int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
+				if level == SnapshotLevel {
+					return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{{
+						Level:   SnapshotLevel,
+						MinTXID: 1,
+						MaxTXID: 1,
+						Size:    int64(len(snap)),
+					}}), nil
+				}
+				return ltx.NewFileInfoSliceIterator(nil), nil
+			},
+			OpenLTXFileFunc: func(openCtx context.Context, _ int, _, _ ltx.TXID, _, _ int64) (io.ReadCloser, error) {
+				return &blockingSnapshotReader{
+					ctx:     openCtx,
+					prefix:  snap[:ltx.HeaderSize],
+					blocked: blocked,
+					closed:  closed,
+				}, nil
+			},
+		}
+
+		outPath := filepath.Join(t.TempDir(), "restored.db")
+		r := NewReplicaWithClient(nil, client)
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- r.Restore(ctx, RestoreOptions{OutputPath: outPath})
+		}()
+
+		select {
+		case <-blocked:
+		case <-time.After(5 * time.Second):
+			t.Fatal("reader did not reach blocking read after header")
+		}
+		cancel()
+
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("Restore() error = %v, want context.Canceled", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Restore() did not return after context cancellation")
+		}
+
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("underlying reader was not closed on cancellation")
+		}
+	})
+
+	t.Run("ContextCancellationNonBlockingReader", func(t *testing.T) {
+		// Exercises contextReader.Read for backends whose Read ignores ctx (e.g. local files).
+		// Build a snapshot larger than restoreInputMaxBufferSize (64 KiB) so reading pages
+		// requires multiple reads after PeekHeader.
+		const numPages = 32
+		bigPages := make([][]byte, numPages)
+		bigPages[0] = newSQLiteHeaderPage(pageSize)
+		rng := rand.New(rand.NewPCG(1801, 99))
+		for i := 1; i < numPages; i++ {
+			p := make([]byte, pageSize)
+			for off := 0; off < pageSize; off += 8 {
+				binary.LittleEndian.PutUint64(p[off:], rng.Uint64())
+			}
+			bigPages[i] = p
+		}
+		snap := mustBuildChecksummedSnapshotLTX(t, pageSize, bigPages, 0)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		var reads int
+		client := &followTestReplicaClient{
+			LTXFilesFunc: func(_ context.Context, level int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
+				if level == SnapshotLevel {
+					return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{{
+						Level:   SnapshotLevel,
+						MinTXID: 1,
+						MaxTXID: 1,
+						Size:    int64(len(snap)),
+					}}), nil
+				}
+				return ltx.NewFileInfoSliceIterator(nil), nil
+			},
+			OpenLTXFileFunc: func(_ context.Context, _ int, _, _ ltx.TXID, offset, _ int64) (io.ReadCloser, error) {
+				return &cancelOnReadCloser{
+					r: bytes.NewReader(snap[offset:]),
+					onRead: func() {
+						reads++
+						if reads == 1 {
+							cancel()
+						}
+					},
+				}, nil
+			},
+		}
+
+		outPath := filepath.Join(t.TempDir(), "restored.db")
+		r := NewReplicaWithClient(nil, client)
+		err := r.Restore(ctx, RestoreOptions{OutputPath: outPath})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Restore() error = %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("FollowInitializationAndAtomicPublication", func(t *testing.T) {
+		walPages := [][]byte{
+			newSQLiteHeaderPage(pageSize),
+			bytes.Repeat([]byte{0xD4}, pageSize),
+		}
+		// Mark header as WAL mode (0x02, 0x02) so we verify follow init rewrites it to DELETE (0x01, 0x01).
+		walPages[0][18] = 0x02
+		walPages[0][19] = 0x02
+
+		snap := mustBuildChecksummedSnapshotLTX(t, pageSize, walPages, 0)
+		client := newSingleFileClient(&ltx.FileInfo{Level: SnapshotLevel, MinTXID: 1, MaxTXID: 1}, snap)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		outPath := filepath.Join(t.TempDir(), "follow.db")
+		var onRestoredCalled bool
+		r := NewReplicaWithClient(nil, client)
+		err := r.Restore(ctx, RestoreOptions{
+			OutputPath:     outPath,
+			Follow:         true,
+			FollowInterval: 50 * time.Millisecond,
+			OnRestored: func() error {
+				onRestoredCalled = true
+				cancel()
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !onRestoredCalled {
+			t.Fatal("expected OnRestored callback to be invoked")
+		}
+
+		got, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got[18] != 0x01 || got[19] != 0x01 {
+			t.Fatalf("expected DELETE journal mode (0x01, 0x01), got (%#x, %#x)", got[18], got[19])
+		}
+		txid, err := ReadTXIDFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if txid != 1 {
+			t.Fatalf("saved txid = %s, want 1", txid)
+		}
+	})
+
+	t.Run("SpanningLockPage", func(t *testing.T) {
+		if testing.Short() {
+			t.Skip("skipping >1GB lock-page restore test in short mode")
+		}
+
+		const bigPageSize = 65536
+		lockPgno := ltx.LockPgno(bigPageSize) // 16385
+		commit := lockPgno + 1                // 16386 (>1 GiB)
+
+		// Build a checksum-enabled snapshot spanning SQLite's lock page.
+		var snapBuf bytes.Buffer
+		enc, err := ltx.NewEncoder(&snapBuf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := enc.EncodeHeader(ltx.Header{
+			Version:   ltx.Version,
+			PageSize:  bigPageSize,
+			Commit:    commit,
+			MinTXID:   1,
+			MaxTXID:   1,
+			Timestamp: time.Now().UnixMilli(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		page1 := newSQLiteHeaderPage(bigPageSize)
+		zeroPage := make([]byte, bigPageSize)
+		beforeLock := bytes.Repeat([]byte{0x5A}, bigPageSize)
+		afterLock := bytes.Repeat([]byte{0xA5}, bigPageSize)
+
+		chksum := ltx.ChecksumFlag
+		for pgno := uint32(1); pgno <= commit; pgno++ {
+			if pgno == lockPgno {
+				continue
+			}
+			var data []byte
+			switch pgno {
+			case 1:
+				data = page1
+			case lockPgno - 1:
+				data = beforeLock
+			case lockPgno + 1:
+				data = afterLock
+			default:
+				data = zeroPage
+			}
+			if err := enc.EncodePage(ltx.PageHeader{Pgno: pgno}, data); err != nil {
+				t.Fatal(err)
+			}
+			chksum = ltx.ChecksumFlag | (chksum ^ ltx.ChecksumPage(pgno, data))
+		}
+		enc.SetPostApplyChecksum(chksum)
+		if err := enc.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		snap := snapBuf.Bytes()
+		client := newSingleFileClient(&ltx.FileInfo{Level: SnapshotLevel, MinTXID: 1, MaxTXID: 1}, snap)
+
+		outPath := filepath.Join(t.TempDir(), "lockpage.db")
+		r := NewReplicaWithClient(nil, client)
+		if err := r.Restore(t.Context(), RestoreOptions{OutputPath: outPath}); err != nil {
+			t.Fatal(err)
+		}
+
+		f, err := os.Open(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = f.Close() }()
+
+		fi, err := f.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantSize := int64(commit) * int64(bigPageSize)
+		if fi.Size() != wantSize {
+			t.Fatalf("restored size = %d, want %d", fi.Size(), wantSize)
+		}
+
+		buf := make([]byte, bigPageSize)
+		checkPage := func(pgno uint32, want []byte) {
+			t.Helper()
+			off := int64(pgno-1) * int64(bigPageSize)
+			if _, err := f.ReadAt(buf, off); err != nil {
+				t.Fatalf("read page %d: %v", pgno, err)
+			}
+			if !bytes.Equal(buf, want) {
+				t.Fatalf("page %d mismatch", pgno)
+			}
+		}
+		checkPage(1, page1)
+		checkPage(lockPgno-1, beforeLock)
+		checkPage(lockPgno, zeroPage)
+		checkPage(lockPgno+1, afterLock)
+	})
+}
+
+type blockingSnapshotReader struct {
+	ctx     context.Context
+	prefix  []byte
+	pos     int
+	blocked chan struct{}
+	closed  chan struct{}
+	isClose bool
+}
+
+func (r *blockingSnapshotReader) Read(p []byte) (int, error) {
+	if r.pos < len(r.prefix) {
+		n := copy(p, r.prefix[r.pos:])
+		r.pos += n
+		return n, nil
+	}
+	select {
+	case <-r.blocked:
+	default:
+		close(r.blocked)
+	}
+	select {
+	case <-r.ctx.Done():
+		return 0, r.ctx.Err()
+	case <-r.closed:
+		return 0, os.ErrClosed
+	}
+}
+
+func (r *blockingSnapshotReader) Close() error {
+	if !r.isClose {
+		r.isClose = true
+		close(r.closed)
+	}
+	return nil
+}
+
+type cancelOnReadCloser struct {
+	r      io.Reader
+	onRead func()
+}
+
+func (c *cancelOnReadCloser) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if c.onRead != nil {
+		c.onRead()
+	}
+	return n, err
+}
+
+func (c *cancelOnReadCloser) Close() error { return nil }
+
+func BenchmarkReplica_RestorePlan_SingleSnapshot(b *testing.B) {
+	const (
+		pageSize = 4096
+		numPages = 8192 // 32 MiB database
+	)
+
+	rng := rand.New(rand.NewPCG(1801, 42))
+	pages := make([][]byte, numPages)
+	pages[0] = newSQLiteHeaderPage(pageSize)
+	for i := 1; i < numPages; i++ {
+		page := make([]byte, pageSize)
+		// Mix repeated and pseudo-random bytes so LZ4 compression/decompression
+		// does realistic work comparable to a SQLite B-tree page.
+		for off := 0; off < pageSize; off += 64 {
+			binary.LittleEndian.PutUint64(page[off:], rng.Uint64())
+			binary.LittleEndian.PutUint64(page[off+8:], uint64(i))
+		}
+		pages[i] = page
+	}
+
+	for _, tc := range []struct {
+		name       string
+		noChecksum bool
+	}{
+		{name: "Checksummed", noChecksum: false},
+		{name: "NoChecksum", noChecksum: true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var snapBytes []byte
+			if tc.noChecksum {
+				snapBytes = mustBuildSnapshotLTX(b, 1, 1, pageSize, pages)
+			} else {
+				snapBytes = mustBuildChecksummedSnapshotLTX(b, pageSize, pages, 0)
+			}
+
+			snapPath := filepath.Join(b.TempDir(), "0000000000000001-0000000000000001.ltx")
+			if err := os.WriteFile(snapPath, snapBytes, 0o600); err != nil {
+				b.Fatal(err)
+			}
+
+			client := &followTestReplicaClient{
+				OpenLTXFileFunc: func(_ context.Context, _ int, _, _ ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+					f, err := os.Open(snapPath)
+					if err != nil {
+						return nil, err
+					}
+					if offset > 0 {
+						if _, err := f.Seek(offset, io.SeekStart); err != nil {
+							_ = f.Close()
+							return nil, err
+						}
+					}
+					if size > 0 {
+						return internal.NewReadCloser(io.LimitReader(f, size), f), nil
+					}
+					return f, nil
+				},
+			}
+
+			r := NewReplicaWithClient(nil, client)
+			infos := []*ltx.FileInfo{{
+				Level:   SnapshotLevel,
+				MinTXID: 1,
+				MaxTXID: 1,
+				Size:    int64(len(snapBytes)),
+			}}
+
+			outPath := filepath.Join(b.TempDir(), "restored.db")
+			f, err := os.Create(outPath)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() { _ = f.Close() })
+
+			b.Run("Direct", func(b *testing.B) {
+				b.SetBytes(int64(numPages * pageSize))
+				b.ReportAllocs()
+				b.ResetTimer()
+
+				for b.Loop() {
+					if err := f.Truncate(0); err != nil {
+						b.Fatal(err)
+					}
+					if _, err := f.Seek(0, io.SeekStart); err != nil {
+						b.Fatal(err)
+					}
+					if err := r.restorePlan(b.Context(), f, infos); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+
+			b.Run("Compactor", func(b *testing.B) {
+				b.SetBytes(int64(numPages * pageSize))
+				b.ReportAllocs()
+				b.ResetTimer()
+
+				for b.Loop() {
+					if err := f.Truncate(0); err != nil {
+						b.Fatal(err)
+					}
+					if _, err := f.Seek(0, io.SeekStart); err != nil {
+						b.Fatal(err)
+					}
+					readers, err := r.openRestoreFiles(b.Context(), infos)
+					if err != nil {
+						b.Fatal(err)
+					}
+					bufSizes := restoreInputBufferSizes(infos)
+					rdrs := []io.Reader{bufio.NewReaderSize(readers[0], bufSizes[0])}
+					pr, pw := io.Pipe()
+					done := make(chan struct{})
+					go func() {
+						defer close(done)
+						bw := bufio.NewWriterSize(pw, restorePipeBufferSize)
+						c, err := newRestoreCompactor(bw, rdrs, filepath.Dir(f.Name()))
+						if err != nil {
+							_ = pw.CloseWithError(err)
+							return
+						}
+						err = c.Compact(b.Context())
+						if err == nil {
+							if ferr := bw.Flush(); ferr != nil {
+								err = ferr
+							}
+						}
+						if cerr := c.Cleanup(); cerr != nil {
+							err = errors.Join(err, cerr)
+						}
+						_ = pw.CloseWithError(err)
+					}()
+					out := bufio.NewWriterSize(f, restoreOutputBufferSize)
+					decodeErr := newRestoreDecoder(bufio.NewReaderSize(pr, restorePipeBufferSize)).DecodeDatabaseTo(out)
+					if decodeErr == nil {
+						decodeErr = out.Flush()
+					}
+					_ = pr.Close()
+					<-done
+					_ = readers[0].Close()
+					if decodeErr != nil {
+						b.Fatal(decodeErr)
+					}
+				}
+			})
+		})
+	}
+}
+func mustBuildLTXFile(tb testing.TB, hdr ltx.Header, pgnos []uint32, pages [][]byte, postApplyChecksum ltx.Checksum) []byte {
+	tb.Helper()
+	var buf bytes.Buffer
+	enc, err := ltx.NewEncoder(&buf)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	if err := enc.EncodeHeader(hdr); err != nil {
+		tb.Fatal(err)
+	}
+	for i, pgno := range pgnos {
+		if err := enc.EncodePage(ltx.PageHeader{Pgno: pgno}, pages[i]); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	enc.SetPostApplyChecksum(postApplyChecksum)
+	if err := enc.Close(); err != nil {
+		tb.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func calcDatabaseChecksum(pageSize uint32, pages [][]byte) ltx.Checksum {
+	lockPgno := ltx.LockPgno(pageSize)
+	chksum := ltx.ChecksumFlag
+	for i, page := range pages {
+		pgno := uint32(i + 1)
+		if pgno == lockPgno {
+			continue
+		}
+		chksum = ltx.ChecksumFlag | (chksum ^ ltx.ChecksumPage(pgno, page))
+	}
+	return chksum
+}
+
+func TestRestoreMergedDatabaseTo(t *testing.T) {
+	t.Run("SparseUpdatesAndRepeatedOverwrites", func(t *testing.T) {
+		const pageSize = 4096
+		p1v0 := bytes.Repeat([]byte{0x01}, pageSize)
+		p2v0 := bytes.Repeat([]byte{0x02}, pageSize)
+		p3v0 := bytes.Repeat([]byte{0x03}, pageSize)
+		p4v0 := bytes.Repeat([]byte{0x04}, pageSize)
+
+		p2v1 := bytes.Repeat([]byte{0x21}, pageSize)
+		p2v2 := bytes.Repeat([]byte{0x22}, pageSize)
+		p4v2 := bytes.Repeat([]byte{0x42}, pageSize)
+		p2v3 := bytes.Repeat([]byte{0x23}, pageSize)
+
+		c0 := calcDatabaseChecksum(pageSize, [][]byte{p1v0, p2v0, p3v0, p4v0})
+		c1 := calcDatabaseChecksum(pageSize, [][]byte{p1v0, p2v1, p3v0, p4v0})
+		c2 := calcDatabaseChecksum(pageSize, [][]byte{p1v0, p2v2, p3v0, p4v2})
+		c3 := calcDatabaseChecksum(pageSize, [][]byte{p1v0, p2v3, p3v0, p4v2})
+
+		f0 := mustBuildLTXFile(t, ltx.Header{
+			Version: ltx.Version, PageSize: pageSize, Commit: 4, MinTXID: 1, MaxTXID: 1, Timestamp: 1000,
+		}, []uint32{1, 2, 3, 4}, [][]byte{p1v0, p2v0, p3v0, p4v0}, c0)
+		f1 := mustBuildLTXFile(t, ltx.Header{
+			Version: ltx.Version, PageSize: pageSize, Commit: 4, MinTXID: 2, MaxTXID: 3, Timestamp: 2000, PreApplyChecksum: c0,
+		}, []uint32{2}, [][]byte{p2v1}, c1)
+		// Overlapping TXID range (3..4 after 2..3) is valid under ltx.IsContiguous.
+		f2 := mustBuildLTXFile(t, ltx.Header{
+			Version: ltx.Version, PageSize: pageSize, Commit: 4, MinTXID: 3, MaxTXID: 4, Timestamp: 3000, PreApplyChecksum: c1,
+		}, []uint32{2, 4}, [][]byte{p2v2, p4v2}, c2)
+		f3 := mustBuildLTXFile(t, ltx.Header{
+			Version: ltx.Version, PageSize: pageSize, Commit: 4, MinTXID: 5, MaxTXID: 5, Timestamp: 4000, PreApplyChecksum: c2,
+		}, []uint32{2}, [][]byte{p2v3}, c3)
+
+		var got bytes.Buffer
+		err := restoreMergedDatabaseTo(t.Context(), &got, []io.Reader{
+			bytes.NewReader(f0), bytes.NewReader(f1), bytes.NewReader(f2), bytes.NewReader(f3),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Compare with reference ltx.Compactor + DecodeDatabaseTo output.
+		var compacted, want bytes.Buffer
+		c, err := newRestoreCompactor(&compacted, []io.Reader{
+			bytes.NewReader(f0), bytes.NewReader(f1), bytes.NewReader(f2), bytes.NewReader(f3),
+		}, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Compact(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := newRestoreDecoder(&compacted).DecodeDatabaseTo(&want); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got.Bytes(), want.Bytes()) {
+			t.Fatalf("merged output differs from compactor+decoder output (got %d bytes, want %d bytes)", got.Len(), want.Len())
+		}
+	})
+
+	t.Run("PageSizes", func(t *testing.T) {
+		for pageSize := uint32(512); pageSize <= ltx.MaxPageSize; pageSize *= 2 {
+			t.Run(fmt.Sprintf("%d", pageSize), func(t *testing.T) {
+				p1 := bytes.Repeat([]byte{0x11}, int(pageSize))
+				p2 := bytes.Repeat([]byte{0x22}, int(pageSize))
+				p2New := bytes.Repeat([]byte{0x33}, int(pageSize))
+				c0 := calcDatabaseChecksum(pageSize, [][]byte{p1, p2})
+				c1 := calcDatabaseChecksum(pageSize, [][]byte{p1, p2New})
+
+				snap := mustBuildLTXFile(t, ltx.Header{
+					Version: ltx.Version, PageSize: pageSize, Commit: 2, MinTXID: 1, MaxTXID: 1, Timestamp: 1000,
+				}, []uint32{1, 2}, [][]byte{p1, p2}, c0)
+				incr := mustBuildLTXFile(t, ltx.Header{
+					Version: ltx.Version, PageSize: pageSize, Commit: 2, MinTXID: 2, MaxTXID: 2, Timestamp: 2000, PreApplyChecksum: c0,
+				}, []uint32{2}, [][]byte{p2New}, c1)
+
+				var out bytes.Buffer
+				if err := restoreMergedDatabaseTo(t.Context(), &out, []io.Reader{bytes.NewReader(snap), bytes.NewReader(incr)}); err != nil {
+					t.Fatal(err)
+				}
+				want := append(append([]byte(nil), p1...), p2New...)
+				if !bytes.Equal(out.Bytes(), want) {
+					t.Fatalf("pageSize=%d output mismatch", pageSize)
+				}
+			})
+		}
+	})
+
+	t.Run("MismatchedPageSizes", func(t *testing.T) {
+		snap := mustBuildSnapshotLTX(t, 1, 1, 4096, [][]byte{bytes.Repeat([]byte{0x11}, 4096)})
+		incr := mustBuildIncrementalLTX(t, 2, 2, 8192, 1, 0x22)
+		err := restoreMergedDatabaseTo(t.Context(), io.Discard, []io.Reader{bytes.NewReader(snap), bytes.NewReader(incr)})
+		if err == nil || !strings.Contains(err.Error(), "mismatched page sizes") {
+			t.Fatalf("expected mismatched page sizes error, got: %v", err)
+		}
+	})
+
+	t.Run("TransactionContinuity", func(t *testing.T) {
+		const pageSize = 4096
+		snap := mustBuildSnapshotLTX(t, 1, 2, pageSize, [][]byte{bytes.Repeat([]byte{0x11}, pageSize)})
+
+		// Gap: 1-2 -> 4-4
+		gap := mustBuildIncrementalLTX(t, 4, 4, pageSize, 1, 0x22)
+		if err := restoreMergedDatabaseTo(t.Context(), io.Discard, []io.Reader{bytes.NewReader(snap), bytes.NewReader(gap)}); err == nil || !strings.Contains(err.Error(), "non-contiguous") {
+			t.Fatalf("expected non-contiguous error for gap, got: %v", err)
+		}
+
+		// Non-advancing: 1-2 -> 2-2
+		stale := mustBuildIncrementalLTX(t, 2, 2, pageSize, 1, 0x22)
+		if err := restoreMergedDatabaseTo(t.Context(), io.Discard, []io.Reader{bytes.NewReader(snap), bytes.NewReader(stale)}); err == nil || !strings.Contains(err.Error(), "non-contiguous") {
+			t.Fatalf("expected non-contiguous error for stale range, got: %v", err)
+		}
+
+		// Non-snapshot first input: 2-2 -> 3-3
+		nonSnap := mustBuildIncrementalLTX(t, 2, 2, pageSize, 1, 0x11)
+		next := mustBuildIncrementalLTX(t, 3, 3, pageSize, 1, 0x22)
+		if err := restoreMergedDatabaseTo(t.Context(), io.Discard, []io.Reader{bytes.NewReader(nonSnap), bytes.NewReader(next)}); err == nil || !strings.Contains(err.Error(), "non-snapshot") {
+			t.Fatalf("expected non-snapshot error, got: %v", err)
+		}
+	})
+
+	t.Run("TruncationAndRegrowth", func(t *testing.T) {
+		const pageSize = 512
+		makeP := func(b byte) []byte { return bytes.Repeat([]byte{b}, pageSize) }
+
+		// Snapshot: 6 pages.
+		snapPages := [][]byte{makeP(1), makeP(2), makeP(3), makeP(4), makeP(5), makeP(6)}
+		c0 := calcDatabaseChecksum(pageSize, snapPages)
+		snap := mustBuildLTXFile(t, ltx.Header{
+			Version: ltx.Version, PageSize: pageSize, Commit: 6, MinTXID: 1, MaxTXID: 1, Timestamp: 1000,
+		}, []uint32{1, 2, 3, 4, 5, 6}, snapPages, c0)
+
+		// Truncate to 2 pages, updating page 2.
+		p2v1 := makeP(0x21)
+		c1 := calcDatabaseChecksum(pageSize, [][]byte{snapPages[0], p2v1})
+		trunc := mustBuildLTXFile(t, ltx.Header{
+			Version: ltx.Version, PageSize: pageSize, Commit: 2, MinTXID: 2, MaxTXID: 2, Timestamp: 2000, PreApplyChecksum: c0,
+		}, []uint32{2}, [][]byte{p2v1}, c1)
+
+		// Verify pure truncation (pages 3..6 from snapshot must be drained and validated).
+		var truncOut bytes.Buffer
+		if err := restoreMergedDatabaseTo(t.Context(), &truncOut, []io.Reader{bytes.NewReader(snap), bytes.NewReader(trunc)}); err != nil {
+			t.Fatal(err)
+		}
+		wantTrunc := append(append([]byte(nil), snapPages[0]...), p2v1...)
+		if !bytes.Equal(truncOut.Bytes(), wantTrunc) {
+			t.Fatalf("truncated output mismatch: got %d bytes, want %d bytes", truncOut.Len(), len(wantTrunc))
+		}
+
+		// Regrow to 4 pages, updating page 1 and writing new pages 3 and 4.
+		p1v2, p3v2, p4v2 := makeP(0x12), makeP(0x32), makeP(0x42)
+		c2 := calcDatabaseChecksum(pageSize, [][]byte{p1v2, p2v1, p3v2, p4v2})
+		regrow := mustBuildLTXFile(t, ltx.Header{
+			Version: ltx.Version, PageSize: pageSize, Commit: 4, MinTXID: 3, MaxTXID: 3, Timestamp: 3000, PreApplyChecksum: c1,
+		}, []uint32{1, 3, 4}, [][]byte{p1v2, p3v2, p4v2}, c2)
+
+		var regrowOut bytes.Buffer
+		if err := restoreMergedDatabaseTo(t.Context(), &regrowOut, []io.Reader{
+			bytes.NewReader(snap), bytes.NewReader(trunc), bytes.NewReader(regrow),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var wantRegrow bytes.Buffer
+		for _, p := range [][]byte{p1v2, p2v1, p3v2, p4v2} {
+			wantRegrow.Write(p)
+		}
+		if !bytes.Equal(regrowOut.Bytes(), wantRegrow.Bytes()) {
+			t.Fatalf("regrown output mismatch: got %d bytes, want %d bytes", regrowOut.Len(), wantRegrow.Len())
+		}
+
+		// Truncate to 0 pages (deleted database).
+		del := mustBuildLTXFile(t, ltx.Header{
+			Version: ltx.Version, PageSize: pageSize, Commit: 0, MinTXID: 2, MaxTXID: 2, Timestamp: 2000, PreApplyChecksum: c0,
+		}, nil, nil, ltx.ChecksumFlag)
+		var delOut bytes.Buffer
+		if err := restoreMergedDatabaseTo(t.Context(), &delOut, []io.Reader{bytes.NewReader(snap), bytes.NewReader(del)}); err != nil {
+			t.Fatal(err)
+		}
+		if delOut.Len() != 0 {
+			t.Fatalf("expected 0-byte deleted db, got %d bytes", delOut.Len())
+		}
+	})
+
+	t.Run("LockPageHandling", func(t *testing.T) {
+		if testing.Short() {
+			t.Skip("skipping >1GiB lock-page restore test in short mode")
+		}
+		// Use 65536-byte pages so LockPgno(65536) == 16385 (at 1 GiB).
+		// Uniform pages LZ4-compress to ~270 bytes each, keeping this >1 GiB test fast and small.
+		const pageSize = 65536
+		lockPgno := ltx.LockPgno(pageSize) // 16385
+		commit := lockPgno + 1             // 16386
+
+		basePage := bytes.Repeat([]byte{0x11}, pageSize)
+		beforeLockNew := bytes.Repeat([]byte{0xAA}, pageSize)
+		afterLockNew := bytes.Repeat([]byte{0xBB}, pageSize)
+
+		// Build snapshot spanning lockPgno (skipping lockPgno).
+		var snapBuf bytes.Buffer
+		enc, err := ltx.NewEncoder(&snapBuf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := enc.EncodeHeader(ltx.Header{
+			Version: ltx.Version, PageSize: pageSize, Commit: commit, MinTXID: 1, MaxTXID: 1, Timestamp: 1000,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		snapChksum := ltx.ChecksumFlag
+		for pgno := uint32(1); pgno <= commit; pgno++ {
+			if pgno == lockPgno {
+				continue
+			}
+			if err := enc.EncodePage(ltx.PageHeader{Pgno: pgno}, basePage); err != nil {
+				t.Fatal(err)
+			}
+			snapChksum = ltx.ChecksumFlag | (snapChksum ^ ltx.ChecksumPage(pgno, basePage))
+		}
+		enc.SetPostApplyChecksum(snapChksum)
+		if err := enc.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Incremental updates lockPgno-1 and lockPgno+1.
+		postChksum := snapChksum
+		postChksum = ltx.ChecksumFlag | (postChksum ^ ltx.ChecksumPage(lockPgno-1, basePage) ^ ltx.ChecksumPage(lockPgno-1, beforeLockNew))
+		postChksum = ltx.ChecksumFlag | (postChksum ^ ltx.ChecksumPage(lockPgno+1, basePage) ^ ltx.ChecksumPage(lockPgno+1, afterLockNew))
+		incr := mustBuildLTXFile(t, ltx.Header{
+			Version: ltx.Version, PageSize: pageSize, Commit: commit, MinTXID: 2, MaxTXID: 2, Timestamp: 2000, PreApplyChecksum: snapChksum,
+		}, []uint32{lockPgno - 1, lockPgno + 1}, [][]byte{beforeLockNew, afterLockNew}, postChksum)
+
+		// Stream output through a verifier writer without retaining 1 GiB in memory.
+		var writtenPages uint32
+		zeroPage := make([]byte, pageSize)
+		w := &pageCheckingWriter{
+			pageSize: pageSize,
+			onPage: func(pgno uint32, data []byte) error {
+				writtenPages++
+				switch pgno {
+				case lockPgno - 1:
+					if !bytes.Equal(data, beforeLockNew) {
+						return fmt.Errorf("page %d mismatch", pgno)
+					}
+				case lockPgno:
+					if !bytes.Equal(data, zeroPage) {
+						return fmt.Errorf("lock page %d is not zeroed", pgno)
+					}
+				case lockPgno + 1:
+					if !bytes.Equal(data, afterLockNew) {
+						return fmt.Errorf("page %d mismatch", pgno)
+					}
+				default:
+					if !bytes.Equal(data, basePage) {
+						return fmt.Errorf("page %d mismatch", pgno)
+					}
+				}
+				return nil
+			},
+		}
+
+		if err := restoreMergedDatabaseTo(t.Context(), w, []io.Reader{
+			bytes.NewReader(snapBuf.Bytes()), bytes.NewReader(incr),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if writtenPages != commit {
+			t.Fatalf("writtenPages=%d, want %d", writtenPages, commit)
+		}
+	})
+
+	t.Run("ChecksumValidation", func(t *testing.T) {
+		const pageSize = 512
+		p1 := bytes.Repeat([]byte{0x11}, pageSize)
+		p2 := bytes.Repeat([]byte{0x22}, pageSize)
+		p2New := bytes.Repeat([]byte{0x33}, pageSize)
+		c0 := calcDatabaseChecksum(pageSize, [][]byte{p1, p2})
+		c1 := calcDatabaseChecksum(pageSize, [][]byte{p1, p2New})
+
+		validSnap := mustBuildLTXFile(t, ltx.Header{
+			Version: ltx.Version, PageSize: pageSize, Commit: 2, MinTXID: 1, MaxTXID: 1, Timestamp: 1000,
+		}, []uint32{1, 2}, [][]byte{p1, p2}, c0)
+		validIncr := mustBuildLTXFile(t, ltx.Header{
+			Version: ltx.Version, PageSize: pageSize, Commit: 2, MinTXID: 2, MaxTXID: 2, Timestamp: 2000, PreApplyChecksum: c0,
+		}, []uint32{2}, [][]byte{p2New}, c1)
+
+		// Corrupt file checksum in snapshot.
+		corruptSnap := bytes.Clone(validSnap)
+		corruptSnap[len(corruptSnap)-1] ^= 0xFF
+		if err := restoreMergedDatabaseTo(t.Context(), io.Discard, []io.Reader{bytes.NewReader(corruptSnap), bytes.NewReader(validIncr)}); !errors.Is(err, ltx.ErrChecksumMismatch) {
+			t.Fatalf("expected ErrChecksumMismatch for corrupt snapshot, got: %v", err)
+		}
+
+		// Corrupt file checksum in incremental.
+		corruptIncr := bytes.Clone(validIncr)
+		corruptIncr[len(corruptIncr)-1] ^= 0xFF
+		if err := restoreMergedDatabaseTo(t.Context(), io.Discard, []io.Reader{bytes.NewReader(validSnap), bytes.NewReader(corruptIncr)}); !errors.Is(err, ltx.ErrChecksumMismatch) {
+			t.Fatalf("expected ErrChecksumMismatch for corrupt incremental, got: %v", err)
+		}
+
+		// Wrong final post-apply checksum in incremental.
+		badPostIncr := mustBuildLTXFile(t, ltx.Header{
+			Version: ltx.Version, PageSize: pageSize, Commit: 2, MinTXID: 2, MaxTXID: 2, Timestamp: 2000, PreApplyChecksum: c0,
+		}, []uint32{2}, [][]byte{p2New}, ltx.ChecksumFlag|(c1^0x1))
+		if err := restoreMergedDatabaseTo(t.Context(), io.Discard, []io.Reader{bytes.NewReader(validSnap), bytes.NewReader(badPostIncr)}); err == nil || !strings.Contains(err.Error(), "post-apply checksum") {
+			t.Fatalf("expected post-apply checksum mismatch error, got: %v", err)
+		}
+
+		// Wrong snapshot post-apply checksum (even when final incremental is NoChecksum).
+		badSnap := mustBuildChecksummedSnapshotLTX(t, pageSize, [][]byte{p1, p2}, 0x2)
+		noChkIncr := mustBuildLTXFile(t, ltx.Header{
+			Version: ltx.Version, Flags: ltx.HeaderFlagNoChecksum, PageSize: pageSize, Commit: 2, MinTXID: 2, MaxTXID: 2, Timestamp: 2000,
+		}, []uint32{2}, [][]byte{p2New}, 0)
+		if err := restoreMergedDatabaseTo(t.Context(), io.Discard, []io.Reader{bytes.NewReader(badSnap), bytes.NewReader(noChkIncr)}); err == nil || !strings.Contains(err.Error(), "post-apply checksum") {
+			t.Fatalf("expected snapshot post-apply checksum error, got: %v", err)
+		}
+
+		// Legacy (NoChecksum) snapshot + tracked incremental: succeeds when final checksum matches.
+		noChkSnap := mustBuildLTXFile(t, ltx.Header{
+			Version: ltx.Version, Flags: ltx.HeaderFlagNoChecksum, PageSize: pageSize, Commit: 2, MinTXID: 1, MaxTXID: 1, Timestamp: 1000,
+		}, []uint32{1, 2}, [][]byte{p1, p2}, 0)
+		var mixedOut bytes.Buffer
+		if err := restoreMergedDatabaseTo(t.Context(), &mixedOut, []io.Reader{bytes.NewReader(noChkSnap), bytes.NewReader(validIncr)}); err != nil {
+			t.Fatalf("legacy snapshot + tracked incremental failed: %v", err)
+		}
+		if want := append(append([]byte(nil), p1...), p2New...); !bytes.Equal(mixedOut.Bytes(), want) {
+			t.Fatal("legacy snapshot + tracked incremental output mismatch")
+		}
+
+		// Tracked snapshot + legacy (NoChecksum) incremental: succeeds when snapshot checksum is valid.
+		mixedOut.Reset()
+		if err := restoreMergedDatabaseTo(t.Context(), &mixedOut, []io.Reader{bytes.NewReader(validSnap), bytes.NewReader(noChkIncr)}); err != nil {
+			t.Fatalf("tracked snapshot + legacy incremental failed: %v", err)
+		}
+		if want := append(append([]byte(nil), p1...), p2New...); !bytes.Equal(mixedOut.Bytes(), want) {
+			t.Fatal("tracked snapshot + legacy incremental output mismatch")
+		}
+
+		// Corrupt snapshot truncated after page 2 when incremental truncates DB to 1 page:
+		// draining snapshot must still catch the corrupt file checksum.
+		truncIncr := mustBuildLTXFile(t, ltx.Header{
+			Version: ltx.Version, PageSize: pageSize, Commit: 1, MinTXID: 2, MaxTXID: 2, Timestamp: 2000, PreApplyChecksum: c0,
+		}, nil, nil, calcDatabaseChecksum(pageSize, [][]byte{p1}))
+		if err := restoreMergedDatabaseTo(t.Context(), io.Discard, []io.Reader{bytes.NewReader(corruptSnap), bytes.NewReader(truncIncr)}); !errors.Is(err, ltx.ErrChecksumMismatch) {
+			t.Fatalf("expected ErrChecksumMismatch when draining truncated snapshot, got: %v", err)
+		}
+	})
+
+	t.Run("MissingPageAndErrorWrapping", func(t *testing.T) {
+		const pageSize = 512
+		p1 := bytes.Repeat([]byte{0x11}, pageSize)
+		p2 := bytes.Repeat([]byte{0x22}, pageSize)
+		c0 := calcDatabaseChecksum(pageSize, [][]byte{p1, p2})
+		snap := mustBuildLTXFile(t, ltx.Header{
+			Version: ltx.Version, PageSize: pageSize, Commit: 2, MinTXID: 1, MaxTXID: 1, Timestamp: 1000,
+		}, []uint32{1, 2}, [][]byte{p1, p2}, c0)
+
+		// Incremental grows commit to 4 but only supplies page 4 (page 3 missing).
+		p4 := bytes.Repeat([]byte{0x44}, pageSize)
+		incrMissing := mustBuildLTXFile(t, ltx.Header{
+			Version: ltx.Version, Flags: ltx.HeaderFlagNoChecksum, PageSize: pageSize, Commit: 4, MinTXID: 2, MaxTXID: 2, Timestamp: 2000,
+		}, []uint32{4}, [][]byte{p4}, 0)
+		if err := restoreMergedDatabaseTo(t.Context(), io.Discard, []io.Reader{bytes.NewReader(snap), bytes.NewReader(incrMissing)}); err == nil || !strings.Contains(err.Error(), "unexpected pgno") {
+			t.Fatalf("expected unexpected pgno error for missing page 3, got: %v", err)
+		}
+
+		// Preserves os.ErrNotExist wrapping for replan retry.
+		errReader := errAfterReader{err: os.ErrNotExist}
+		if err := restoreMergedDatabaseTo(t.Context(), io.Discard, []io.Reader{bytes.NewReader(snap), errReader}); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected wrapped os.ErrNotExist, got: %v", err)
+		}
+
+		// Respects cancelled context.
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := restoreMergedDatabaseTo(ctx, io.Discard, []io.Reader{bytes.NewReader(snap), bytes.NewReader(snap)}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got: %v", err)
+		}
+	})
+
+	t.Run("RestorePlanToMultiFileOutputFlushFailure", func(t *testing.T) {
+		const pageSize = 4096
+		pages := [][]byte{
+			newSQLiteHeaderPage(pageSize),
+			bytes.Repeat([]byte{0xAA}, pageSize),
+		}
+		snap := mustBuildSnapshotLTX(t, 1, 1, pageSize, pages)
+		incr := mustBuildIncrementalLTX(t, 2, 2, pageSize, 2, 0xBB)
+
+		client := &followTestReplicaClient{
+			OpenLTXFileFunc: func(_ context.Context, level int, minTXID, maxTXID ltx.TXID, offset, _ int64) (io.ReadCloser, error) {
+				if level == SnapshotLevel && minTXID == 1 && maxTXID == 1 {
+					return io.NopCloser(bytes.NewReader(snap[offset:])), nil
+				}
+				if level == 0 && minTXID == 2 && maxTXID == 2 {
+					return io.NopCloser(bytes.NewReader(incr[offset:])), nil
+				}
+				return nil, os.ErrNotExist
+			},
+		}
+		infos := []*ltx.FileInfo{
+			{Level: SnapshotLevel, MinTXID: 1, MaxTXID: 1, Size: int64(len(snap))},
+			{Level: 0, MinTXID: 2, MaxTXID: 2, Size: int64(len(incr))},
+		}
+		r := NewReplicaWithClient(nil, client)
+		flushErr := errors.New("disk full on multi-file flush")
+		w := &failAfterNWriter{w: io.Discard, failAfter: 0, err: flushErr}
+		if err := r.restorePlanTo(t.Context(), w, t.TempDir(), infos); !errors.Is(err, flushErr) {
+			t.Fatalf("expected flush error %v, got: %v", flushErr, err)
+		}
+	})
+}
+
+type pageCheckingWriter struct {
+	pageSize int
+	pgno     uint32
+	onPage   func(pgno uint32, data []byte) error
+}
+
+func (w *pageCheckingWriter) Write(p []byte) (int, error) {
+	if len(p) != w.pageSize {
+		return 0, fmt.Errorf("unexpected write size %d, want %d", len(p), w.pageSize)
+	}
+	w.pgno++
+	if err := w.onPage(w.pgno, p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+type errAfterReader struct {
+	err error
+}
+
+func (r errAfterReader) Read([]byte) (int, error) {
+	return 0, r.err
 }

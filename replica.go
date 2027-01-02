@@ -1263,8 +1263,8 @@ func (r *Replica) restore(ctx context.Context, opt RestoreOptions, restoredTXID 
 				}
 
 				// A follow file legitimately runs ahead of the latest snapshot, so bound the check by the newest TXID across all levels.
-				var maxTXID ltx.TXID
-				for level := 0; level <= SnapshotLevel; level++ {
+				maxTXID := latestSnapshot.MaxTXID
+				for level := 0; level < SnapshotLevel; level++ {
 					info, infoErr := r.MaxLTXFileInfo(ctx, level)
 					if infoErr != nil {
 						return fmt.Errorf("cannot validate saved TXID for crash recovery: %w", infoErr)
@@ -1276,6 +1276,8 @@ func (r *Replica) restore(ctx context.Context, opt RestoreOptions, restoredTXID 
 				if txid > maxTXID {
 					return fmt.Errorf("cannot resume follow mode: saved TXID %s is ahead of the replica's latest TXID %s; delete %s and %s-txid to re-restore", txid, maxTXID, opt.OutputPath, opt.OutputPath)
 				}
+			} else if _, infoErr := r.MaxLTXFileInfo(ctx, 0); infoErr != nil {
+				return fmt.Errorf("cannot validate saved TXID for crash recovery: %w", infoErr)
 			}
 
 			r.Logger().Info("resuming follow mode from crash recovery", "txid", txid, "output", opt.OutputPath)
@@ -1484,19 +1486,64 @@ func newRestoreCompactor(w io.Writer, rdrs []io.Reader, spillDir string) (*ltx.C
 	return c, nil
 }
 
+const (
+	// restorePipeBufferSize is the buffer size for each side of the
+	// compactor-to-decoder io.Pipe in restorePlan.
+	restorePipeBufferSize = 256 * 1024
+
+	// restoreOutputBufferSize is the buffer size for writes to the temporary
+	// database file in restorePlan.
+	restoreOutputBufferSize = 256 * 1024
+
+	// restoreInputMaxBufferSize is the maximum per-input read buffer size in
+	// restorePlan.
+	restoreInputMaxBufferSize = 64 * 1024
+
+	// restoreInputBufferBudget caps the total memory allocated to per-input
+	// read buffers across all files in a restore plan.
+	restoreInputBufferBudget = 4 * 1024 * 1024
+)
+
+// restoreInputBufferSizes computes per-input bufio.Reader sizes for a restore
+// plan while capping total allocated input buffer memory to
+// restoreInputBufferBudget. Each input is capped at restoreInputMaxBufferSize
+// and its file size; when the sum exceeds the budget, sizes are scaled
+// proportionally. A returned size of 0 skips extra buffering.
+func restoreInputBufferSizes(infos []*ltx.FileInfo) []int {
+	sizes := make([]int, len(infos))
+	var totalWant int64
+	for i, info := range infos {
+		want := int(min(info.Size, int64(restoreInputMaxBufferSize)))
+		sizes[i] = want
+		totalWant += int64(want)
+	}
+
+	if totalWant <= restoreInputBufferBudget {
+		return sizes
+	}
+
+	for i, want := range sizes {
+		scaled := int(int64(want) * restoreInputBufferBudget / totalWant)
+		if scaled < 16 {
+			scaled = 0
+		}
+		sizes[i] = scaled
+	}
+	return sizes
+}
+
 func (r *Replica) restorePlan(ctx context.Context, f *os.File, infos []*ltx.FileInfo) error {
+	return r.restorePlanTo(ctx, f, filepath.Dir(f.Name()), infos)
+}
+
+func (r *Replica) restorePlanTo(ctx context.Context, w io.Writer, spillDir string, infos []*ltx.FileInfo) error {
+	if len(infos) == 0 {
+		return fmt.Errorf("no matching backup files available")
+	}
+
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	r.Logger().Debug("restore plan", "n", len(infos), "txid", infos[len(infos)-1].MaxTXID, "timestamp", infos[len(infos)-1].CreatedAt)
-
-	rdrs := make([]io.Reader, 0, len(infos))
-	defer func() {
-		for _, rd := range rdrs {
-			if closer, ok := rd.(io.Closer); ok {
-				_ = closer.Close()
-			}
-		}
-	}()
 
 	for _, info := range infos {
 		// Validate file size - must be at least header size to be readable
@@ -1510,12 +1557,45 @@ func (r *Replica) restorePlan(ctx context.Context, f *os.File, infos []*ltx.File
 	if err != nil {
 		return err
 	}
-	for _, rd := range readers {
-		rdrs = append(rdrs, rd)
+	defer func() {
+		for _, rd := range readers {
+			_ = rd.Close()
+		}
+	}()
+
+	bufSizes := restoreInputBufferSizes(infos)
+	rdrs := make([]io.Reader, len(readers))
+	for i, rd := range readers {
+		if bufSizes[i] > 0 {
+			rdrs[i] = bufio.NewReaderSize(rd, bufSizes[i])
+		} else {
+			rdrs[i] = rd
+		}
 	}
 
-	if len(rdrs) == 0 {
-		return fmt.Errorf("no matching backup files available")
+	if len(infos) == 1 && infos[0].MinTXID == 1 {
+		hdr, replay, err := ltx.PeekHeader(&contextReader{ctx: ctx, r: rdrs[0]})
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			return fmt.Errorf("peek snapshot header: %w", err)
+		}
+		rdrs[0] = replay
+		if isDirectSnapshotRestore(infos[0], hdr) {
+			return r.restoreSnapshotDirect(ctx, w, replay)
+		}
+	}
+
+	if len(rdrs) > 1 {
+		out := bufio.NewWriterSize(w, restoreOutputBufferSize)
+		if err := restoreMergedDatabaseTo(ctx, out, rdrs); err != nil {
+			return fmt.Errorf("decode database: %w", err)
+		}
+		if err := out.Flush(); err != nil {
+			return fmt.Errorf("flush restored database: %w", err)
+		}
+		return nil
 	}
 
 	pr, pw := io.Pipe()
@@ -1527,20 +1607,258 @@ func (r *Replica) restorePlan(ctx context.Context, f *os.File, infos []*ltx.File
 	}()
 	go func() {
 		defer close(done)
-		c, err := newRestoreCompactor(pw, rdrs, filepath.Dir(f.Name()))
+		bw := bufio.NewWriterSize(pw, restorePipeBufferSize)
+		c, err := newRestoreCompactor(bw, rdrs, spillDir)
 		if err != nil {
 			_ = pw.CloseWithError(fmt.Errorf("new ltx compactor: %w", err))
 			return
 		}
 		err = c.Compact(ctx)
+		if err == nil {
+			if flushErr := bw.Flush(); flushErr != nil {
+				err = fmt.Errorf("flush compactor output: %w", flushErr)
+			}
+		}
 		if cleanupErr := c.Cleanup(); cleanupErr != nil {
 			err = errors.Join(err, fmt.Errorf("cleanup compactor: %w", cleanupErr))
 		}
 		_ = pw.CloseWithError(err)
 	}()
-	if err := newRestoreDecoder(pr).DecodeDatabaseTo(f); err != nil {
+
+	out := bufio.NewWriterSize(w, restoreOutputBufferSize)
+	if err := newRestoreDecoder(bufio.NewReaderSize(pr, restorePipeBufferSize)).DecodeDatabaseTo(out); err != nil {
 		return fmt.Errorf("decode database: %w", err)
 	}
+	if err := out.Flush(); err != nil {
+		return fmt.Errorf("flush restored database: %w", err)
+	}
+	return nil
+}
+
+// isDirectSnapshotRestore reports whether a single-file restore plan can bypass
+// the LTX compactor and decode directly into the target database file.
+func isDirectSnapshotRestore(info *ltx.FileInfo, hdr ltx.Header) bool {
+	return hdr.IsSnapshot() &&
+		hdr.MinTXID == info.MinTXID &&
+		hdr.MaxTXID == info.MaxTXID &&
+		hdr.Validate() == nil
+}
+
+func (r *Replica) restoreSnapshotDirect(ctx context.Context, w io.Writer, src io.Reader) error {
+	r.Logger().Debug("decoding snapshot directly")
+
+	out := bufio.NewWriterSize(w, restoreOutputBufferSize)
+	dec := newRestoreDecoder(src)
+	if err := dec.DecodeDatabaseTo(out); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return fmt.Errorf("decode database: %w", err)
+	}
+	trailer := dec.Trailer()
+	if err := trailer.Validate(dec.Header()); err != nil {
+		return fmt.Errorf("validate trailer: %w", err)
+	}
+	if err := out.Flush(); err != nil {
+		return fmt.Errorf("flush restored database: %w", err)
+	}
+	return nil
+}
+
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r *contextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(p)
+}
+
+type restoreMergeInput struct {
+	dec  *ltx.Decoder
+	hdr  ltx.PageHeader
+	data []byte
+	eof  bool
+}
+
+// restoreMergedDatabaseTo merges multiple contiguous LTX inputs directly into
+// a SQLite database writer without encoding and decoding an intermediate LTX
+// stream. It preserves the compactor's latest-input page selection and all
+// header, continuity, lock-page, input, and final post-apply checksum checks.
+func restoreMergedDatabaseTo(ctx context.Context, w io.Writer, rdrs []io.Reader) error {
+	if len(rdrs) == 0 {
+		return fmt.Errorf("at least one input reader required")
+	}
+
+	inputs := make([]restoreMergeInput, len(rdrs))
+	for i, r := range rdrs {
+		inputs[i].dec = newRestoreDecoder(r)
+	}
+
+	// Decode headers from all inputs.
+	for i := range inputs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := inputs[i].dec.DecodeHeader(); err != nil {
+			return fmt.Errorf("decode header for input %d: %w", i, err)
+		}
+	}
+
+	minHdr := inputs[0].dec.Header()
+	if !minHdr.IsSnapshot() {
+		return fmt.Errorf("cannot decode non-snapshot LTX file to SQLite database")
+	}
+
+	// Validate that input page sizes match and TXIDs are contiguous.
+	for i := 1; i < len(inputs); i++ {
+		prevHdr := inputs[i-1].dec.Header()
+		hdr := inputs[i].dec.Header()
+
+		if prevHdr.PageSize != hdr.PageSize {
+			return fmt.Errorf("input files have mismatched page sizes: %d != %d", prevHdr.PageSize, hdr.PageSize)
+		}
+		if !ltx.IsContiguous(prevHdr.MaxTXID, hdr.MinTXID, hdr.MaxTXID) {
+			return fmt.Errorf("non-contiguous transaction ids in input files: (%s,%s) -> (%s,%s)",
+				prevHdr.MinTXID.String(), prevHdr.MaxTXID.String(),
+				hdr.MinTXID.String(), hdr.MaxTXID.String(),
+			)
+		}
+	}
+
+	maxHdr := inputs[len(inputs)-1].dec.Header()
+	pageSize := minHdr.PageSize
+	commit := maxHdr.Commit
+	lockPgno := ltx.LockPgno(pageSize)
+	trackChecksum := !maxHdr.NoChecksum()
+
+	var chksum ltx.Checksum
+	if trackChecksum {
+		chksum = ltx.ChecksumFlag
+	}
+
+	buf := make([]byte, int(pageSize)*len(inputs))
+	for i := range inputs {
+		inputs[i].data = buf[i*int(pageSize) : (i+1)*int(pageSize)]
+	}
+
+	var zeroPage []byte
+	if commit >= lockPgno {
+		zeroPage = make([]byte, pageSize)
+	}
+
+	for expectedPgno := uint32(1); expectedPgno <= commit; expectedPgno++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		if expectedPgno == lockPgno {
+			if _, err := w.Write(zeroPage); err != nil {
+				return fmt.Errorf("write page %d: %w", expectedPgno, err)
+			}
+			continue
+		}
+
+		var pgno uint32
+		var winIdx int
+		for i := range inputs {
+			in := &inputs[i]
+			if in.eof {
+				continue
+			}
+			if in.hdr.IsZero() {
+				if err := in.dec.DecodePage(&in.hdr, in.data); err == io.EOF {
+					in.eof = true
+					continue
+				} else if err != nil {
+					return fmt.Errorf("read page %d: %w", i, err)
+				}
+				if in.hdr.Pgno == lockPgno {
+					return fmt.Errorf("cannot decode lock page: pgno=%d", in.hdr.Pgno)
+				}
+			}
+
+			if pgno == 0 || in.hdr.Pgno < pgno {
+				pgno = in.hdr.Pgno
+				winIdx = i
+			} else if in.hdr.Pgno == pgno {
+				winIdx = i
+			}
+		}
+
+		if pgno == 0 {
+			return fmt.Errorf("decode page %d: %w", expectedPgno, io.EOF)
+		} else if pgno != expectedPgno {
+			return fmt.Errorf("unexpected pgno while decoding page: read %d, expected %d", pgno, expectedPgno)
+		}
+
+		data := inputs[winIdx].data
+		for i := 0; i <= winIdx; i++ {
+			if inputs[i].hdr.Pgno == pgno {
+				inputs[i].hdr = ltx.PageHeader{}
+			}
+		}
+
+		if _, err := w.Write(data); err != nil {
+			return fmt.Errorf("write page %d: %w", pgno, err)
+		}
+		if trackChecksum {
+			chksum = ltx.ChecksumFlag | (chksum ^ ltx.ChecksumPage(pgno, data))
+		}
+	}
+
+	// Drain any remaining pages above commit (e.g. from earlier snapshots before
+	// truncation) so every input decoder reaches EOF and validates its index and
+	// file checksum on Close.
+	for i := range inputs {
+		in := &inputs[i]
+		for !in.eof {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if in.hdr.IsZero() {
+				if err := in.dec.DecodePage(&in.hdr, in.data); err == io.EOF {
+					in.eof = true
+					break
+				} else if err != nil {
+					return fmt.Errorf("read page %d: %w", i, err)
+				}
+			}
+			if in.hdr.Pgno == lockPgno {
+				return fmt.Errorf("cannot decode lock page: pgno=%d", in.hdr.Pgno)
+			}
+			if in.hdr.Pgno <= commit {
+				return fmt.Errorf("unexpected page %d after commit %d", in.hdr.Pgno, commit)
+			}
+			in.hdr = ltx.PageHeader{}
+		}
+	}
+
+	// Close all input decoders to validate page indices, trailers, file checksums,
+	// and snapshot post-apply checksums.
+	for i := range inputs {
+		if err := inputs[i].dec.Close(); err != nil {
+			return fmt.Errorf("close reader %d: %w", i, err)
+		}
+	}
+
+	// Validate final database post-apply checksum against the last input's trailer.
+	postApplyChecksum := inputs[len(inputs)-1].dec.Trailer().PostApplyChecksum
+	if trackChecksum {
+		if postApplyChecksum == 0 {
+			return fmt.Errorf("post-apply checksum required")
+		} else if postApplyChecksum&ltx.ChecksumFlag == 0 {
+			return fmt.Errorf("invalid post-apply checksum format")
+		} else if postApplyChecksum != chksum {
+			return fmt.Errorf("post-apply checksum in trailer (%s) does not match calculated checksum (%s)", postApplyChecksum, chksum)
+		}
+	} else if postApplyChecksum != 0 {
+		return fmt.Errorf("post-apply checksum not allowed")
+	}
+
 	return nil
 }
 
@@ -2372,15 +2690,15 @@ func (r *Replica) shouldUseV3Restore(ctx context.Context, client ReplicaClientV3
 		return false, fmt.Errorf("get v0.3.x time bounds: %w", err)
 	}
 
+	// If no v0.3.x backups exist, use LTX without scanning all LTX levels.
+	if v3UpdatedAt.IsZero() {
+		return false, nil
+	}
+
 	// Get LTX time bounds.
 	_, ltxUpdatedAt, err := r.TimeBounds(ctx)
 	if err != nil {
 		return false, fmt.Errorf("get LTX time bounds: %w", err)
-	}
-
-	// If no v0.3.x backups exist, use LTX.
-	if v3UpdatedAt.IsZero() {
-		return false, nil
 	}
 
 	// If no LTX backups exist, use v0.3.x.
