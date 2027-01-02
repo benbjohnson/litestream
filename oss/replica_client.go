@@ -410,7 +410,7 @@ func (c *ReplicaClient) uploadStreamedLTX(ctx context.Context, key string, r io.
 	timestamp := time.UnixMilli(hdr.Timestamp).UTC()
 
 	if remaining := partSize - int64(buf.Len()); remaining > 0 {
-		if _, err := io.CopyN(&buf, r, remaining); err != nil && !errors.Is(err, io.EOF) {
+		if _, err := buf.ReadFrom(io.LimitReader(r, remaining)); err != nil {
 			return 0, time.Time{}, nil, fmt.Errorf("oss: buffer ltx stream %s: %w", key, err)
 		}
 	}

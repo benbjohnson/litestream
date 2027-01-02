@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss"
@@ -694,6 +695,13 @@ type recordingOSSServer struct {
 	ignoreStartAfter bool
 }
 
+func checkOSSClose(t *testing.T, c io.Closer) {
+	t.Helper()
+	if err := c.Close(); err != nil {
+		t.Errorf("close %T: %v", c, err)
+	}
+}
+
 func newRecordingOSSServer(tb testing.TB) *recordingOSSServer {
 	tb.Helper()
 	s := &recordingOSSServer{
@@ -773,8 +781,6 @@ func crc64String(data []byte) string {
 }
 
 func (s *recordingOSSServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
-	defer r.Body.Close()
-
 	key := strings.TrimPrefix(r.URL.EscapedPath(), "/test-bucket/")
 	if unesc, err := url.PathUnescape(key); err == nil {
 		key = unesc
@@ -882,7 +888,7 @@ func (s *recordingOSSServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		s.mu.Unlock()
 		w.Header().Set("Content-Type", "application/xml")
-		fmt.Fprintf(w, `<InitiateMultipartUploadResult><Bucket>test-bucket</Bucket><Key>%s</Key><UploadId>%s</UploadId></InitiateMultipartUploadResult>`, key, uploadID)
+		_, _ = fmt.Fprintf(w, `<InitiateMultipartUploadResult><Bucket>test-bucket</Bucket><Key>%s</Key><UploadId>%s</UploadId></InitiateMultipartUploadResult>`, key, uploadID)
 
 	case r.Method == http.MethodPut && q.Get("uploadId") != "" && q.Get("partNumber") != "":
 		record("UploadPart")
@@ -937,7 +943,7 @@ func (s *recordingOSSServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 		w.Header().Set("Content-Type", "application/xml")
 		w.Header().Set("x-oss-hash-crc64ecma", crc64String(combined.Bytes()))
-		fmt.Fprintf(w, `<CompleteMultipartUploadResult><Bucket>test-bucket</Bucket><Key>%s</Key><ETag>"multipart-etag"</ETag></CompleteMultipartUploadResult>`, key)
+		_, _ = fmt.Fprintf(w, `<CompleteMultipartUploadResult><Bucket>test-bucket</Bucket><Key>%s</Key><ETag>"multipart-etag"</ETag></CompleteMultipartUploadResult>`, key)
 
 	case r.Method == http.MethodPut:
 		record("PutObject")
@@ -1061,7 +1067,7 @@ func TestReplicaClient_WriteLTXFile_SinglePutAndMultipart(t *testing.T) {
 		if err != nil {
 			t.Fatalf("OpenLTXFile() error = %v", err)
 		}
-		defer rc.Close()
+		defer checkOSSClose(t, rc)
 		gotData, err := io.ReadAll(rc)
 		if err != nil {
 			t.Fatalf("ReadAll() error = %v", err)
@@ -1074,7 +1080,7 @@ func TestReplicaClient_WriteLTXFile_SinglePutAndMultipart(t *testing.T) {
 		if err != nil {
 			t.Fatalf("LTXFiles(useMetadata=true) error = %v", err)
 		}
-		defer itr.Close()
+		defer checkOSSClose(t, itr)
 		if !itr.Next() {
 			t.Fatalf("expected file info for txid %d (err=%v)", txid, itr.Err())
 		}
@@ -1094,7 +1100,7 @@ func TestReplicaClient_WriteLTXFile_SinglePutAndMultipart(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer f.Close()
+		defer checkOSSClose(t, f)
 		if _, err := f.Write(smallLTX); err != nil {
 			t.Fatal(err)
 		}
@@ -1150,6 +1156,30 @@ func TestReplicaClient_WriteLTXFile_SinglePutAndMultipart(t *testing.T) {
 		}
 
 		verifyUploaded(t, c, 0, 1, smallLTX, wantTS)
+	})
+
+	t.Run("StreamErrorBeforeUpload", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			partSize int64
+			err      error
+		}{
+			{"WrappedEOF", oss.DefaultUploadPartSize, fmt.Errorf("read input page: %w", io.EOF)},
+			{"ErrorWithLastPartByte", int64(len(largeLTX) - 1), io.ErrUnexpectedEOF},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := newRecordingOSSServer(t)
+				c := srv.newClient("db")
+				c.PartSize = tc.partSize
+				r := iotest.DataErrReader(io.MultiReader(bytes.NewReader(largeLTX[:len(largeLTX)-1]), iotest.ErrReader(tc.err)))
+				if _, err := c.WriteLTXFile(t.Context(), 0, 2, 2, r); !errors.Is(err, tc.err) {
+					t.Fatalf("WriteLTXFile() error = %v, want %v", err, tc.err)
+				}
+				if got := srv.opCounts(); len(got) != 0 {
+					t.Fatalf("unexpected requests after stream error: %v", got)
+				}
+			})
+		}
 	})
 
 	t.Run("ExactThresholdUsesMultipart", func(t *testing.T) {
@@ -1294,7 +1324,7 @@ func TestReplicaClient_WriteLTXFile_SinglePutAndMultipart(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer f.Close()
+			defer checkOSSClose(t, f)
 			if _, err := f.Write(junkPrefix); err != nil {
 				t.Fatal(err)
 			}
@@ -1428,7 +1458,7 @@ func TestReplicaClient_LTXFiles_MaxKeysAndStartAfter(t *testing.T) {
 		if err != nil {
 			t.Fatalf("LTXFiles() error = %v", err)
 		}
-		defer itr.Close()
+		defer checkOSSClose(t, itr)
 
 		var count int
 		var lastTXID ltx.TXID
@@ -1473,7 +1503,7 @@ func TestReplicaClient_LTXFiles_MaxKeysAndStartAfter(t *testing.T) {
 		if err != nil {
 			t.Fatalf("LTXFiles() error = %v", err)
 		}
-		defer itr.Close()
+		defer checkOSSClose(t, itr)
 
 		var got []ltx.TXID
 		for itr.Next() {
@@ -1507,7 +1537,7 @@ func TestReplicaClient_LTXFiles_MaxKeysAndStartAfter(t *testing.T) {
 		if err != nil {
 			t.Fatalf("LTXFiles() error = %v", err)
 		}
-		defer itr.Close()
+		defer checkOSSClose(t, itr)
 
 		var count int
 		for itr.Next() {
@@ -1552,7 +1582,7 @@ func TestReplicaClient_LTXFiles_MaxKeysAndStartAfter(t *testing.T) {
 			if err != nil {
 				t.Fatalf("LTXFiles(seek=%d) error = %v", seek, err)
 			}
-			defer itr.Close()
+			defer checkOSSClose(t, itr)
 			var got []ltx.TXID
 			for itr.Next() {
 				got = append(got, itr.Item().MinTXID)
