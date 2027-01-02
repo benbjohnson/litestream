@@ -10,11 +10,13 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"strings"
 	"sync"
 	"time"
 
 	"cloud.google.com/go/storage"
 	"github.com/superfly/ltx"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/iterator"
 
 	"github.com/benbjohnson/litestream"
@@ -153,6 +155,9 @@ func (c *ReplicaClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, 
 	if seek != 0 {
 		query.StartOffset = query.Prefix + seek.String()
 	}
+	if err := query.SetAttrSelection([]string{"Name", "Size", "Created", "Metadata"}); err != nil {
+		return nil, fmt.Errorf("gs: select listing attributes: %w", err)
+	}
 
 	return newLTXFileIterator(c.bkt.Objects(ctx, query), c, level), nil
 }
@@ -176,12 +181,20 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 	}
 	timestamp := time.UnixMilli(hdr.Timestamp).UTC()
 
+	remaining, hasSize, err := remainingSize(rd)
+	if err != nil {
+		return nil, fmt.Errorf("gs: determine ltx size: %w", err)
+	}
+
 	// Combine buffered data with rest of reader
 	fullReader := io.MultiReader(&buf, rd)
 
 	writeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	w := c.bkt.Object(key).NewWriter(writeCtx)
+	if hasSize {
+		w.ChunkSize = writerChunkSize(int64(buf.Len()) + remaining)
+	}
 
 	// Store timestamp in GCS metadata for accurate timestamp retrieval
 	w.Metadata = map[string]string{
@@ -332,4 +345,53 @@ func (itr *ltxFileIterator) Item() *ltx.FileInfo {
 
 func isNotExists(err error) bool {
 	return errors.Is(err, storage.ErrObjectNotExist)
+}
+
+// remainingSize reports the unread byte length of r when known without
+// consuming data. Non-seekable readers (including piped *os.File) return
+// ok=false so callers keep the default chunk size.
+func remainingSize(r io.Reader) (size int64, ok bool, err error) {
+	switch r := r.(type) {
+	case *bytes.Buffer:
+		return int64(r.Len()), true, nil
+	case *bytes.Reader:
+		return int64(r.Len()), true, nil
+	case *strings.Reader:
+		return int64(r.Len()), true, nil
+	case io.Seeker:
+		cur, err := r.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return 0, false, nil
+		}
+		end, err := r.Seek(0, io.SeekEnd)
+		if err != nil {
+			return 0, false, nil
+		}
+		if _, err := r.Seek(cur, io.SeekStart); err != nil {
+			return 0, false, err
+		}
+		if end < cur {
+			return 0, false, nil
+		}
+		return end - cur, true, nil
+	default:
+		return 0, false, nil
+	}
+}
+
+// writerChunkSize returns the smallest 256 KiB multiple strictly greater than
+// size, capped at googleapi.DefaultUploadChunkSize (16 MiB). Keeping ChunkSize
+// strictly above the object length lets googleapi's MediaBuffer observe io.EOF
+// on the first read and send a single retryable request without allocating a
+// 16 MiB buffer for small LTX files.
+func writerChunkSize(size int64) int {
+	if size < 0 || size >= googleapi.DefaultUploadChunkSize {
+		return googleapi.DefaultUploadChunkSize
+	}
+	const align = int64(googleapi.MinUploadChunkSize)
+	chunk := ((size / align) + 1) * align
+	if chunk > googleapi.DefaultUploadChunkSize {
+		return googleapi.DefaultUploadChunkSize
+	}
+	return int(chunk)
 }
