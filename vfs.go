@@ -1670,8 +1670,20 @@ func (f *VFSFile) Open() error {
 		return err
 	}
 
-	pageSize, err := detectPageSizeFromInfos(f.ctx, f.client, infos)
+	if len(infos) == 0 {
+		err := fmt.Errorf("no ltx file available to determine page size")
+		f.logger.Error("cannot detect page size", "error", err)
+		return fmt.Errorf("detect page size: %w", err)
+	}
+
+	// Build the page index and reuse the fetched header for page-size detection.
+	index, commit, pageSize, err := f.buildIndexMap(f.ctx, infos)
 	if err != nil {
+		f.logger.Error("cannot build index", "error", err)
+		return fmt.Errorf("cannot build index: %w", err)
+	}
+	if !isSupportedPageSize(pageSize) {
+		err := fmt.Errorf("unsupported page size: %d", pageSize)
 		f.logger.Error("cannot detect page size", "error", err)
 		return fmt.Errorf("detect page size: %w", err)
 	}
@@ -1685,29 +1697,18 @@ func (f *VFSFile) Open() error {
 	}
 	f.cache = cache
 
-	// Determine the current position based off the latest LTX file.
-	var pos ltx.Pos
-	if len(infos) > 0 {
-		pos = ltx.Pos{TXID: infos[len(infos)-1].MaxTXID}
-	}
-	f.pos = pos
+	f.applyIndex(infos, index, commit, nil)
 
 	// Initialize write support TXID tracking
 	if f.writeEnabled {
-		f.expectedTXID = pos.TXID
-		f.pendingTXID = pos.TXID + 1
+		f.expectedTXID = f.pos.TXID
+		f.pendingTXID = f.pos.TXID + 1
 		f.logger.Debug("write support enabled", "expectedTXID", f.expectedTXID, "pendingTXID", f.pendingTXID)
 
 		// Initialize write buffer file for durability (discards any existing buffer)
 		if err := f.initWriteBuffer(); err != nil {
 			return fmt.Errorf("initialize write buffer: %w", err)
 		}
-	}
-
-	// Build the page index so we can lookup individual pages.
-	if err := f.buildIndex(f.ctx, infos); err != nil {
-		f.logger.Error("cannot build index", "error", err)
-		return fmt.Errorf("cannot build index: %w", err)
 	}
 
 	// Start background hydration if enabled
@@ -1821,11 +1822,17 @@ func (f *VFSFile) ResetTime(ctx context.Context) error {
 
 // rebuildIndex constructs a fresh page index and swaps it into the VFSFile.
 func (f *VFSFile) rebuildIndex(ctx context.Context, infos []*ltx.FileInfo, target *time.Time) error {
-	index, commit, err := f.buildIndexMap(ctx, infos)
+	index, commit, _, err := f.buildIndexMap(ctx, infos)
 	if err != nil {
 		return err
 	}
 
+	f.applyIndex(infos, index, commit, target)
+	return nil
+}
+
+// applyIndex installs a freshly built page index and updates position state.
+func (f *VFSFile) applyIndex(infos []*ltx.FileInfo, index map[uint32]ltx.PageIndexElem, commit uint32, target *time.Time) {
 	var pos ltx.Pos
 	if len(infos) > 0 {
 		pos = ltx.Pos{TXID: infos[len(infos)-1].MaxTXID}
@@ -1878,8 +1885,6 @@ func (f *VFSFile) rebuildIndex(ctx context.Context, infos []*ltx.FileInfo, targe
 	if disabledForTimeTravel {
 		f.logger.Debug("hydration disabled for time travel", "target", *target)
 	}
-
-	return nil
 }
 
 func maxLevelTXID(infos []*ltx.FileInfo, level int) ltx.TXID {
@@ -1909,22 +1914,17 @@ func mergePageIndexes(dst, baseline, src, applied map[uint32]ltx.PageIndexElem) 
 }
 
 // buildIndexMap constructs a lookup of pgno to LTX file offsets and returns
-// the committed page count of the final LTX file.
-func (f *VFSFile) buildIndexMap(ctx context.Context, infos []*ltx.FileInfo) (map[uint32]ltx.PageIndexElem, uint32, error) {
+// the committed page count and page size of the final LTX file.
+func (f *VFSFile) buildIndexMap(ctx context.Context, infos []*ltx.FileInfo) (map[uint32]ltx.PageIndexElem, uint32, uint32, error) {
 	index := make(map[uint32]ltx.PageIndexElem)
-	var commit uint32
+	var commit, pageSize uint32
 	for _, info := range infos {
 		f.logger.Debug("opening page index", "ltx_level", info.Level, "min", info.MinTXID, "max", info.MaxTXID)
 
-		// Read page index.
-		idx, err := FetchPageIndex(ctx, f.client, info)
+		// Read page index and header together (reusing the same fetch for small objects).
+		idx, hdr, err := fetchPageIndexAndHeader(ctx, f.client, info)
 		if err != nil {
-			return nil, 0, fmt.Errorf("fetch page index: %w", err)
-		}
-
-		hdr, err := FetchLTXHeader(ctx, f.client, info)
-		if err != nil {
-			return nil, 0, fmt.Errorf("fetch header: %w", err)
+			return nil, 0, 0, err
 		}
 
 		if hdr.Commit < commit {
@@ -1937,9 +1937,10 @@ func (f *VFSFile) buildIndexMap(ctx context.Context, infos []*ltx.FileInfo) (map
 		}
 		mergePageIndexes(index, nil, idx, nil)
 		commit = hdr.Commit
+		pageSize = hdr.PageSize
 	}
 
-	return index, commit, nil
+	return index, commit, pageSize, nil
 }
 
 // buildIndex constructs a lookup of pgno to LTX file offsets (legacy wrapper).
@@ -3386,13 +3387,9 @@ func (f *VFSFile) pollReplicaClient(ctx context.Context) error {
 			return fmt.Errorf("snapshot baseline: %w", snapshotErr)
 		}
 		if snapshot.MaxTXID > coveredTXID {
-			idx, snapshotErr := FetchPageIndex(ctx, f.client, &snapshot)
+			idx, hdr, snapshotErr := fetchPageIndexAndHeader(ctx, f.client, &snapshot)
 			if snapshotErr != nil {
-				return fmt.Errorf("snapshot page index: %w", snapshotErr)
-			}
-			hdr, snapshotErr := FetchLTXHeader(ctx, f.client, &snapshot)
-			if snapshotErr != nil {
-				return fmt.Errorf("snapshot header: %w", snapshotErr)
+				return fmt.Errorf("snapshot page index and header: %w", snapshotErr)
 			}
 			if hdr.Commit == 0 {
 				return fmt.Errorf("unsupported zero-page ltx deletion: level=%d txid=%s-%s", snapshot.Level, snapshot.MinTXID, snapshot.MaxTXID)
@@ -3766,13 +3763,9 @@ func (f *VFSFile) pollLevel(ctx context.Context, level int, prevMaxTXID ltx.TXID
 
 			f.logger.Debug("new ltx file", "ltx_level", info.Level, "min", info.MinTXID, "max", info.MaxTXID)
 
-			idx, err := FetchPageIndex(ctx, f.client, info)
+			idx, hdr, err := fetchPageIndexAndHeader(ctx, f.client, info)
 			if err != nil {
-				return nil, applied, fmt.Errorf("fetch page index: %w", err)
-			}
-			hdr, err := FetchLTXHeader(ctx, f.client, info)
-			if err != nil {
-				return nil, applied, fmt.Errorf("fetch header: %w", err)
+				return nil, applied, err
 			}
 			if hdr.Commit == 0 {
 				return nil, applied, fmt.Errorf("unsupported zero-page ltx deletion: level=%d txid=%s-%s", info.Level, info.MinTXID, info.MaxTXID)
@@ -3883,38 +3876,6 @@ func (f *VFSFile) pageSizeBytes() (uint32, error) {
 		return 0, &DBNotReadyError{Reason: "page size not initialized"}
 	}
 	return pageSize, nil
-}
-
-func detectPageSizeFromInfos(ctx context.Context, client ReplicaClient, infos []*ltx.FileInfo) (uint32, error) {
-	var lastErr error
-	for _, info := range slices.Backward(infos) {
-		pageSize, err := readPageSizeFromInfo(ctx, client, info)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if !isSupportedPageSize(pageSize) {
-			return 0, fmt.Errorf("unsupported page size: %d", pageSize)
-		}
-		return pageSize, nil
-	}
-	if lastErr != nil {
-		return 0, fmt.Errorf("read ltx header: %w", lastErr)
-	}
-	return 0, fmt.Errorf("no ltx file available to determine page size")
-}
-
-func readPageSizeFromInfo(ctx context.Context, client ReplicaClient, info *ltx.FileInfo) (uint32, error) {
-	rc, err := client.OpenLTXFile(ctx, info.Level, info.MinTXID, info.MaxTXID, 0, ltx.HeaderSize)
-	if err != nil {
-		return 0, fmt.Errorf("open ltx file: %w", err)
-	}
-	defer rc.Close()
-	dec := ltx.NewDecoder(rc)
-	if err := dec.DecodeHeader(); err != nil {
-		return 0, fmt.Errorf("decode ltx header: %w", err)
-	}
-	return dec.Header().PageSize, nil
 }
 
 func isSupportedPageSize(pageSize uint32) bool {

@@ -5468,7 +5468,7 @@ func TestVFSFile_SetTargetTimeDisablesConcurrentHydrationCompletion(t *testing.T
 
 	var triggered atomic.Bool
 	client.onOpen = func(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, bool, error) {
-		if minTXID == 1 && maxTXID == 1 && (offset != 0 || size != 0) && triggered.CompareAndSwap(false, true) {
+		if minTXID == 1 && maxTXID == 1 && triggered.CompareAndSwap(false, true) {
 			f.wg.Add(1)
 			f.runHydration([]*ltx.FileInfo{fx1.info, fx2.info})
 		}
@@ -6467,4 +6467,305 @@ func TestVFSFile_WriteAt_FullPageSkipsReadAndPartialPropagatesErrors(t *testing.
 			t.Fatalf("beta id=25 mismatch: got len=%d prefix=%q", len(body), body[:16])
 		}
 	})
+}
+
+func TestVFSFile_Open_DeduplicatesSmallFileHeaders(t *testing.T) {
+	t.Run("single small file", func(t *testing.T) {
+		client := newMockReplicaClient()
+		fx := buildLTXFixture(t, 1, 'a')
+		if fx.info.Size > DefaultEstimatedPageIndexSize {
+			t.Fatalf("expected small fixture <= %d bytes, got %d", DefaultEstimatedPageIndexSize, fx.info.Size)
+		}
+		client.addFixture(t, fx)
+
+		f := NewVFSFile(client, "test.db", slog.New(slog.DiscardHandler))
+		f.PollInterval = time.Hour
+		if err := f.Open(); err != nil {
+			t.Fatalf("open vfs file: %v", err)
+		}
+		defer f.Close()
+
+		if got := client.openCount.Load(); got != 1 {
+			t.Fatalf("OpenLTXFile calls = %d, want 1", got)
+		}
+		if f.pageSize != 4096 {
+			t.Fatalf("pageSize = %d, want 4096", f.pageSize)
+		}
+	})
+
+	t.Run("40 small files", func(t *testing.T) {
+		const numFiles = 40
+		client := newMockReplicaClient()
+		for i := 1; i <= numFiles; i++ {
+			fx := buildLTXFixture(t, ltx.TXID(i), byte('a'+(i%26)))
+			if fx.info.Size > DefaultEstimatedPageIndexSize {
+				t.Fatalf("fixture %d size = %d, want <= %d", i, fx.info.Size, DefaultEstimatedPageIndexSize)
+			}
+			client.addFixture(t, fx)
+		}
+
+		f := NewVFSFile(client, "test.db", slog.New(slog.DiscardHandler))
+		f.PollInterval = time.Hour
+		if err := f.Open(); err != nil {
+			t.Fatalf("open vfs file: %v", err)
+		}
+		defer f.Close()
+
+		if got := client.openCount.Load(); got != numFiles {
+			t.Fatalf("OpenLTXFile calls = %d, want %d", got, numFiles)
+		}
+		if f.pageSize != 4096 {
+			t.Fatalf("pageSize = %d, want 4096", f.pageSize)
+		}
+		if f.pos.TXID != numFiles {
+			t.Fatalf("pos.TXID = %s, want %d", f.pos.TXID, numFiles)
+		}
+	})
+}
+
+func TestVFSFile_Poll_DeduplicatesSmallFileHeaders(t *testing.T) {
+	client := newMockReplicaClient()
+	client.addFixture(t, buildLTXFixture(t, 1, 'a'))
+
+	f := NewVFSFile(client, "test.db", slog.New(slog.DiscardHandler))
+	f.PollInterval = time.Hour
+	if err := f.Open(); err != nil {
+		t.Fatalf("open vfs file: %v", err)
+	}
+	defer f.Close()
+
+	const newFiles = 5
+	for i := 2; i <= 1+newFiles; i++ {
+		client.addFixture(t, buildLTXFixture(t, ltx.TXID(i), byte('a'+(i%26))))
+	}
+	client.openCount.Store(0)
+
+	if err := f.pollReplicaClient(t.Context()); err != nil {
+		t.Fatalf("poll replica: %v", err)
+	}
+	if got := client.openCount.Load(); got != newFiles {
+		t.Fatalf("OpenLTXFile calls during poll = %d, want %d", got, newFiles)
+	}
+	if f.Pos().TXID != 1+newFiles {
+		t.Fatalf("pos.TXID = %s, want %d", f.Pos().TXID, 1+newFiles)
+	}
+}
+
+func TestVFSFile_Open_LargeFileFetchesHeaderSeparately(t *testing.T) {
+	pgnos := make([]uint32, 12)
+	for i := range pgnos {
+		pgnos[i] = uint32(i + 1)
+	}
+	data, info := encodeTestLTXFile(t, 0, 1, 1, 4096, pgnos, true)
+	if info.Size <= DefaultEstimatedPageIndexSize {
+		t.Fatalf("expected large fixture > %d bytes, got %d", DefaultEstimatedPageIndexSize, info.Size)
+	}
+
+	client := newMockReplicaClient()
+	client.addFixture(t, &ltxFixture{info: info, data: data})
+
+	f := NewVFSFile(client, "test.db", slog.New(slog.DiscardHandler))
+	f.PollInterval = time.Hour
+	if err := f.Open(); err != nil {
+		t.Fatalf("open vfs file: %v", err)
+	}
+	defer f.Close()
+
+	// Large file needs 2 opens (tail page index + separate header), not 3 (no extra page-size read).
+	if got := client.openCount.Load(); got != 2 {
+		t.Fatalf("OpenLTXFile calls = %d, want 2", got)
+	}
+	if f.pageSize != 4096 {
+		t.Fatalf("pageSize = %d, want 4096", f.pageSize)
+	}
+	if f.commit != 12 {
+		t.Fatalf("commit = %d, want 12", f.commit)
+	}
+}
+
+func TestVFSFile_Poll_SnapshotShrinkAndGap(t *testing.T) {
+	t.Run("snapshot replacement deduplicates small snapshot header", func(t *testing.T) {
+		client := newMockReplicaClient()
+		client.addFixture(t, buildLTXFixtureWithPages(t, 1, 4096, []uint32{1, 2, 3}, 'a'))
+
+		f := NewVFSFile(client, "test.db", slog.New(slog.DiscardHandler))
+		f.PollInterval = time.Hour
+		if err := f.Open(); err != nil {
+			t.Fatalf("open vfs file: %v", err)
+		}
+		defer f.Close()
+
+		// Add a newer small snapshot at SnapshotLevel (TXID 1..5, shrunk to 2 pages).
+		snap := buildLTXFixtureWithCommitAndPages(t, SnapshotLevel, 1, 5, 4096, 2, []uint32{1, 2}, 's')
+		if snap.info.Size > DefaultEstimatedPageIndexSize {
+			t.Fatalf("expected small snapshot <= %d, got %d", DefaultEstimatedPageIndexSize, snap.info.Size)
+		}
+		client.addFixture(t, snap)
+		client.openCount.Store(0)
+
+		// Force the idle snapshot check to run on this poll.
+		f.mu.Lock()
+		f.nextIdleSnapshotCheck = time.Time{}
+		f.mu.Unlock()
+
+		if err := f.pollReplicaClient(t.Context()); err != nil {
+			t.Fatalf("poll replica: %v", err)
+		}
+		if got := client.openCount.Load(); got != 1 {
+			t.Fatalf("OpenLTXFile calls for small snapshot = %d, want 1", got)
+		}
+
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.pos.TXID != 5 {
+			t.Fatalf("pos.TXID = %s, want 5", f.pos.TXID)
+		}
+		if f.commit != 2 {
+			t.Fatalf("commit = %d, want 2", f.commit)
+		}
+		if _, exists := f.index[3]; exists {
+			t.Fatalf("expected page 3 to be removed after snapshot replacement")
+		}
+	})
+
+	t.Run("shrink ordering during open and poll", func(t *testing.T) {
+		client := newMockReplicaClient()
+		client.addFixture(t, buildLTXFixtureWithCommitAndPages(t, 0, 1, 1, 4096, 3, []uint32{1, 2, 3}, 'a'))
+		client.addFixture(t, buildLTXFixtureWithCommitAndPages(t, 0, 2, 2, 4096, 2, []uint32{1}, 'b'))
+
+		f := NewVFSFile(client, "test.db", slog.New(slog.DiscardHandler))
+		f.PollInterval = time.Hour
+		if err := f.Open(); err != nil {
+			t.Fatalf("open vfs file: %v", err)
+		}
+		defer f.Close()
+
+		if got := client.openCount.Load(); got != 2 {
+			t.Fatalf("OpenLTXFile calls during open = %d, want 2", got)
+		}
+		f.mu.Lock()
+		if f.commit != 2 {
+			f.mu.Unlock()
+			t.Fatalf("commit after open = %d, want 2", f.commit)
+		}
+		if _, exists := f.index[3]; exists {
+			f.mu.Unlock()
+			t.Fatalf("expected page 3 pruned during open shrink")
+		}
+		f.mu.Unlock()
+
+		// Shrink further via poll to 1 page.
+		client.addFixture(t, buildLTXFixtureWithCommitAndPages(t, 0, 3, 3, 4096, 1, []uint32{1}, 'c'))
+		client.openCount.Store(0)
+		if err := f.pollReplicaClient(t.Context()); err != nil {
+			t.Fatalf("poll replica: %v", err)
+		}
+		if got := client.openCount.Load(); got != 1 {
+			t.Fatalf("OpenLTXFile calls during shrink poll = %d, want 1", got)
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.commit != 1 {
+			t.Fatalf("commit after poll shrink = %d, want 1", f.commit)
+		}
+		if _, exists := f.index[2]; exists {
+			t.Fatalf("expected page 2 pruned during poll shrink")
+		}
+	})
+
+	t.Run("poll gap stops without fetching post-gap file", func(t *testing.T) {
+		client := newMockReplicaClient()
+		client.addFixture(t, buildLTXFixture(t, 1, 'a'))
+		// Gap at TXID 2 on L0; next file starts at TXID 3.
+		client.addFixture(t, buildLTXFixture(t, 3, 'c'))
+		// Also add an L1 file starting at TXID 3 (gap at TXID 2).
+		l1Gap := buildLTXFixture(t, 3, 'd')
+		l1Gap.info.Level = 1
+		client.addFixture(t, l1Gap)
+
+		f := NewVFSFile(client, "test.db", slog.New(slog.DiscardHandler))
+		f.PollInterval = time.Hour
+		client.openCount.Store(0)
+
+		// L0 defers gaps to higher levels without fetching the post-gap file.
+		res, err := f.pollLevel(t.Context(), 0, 1, 1, true, 0)
+		if err != nil {
+			t.Fatalf("L0 pollLevel unexpected error: %v", err)
+		}
+		if res.maxTXID != 1 {
+			t.Fatalf("L0 res.maxTXID = %s, want 1", res.maxTXID)
+		}
+		if got := client.openCount.Load(); got != 0 {
+			t.Fatalf("OpenLTXFile calls on L0 gap = %d, want 0", got)
+		}
+
+		// L1 surfaces *pollGapError without fetching the post-gap file.
+		_, err = f.pollLevel(t.Context(), 1, 1, 1, true, 1)
+		gapErr, ok := errors.AsType[*pollGapError](err)
+		if !ok {
+			t.Fatalf("expected *pollGapError on L1 gap, got %v", err)
+		}
+		if gapErr.next.MinTXID != 3 {
+			t.Fatalf("gap next.MinTXID = %s, want 3", gapErr.next.MinTXID)
+		}
+		if got := client.openCount.Load(); got != 0 {
+			t.Fatalf("OpenLTXFile calls on L1 gap = %d, want 0", got)
+		}
+	})
+}
+
+func BenchmarkVFSFile_Open_SmallFiles(b *testing.B) {
+	const numFiles = 40
+	client := newMockReplicaClient()
+	for i := 1; i <= numFiles; i++ {
+		client.addFixture(b, buildLTXFixture(b, ltx.TXID(i), byte('a'+(i%26))))
+	}
+	logger := slog.New(slog.DiscardHandler)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	client.openCount.Store(0)
+
+	for range b.N {
+		f := NewVFSFile(client, "test.db", logger)
+		f.PollInterval = time.Hour
+		if err := f.Open(); err != nil {
+			b.Fatalf("open vfs file: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			b.Fatalf("close vfs file: %v", err)
+		}
+	}
+
+	b.StopTimer()
+	b.ReportMetric(float64(client.openCount.Load())/float64(b.N), "opens/op")
+}
+
+func BenchmarkVFSFile_Poll_SmallFiles(b *testing.B) {
+	const newFiles = 10
+	client := newMockReplicaClient()
+	for i := 1; i <= 1+newFiles; i++ {
+		client.addFixture(b, buildLTXFixture(b, ltx.TXID(i), byte('a'+(i%26))))
+	}
+	logger := slog.New(slog.DiscardHandler)
+	f := NewVFSFile(client, "test.db", logger)
+	f.PollInterval = time.Hour
+	ctx := b.Context()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	client.openCount.Store(0)
+
+	for range b.N {
+		res, err := f.pollLevel(ctx, 0, 1, 1, true, 0)
+		if err != nil {
+			b.Fatalf("pollLevel: %v", err)
+		}
+		if res.maxTXID != 1+newFiles {
+			b.Fatalf("maxTXID = %s, want %d", res.maxTXID, 1+newFiles)
+		}
+	}
+
+	b.StopTimer()
+	b.ReportMetric(float64(client.openCount.Load())/float64(b.N), "opens/op")
 }

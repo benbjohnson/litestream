@@ -88,13 +88,42 @@ func FindLTXFiles(ctx context.Context, client ReplicaClient, level int, useMetad
 const DefaultEstimatedPageIndexSize = 32 * 1024 // 32KB
 
 func FetchPageIndex(ctx context.Context, client ReplicaClient, info *ltx.FileInfo) (map[uint32]ltx.PageIndexElem, error) {
-	rc, err := fetchPageIndexData(ctx, client, info)
+	rc, _, _, err := fetchPageIndexData(ctx, client, info, false)
 	if err != nil {
 		return nil, err
 	}
 	defer rc.Close()
 
 	return ltx.DecodePageIndex(bufio.NewReader(rc), info.Level, info.MinTXID, info.MaxTXID)
+}
+
+// fetchPageIndexAndHeader reads the page index and LTX header for info.
+// When the initial tail fetch covers the entire object from offset 0, the header is decoded
+// directly from those bytes without issuing a second OpenLTXFile call. Larger files, short
+// reads, and large-index fallbacks fetch the header separately.
+func fetchPageIndexAndHeader(ctx context.Context, client ReplicaClient, info *ltx.FileInfo) (map[uint32]ltx.PageIndexElem, ltx.Header, error) {
+	rc, hdr, hasHeader, err := fetchPageIndexData(ctx, client, info, true)
+	if err != nil {
+		return nil, ltx.Header{}, fmt.Errorf("fetch page index: %w", err)
+	}
+	defer rc.Close()
+
+	idx, err := ltx.DecodePageIndex(bufio.NewReader(rc), info.Level, info.MinTXID, info.MaxTXID)
+	if err != nil {
+		return nil, ltx.Header{}, fmt.Errorf("fetch page index: %w", err)
+	}
+
+	if !hasHeader {
+		hdr, err = FetchLTXHeader(ctx, client, info)
+		if err != nil {
+			return nil, ltx.Header{}, fmt.Errorf("fetch header: %w", err)
+		}
+	}
+	if err := hdr.Validate(); err != nil {
+		return nil, ltx.Header{}, fmt.Errorf("validate header: %w", err)
+	}
+
+	return idx, hdr, nil
 }
 
 // FetchLTXHeader reads & returns the LTX header for the given file info.
@@ -113,49 +142,62 @@ func FetchLTXHeader(ctx context.Context, client ReplicaClient, info *ltx.FileInf
 
 // fetchPageIndexData fetches a chunk of the end of the file to get the page index.
 // If the fetch was smaller than the actual page index, another call is made to fetch the rest.
-func fetchPageIndexData(ctx context.Context, client ReplicaClient, info *ltx.FileInfo) (io.ReadCloser, error) {
+// When wantHeader is true and the initial fetch covers the entire object from offset 0, it also
+// decodes and returns the LTX header from those bytes with hasHeader=true.
+func fetchPageIndexData(ctx context.Context, client ReplicaClient, info *ltx.FileInfo, wantHeader bool) (io.ReadCloser, ltx.Header, bool, error) {
 	// Fetch the end of the file to get the page index.
 	offset := max(info.Size-DefaultEstimatedPageIndexSize, 0)
 
 	f, err := client.OpenLTXFile(ctx, info.Level, info.MinTXID, info.MaxTXID, offset, 0)
 	if err != nil {
-		return nil, fmt.Errorf("open ltx file: %w", err)
+		return nil, ltx.Header{}, false, fmt.Errorf("open ltx file: %w", err)
 	}
 	defer f.Close()
 
 	// If we have read the full size of the page index, return the page index block as a reader.
 	b, err := io.ReadAll(f)
 	if err != nil {
-		return nil, fmt.Errorf("read ltx page index: %w", err)
+		return nil, ltx.Header{}, false, fmt.Errorf("read ltx page index: %w", err)
 	}
 	// The replica may return fewer bytes than a page index footer occupies, for
 	// example if the file is truncated or otherwise corrupt. Slicing the footer
 	// off the end unchecked would index past the start of the buffer and panic.
 	if len(b) < ltx.TrailerSize+8 {
-		return nil, fmt.Errorf("ltx file too short to contain a page index: %d bytes", len(b))
+		return nil, ltx.Header{}, false, fmt.Errorf("ltx file too short to contain a page index: %d bytes", len(b))
 	}
 	if info.Size < ltx.TrailerSize+8 {
-		return nil, fmt.Errorf("ltx file too short to contain a page index: %d bytes", info.Size)
+		return nil, ltx.Header{}, false, fmt.Errorf("ltx file too short to contain a page index: %d bytes", info.Size)
 	}
 
 	size := binary.BigEndian.Uint64(b[len(b)-ltx.TrailerSize-8:])
 	maxIndexSize := info.Size - ltx.TrailerSize - 8
 	if size > uint64(maxIndexSize) { //nolint:gosec // maxIndexSize >= 0 checked above
-		return nil, fmt.Errorf("invalid ltx page index size: %d exceeds available %d bytes", size, maxIndexSize)
+		return nil, ltx.Header{}, false, fmt.Errorf("invalid ltx page index size: %d exceeds available %d bytes", size, maxIndexSize)
 	}
 	indexSize := int64(size) //nolint:gosec // bounded by maxIndexSize <= math.MaxInt64
 	if avail := int64(len(b) - ltx.TrailerSize - 8); indexSize <= avail {
 		off := int(avail - indexSize)
-		return io.NopCloser(bytes.NewReader(b[off:])), nil
+		var hdr ltx.Header
+		var hasHeader bool
+		if wantHeader && offset == 0 && int64(len(b)) == info.Size {
+			if len(b) < ltx.HeaderSize {
+				return nil, ltx.Header{}, false, fmt.Errorf("ltx file too short to contain a header: %d bytes", len(b))
+			}
+			if err := hdr.UnmarshalBinary(b[:ltx.HeaderSize]); err != nil {
+				return nil, ltx.Header{}, false, fmt.Errorf("unmarshal header: %w", err)
+			}
+			hasHeader = true
+		}
+		return io.NopCloser(bytes.NewReader(b[off:])), hdr, hasHeader, nil
 	}
 
 	// Otherwise read the file from the start of the page index.
 	pageIndexOffset := maxIndexSize - indexSize
 	f, err = client.OpenLTXFile(ctx, info.Level, info.MinTXID, info.MaxTXID, pageIndexOffset, 0)
 	if err != nil {
-		return nil, fmt.Errorf("open ltx file: %w", err)
+		return nil, ltx.Header{}, false, fmt.Errorf("open ltx file: %w", err)
 	}
-	return f, nil
+	return f, ltx.Header{}, false, nil
 }
 
 // FetchPage fetches and decodes a single page frame from an LTX file.
