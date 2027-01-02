@@ -332,10 +332,28 @@ func (r *WALReader) FrameSaltsUntil(ctx context.Context, until [2]uint32) (map[[
 func WALChecksum(bo binary.ByteOrder, s0, s1 uint32, b []byte) (uint32, uint32) {
 	assert(len(b)%8 == 0, "misaligned checksum byte slice")
 
-	// Iterate over 8-byte units and compute checksum.
-	for i := 0; i < len(b); i += 8 {
-		s0 += bo.Uint32(b[i:]) + s1
-		s1 += bo.Uint32(b[i+4:]) + s0
+	// Iterate over 8-byte units and compute checksum. Branch once on the two
+	// standard byte orders so Uint32 calls inline instead of dispatching through
+	// the binary.ByteOrder interface on every 4 bytes.
+	switch bo {
+	case binary.LittleEndian:
+		for len(b) >= 8 {
+			s0 += binary.LittleEndian.Uint32(b) + s1
+			s1 += binary.LittleEndian.Uint32(b[4:]) + s0
+			b = b[8:]
+		}
+	case binary.BigEndian:
+		for len(b) >= 8 {
+			s0 += binary.BigEndian.Uint32(b) + s1
+			s1 += binary.BigEndian.Uint32(b[4:]) + s0
+			b = b[8:]
+		}
+	default:
+		for len(b) >= 8 {
+			s0 += bo.Uint32(b) + s1
+			s1 += bo.Uint32(b[4:]) + s0
+			b = b[8:]
+		}
 	}
 	return s0, s1
 }
