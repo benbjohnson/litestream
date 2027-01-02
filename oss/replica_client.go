@@ -213,8 +213,9 @@ func (c *ReplicaClient) initWithPrefix(ctx context.Context) (string, error) {
 
 func (c *ReplicaClient) listKeys(ctx context.Context, prefix string, maxKeys int32, fn func(key string) bool) error {
 	req := &oss.ListObjectsV2Request{
-		Bucket: new(c.Bucket),
-		Prefix: new(prefix),
+		Bucket:  new(c.Bucket),
+		Prefix:  new(prefix),
+		MaxKeys: MaxKeys,
 	}
 	if maxKeys > 0 {
 		req.MaxKeys = maxKeys
@@ -291,63 +292,146 @@ func (c *ReplicaClient) OpenLTXFile(ctx context.Context, level int, minTXID, max
 
 // WriteLTXFile writes an LTX file to the replica.
 // Extracts timestamp from LTX header and stores it in OSS metadata to preserve original creation time.
-// Uses multipart upload for large files via the uploader.
+// Uses single PutObject for files smaller than the part size and multipart upload for larger files.
 func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
 	pathPrefix, err := c.initWithPrefix(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	// Use TeeReader to peek at LTX header while preserving data for upload
-	var buf bytes.Buffer
-	teeReader := io.TeeReader(r, &buf)
-
-	// Extract timestamp from LTX header
-	hdr, _, err := ltx.PeekHeader(teeReader)
-	if err != nil {
-		return nil, fmt.Errorf("extract timestamp from LTX header: %w", err)
-	}
-	timestamp := time.UnixMilli(hdr.Timestamp).UTC()
-
-	// Combine buffered data with rest of reader
-	rc := internal.NewReadCounter(io.MultiReader(&buf, r))
-
 	filename := ltx.FormatFilename(minTXID, maxTXID)
 	key := internal.LTXObjectKey(pathPrefix, level, filename)
 
-	// Store timestamp in OSS metadata for accurate timestamp retrieval
-	metadata := map[string]string{
-		MetadataKeyTimestamp: timestamp.Format(time.RFC3339Nano),
+	partSize := c.PartSize
+	if partSize <= 0 {
+		partSize = oss.DefaultUploadPartSize
 	}
 
-	// Use uploader for automatic multipart handling (files >5GB)
-	result, err := c.uploader.UploadFrom(ctx, &oss.PutObjectRequest{
-		Bucket:   new(c.Bucket),
-		Key:      new(key),
-		Metadata: metadata,
-	}, rc)
+	size, timestamp, etag, err := c.uploadLTX(ctx, key, r, partSize)
 	if err != nil {
-		return nil, fmt.Errorf("oss: upload to %s: %w", key, err)
-	}
-
-	// Build file info from the uploaded file
-	info := &ltx.FileInfo{
-		Level:     level,
-		MinTXID:   minTXID,
-		MaxTXID:   maxTXID,
-		Size:      rc.N(),
-		CreatedAt: timestamp,
+		return nil, err
 	}
 
 	internal.OperationTotalCounterVec.WithLabelValues(ReplicaClientType, "PUT").Inc()
-	internal.OperationBytesCounterVec.WithLabelValues(ReplicaClientType, "PUT").Add(float64(rc.N()))
+	internal.OperationBytesCounterVec.WithLabelValues(ReplicaClientType, "PUT").Add(float64(size))
 
 	// ETag indicates successful upload
-	if result.ETag == nil || *result.ETag == "" {
+	if etag == nil || *etag == "" {
 		return nil, fmt.Errorf("oss: upload failed: no ETag returned")
 	}
 
-	return info, nil
+	return &ltx.FileInfo{
+		Level:     level,
+		MinTXID:   minTXID,
+		MaxTXID:   maxTXID,
+		Size:      size,
+		CreatedAt: timestamp,
+	}, nil
+}
+
+// uploadLTX uploads LTX data from r to key, choosing between a single
+// PutObject and the multipart uploader based on the object size.
+func (c *ReplicaClient) uploadLTX(ctx context.Context, key string, r io.Reader, partSize int64) (int64, time.Time, *string, error) {
+	if rs, ok := r.(io.ReadSeeker); ok {
+		if start, err := rs.Seek(0, io.SeekCurrent); err == nil {
+			return c.uploadSizedLTX(ctx, key, rs, start, partSize)
+		}
+		// Reader does not support seeking (e.g. piped file descriptor);
+		// nothing has been consumed, so treat it as an unsized stream.
+	}
+	return c.uploadStreamedLTX(ctx, key, r, partSize)
+}
+
+func (c *ReplicaClient) putObjectRequest(key string, timestamp time.Time) *oss.PutObjectRequest {
+	return &oss.PutObjectRequest{
+		Bucket: new(c.Bucket),
+		Key:    new(key),
+		Metadata: map[string]string{
+			MetadataKeyTimestamp: timestamp.Format(time.RFC3339Nano),
+		},
+	}
+}
+
+// uploadSizedLTX uploads from a seekable reader whose size is known.
+func (c *ReplicaClient) uploadSizedLTX(ctx context.Context, key string, rs io.ReadSeeker, start, partSize int64) (int64, time.Time, *string, error) {
+	end, err := rs.Seek(0, io.SeekEnd)
+	if err != nil {
+		return 0, time.Time{}, nil, fmt.Errorf("oss: size ltx file %s: %w", key, err)
+	}
+	size := end - start
+	if _, err := rs.Seek(start, io.SeekStart); err != nil {
+		return 0, time.Time{}, nil, fmt.Errorf("oss: rewind ltx file %s: %w", key, err)
+	}
+
+	hdr, _, err := ltx.PeekHeader(rs)
+	if err != nil {
+		return 0, time.Time{}, nil, fmt.Errorf("extract timestamp from LTX header: %w", err)
+	}
+	timestamp := time.UnixMilli(hdr.Timestamp).UTC()
+	if _, err := rs.Seek(start, io.SeekStart); err != nil {
+		return 0, time.Time{}, nil, fmt.Errorf("oss: rewind ltx file %s: %w", key, err)
+	}
+
+	req := c.putObjectRequest(key, timestamp)
+	if size < partSize {
+		req.Body = rs
+		req.ContentLength = new(size)
+		out, err := c.client.PutObject(ctx, req)
+		if err != nil {
+			return 0, time.Time{}, nil, fmt.Errorf("oss: put object %s: %w", key, err)
+		}
+		return size, timestamp, out.ETag, nil
+	}
+
+	// For non-zero starting offsets on ReaderAt inputs, wrap in SectionReader so
+	// the SDK uploader's section-based readerAtSeeker path starts at offset start
+	// instead of 0.
+	var body io.Reader = rs
+	if start > 0 {
+		if ra, ok := rs.(io.ReaderAt); ok {
+			body = io.NewSectionReader(ra, start, size)
+		}
+	}
+	out, err := c.uploader.UploadFrom(ctx, req, body)
+	if err != nil {
+		return 0, time.Time{}, nil, fmt.Errorf("oss: upload to %s: %w", key, err)
+	}
+	return size, timestamp, out.ETag, nil
+}
+
+// uploadStreamedLTX uploads from a reader of unknown size, buffering up to
+// the part size to determine whether the object fits in a single PutObject.
+func (c *ReplicaClient) uploadStreamedLTX(ctx context.Context, key string, r io.Reader, partSize int64) (int64, time.Time, *string, error) {
+	var buf bytes.Buffer
+	hdr, _, err := ltx.PeekHeader(io.TeeReader(r, &buf))
+	if err != nil {
+		return 0, time.Time{}, nil, fmt.Errorf("extract timestamp from LTX header: %w", err)
+	}
+	timestamp := time.UnixMilli(hdr.Timestamp).UTC()
+
+	if remaining := partSize - int64(buf.Len()); remaining > 0 {
+		if _, err := io.CopyN(&buf, r, remaining); err != nil && !errors.Is(err, io.EOF) {
+			return 0, time.Time{}, nil, fmt.Errorf("oss: buffer ltx stream %s: %w", key, err)
+		}
+	}
+
+	req := c.putObjectRequest(key, timestamp)
+	if size := int64(buf.Len()); size < partSize {
+		req.Body = bytes.NewReader(buf.Bytes())
+		req.ContentLength = new(size)
+		out, err := c.client.PutObject(ctx, req)
+		if err != nil {
+			return 0, time.Time{}, nil, fmt.Errorf("oss: put object %s: %w", key, err)
+		}
+		return size, timestamp, out.ETag, nil
+	}
+
+	rc := internal.NewReadCounter(io.MultiReader(bytes.NewReader(buf.Bytes()), r))
+	out, err := c.uploader.UploadFrom(ctx, req, rc)
+	if err != nil {
+		return 0, time.Time{}, nil, fmt.Errorf("oss: upload to %s: %w", key, err)
+	}
+	return rc.N(), timestamp, out.ETag, nil
 }
 
 // DeleteLTXFiles deletes one or more LTX files.
@@ -549,12 +633,22 @@ func (itr *fileIterator) initPaginator() {
 	}
 	itr.initialized = true
 
-	// Create paginator for listing objects with level prefix
+	// Create paginator for listing objects with level prefix.
+	// When seek > 0, set StartAfter to prefix + seek.String() so OSS skips keys
+	// with MinTXID < seek server-side. Because LTX filenames are formatted as
+	// "<16-hex-minTXID>-<16-hex-maxTXID>.ltx", every valid key with MinTXID >= seek
+	// is strictly greater than prefix + seek.String() in UTF-8 lexicographical order,
+	// while every key with MinTXID < seek is strictly less.
 	itr.prefix = internal.LTXObjectKey(itr.pathPrefix, itr.level, "")
-	itr.paginator = itr.client.client.NewListObjectsV2Paginator(&oss.ListObjectsV2Request{
-		Bucket: new(itr.client.Bucket),
-		Prefix: new(itr.prefix),
-	})
+	req := &oss.ListObjectsV2Request{
+		Bucket:  new(itr.client.Bucket),
+		Prefix:  new(itr.prefix),
+		MaxKeys: MaxKeys,
+	}
+	if itr.seek != 0 {
+		req.StartAfter = new(itr.prefix + itr.seek.String())
+	}
+	itr.paginator = itr.client.client.NewListObjectsV2Paginator(req)
 }
 
 // Close stops iteration and returns any error that occurred during iteration.
@@ -599,9 +693,14 @@ func (itr *fileIterator) Next() bool {
 						continue
 					}
 					fullKey := *obj.Key
-					if rel, ok := strings.CutPrefix(fullKey, itr.prefix); ok && !strings.Contains(rel, "/") {
-						keys = append(keys, fullKey)
+					rel, ok := strings.CutPrefix(fullKey, itr.prefix)
+					if !ok || strings.Contains(rel, "/") {
+						continue
 					}
+					if minTXID, _, err := ltx.ParseFilename(rel); err != nil || minTXID < itr.seek {
+						continue
+					}
+					keys = append(keys, fullKey)
 				}
 				if err := itr.fetchMetadataBatch(keys); err != nil {
 					itr.err = err
