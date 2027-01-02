@@ -8734,3 +8734,411 @@ func TestDB_SyncIncrementalAvoidsSnapshotWriteBuffer(t *testing.T) {
 		t.Fatalf("small incremental sync allocated %d bytes, want < %d", allocDelta, 1<<20)
 	}
 }
+
+func TestDB_LocalLTXMetricsThrottle(t *testing.T) {
+	ctx := t.Context()
+	db := NewDB(filepath.Join(t.TempDir(), "db"))
+	db.MonitorInterval = 0
+	db.CheckpointInterval = 0
+	db.MinCheckpointPageN = 100000
+	db.Replica = NewReplicaWithClient(db, &testReplicaClient{dir: t.TempDir()})
+	db.Replica.MonitorEnabled = false
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+
+	sqldb, err := sql.Open("sqlite", db.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := sqldb.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	if _, err := sqldb.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqldb.Exec(`INSERT INTO t (id, val) VALUES (1, 'first')`); err != nil {
+		t.Fatal(err)
+	}
+
+	// First writing sync after open must refresh gauges immediately.
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stats1, err := db.LocalLTXStats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats1.TotalFiles != 1 {
+		t.Fatalf("expected 1 local LTX file after first sync, got %d", stats1.TotalFiles)
+	}
+	if got := testutil.ToFloat64(db.localLTXFilesGauge); got != float64(stats1.TotalFiles) {
+		t.Fatalf("litestream_ltx_files=%v, want %v", got, stats1.TotalFiles)
+	}
+	if got := testutil.ToFloat64(db.localLTXBytesGauge); got != float64(stats1.TotalBytes) {
+		t.Fatalf("litestream_ltx_bytes=%v, want %v", got, stats1.TotalBytes)
+	}
+	firstRefreshAt := db.lastLocalLTXMetricsAt
+	if firstRefreshAt.IsZero() {
+		t.Fatal("expected lastLocalLTXMetricsAt to be set after first sync")
+	}
+
+	// Second writing sync within defaultLocalLTXMetricsInterval must be throttled.
+	if _, err := sqldb.Exec(`INSERT INTO t (id, val) VALUES (2, 'second')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stats2, err := db.LocalLTXStats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats2.TotalFiles != 2 {
+		t.Fatalf("expected 2 local LTX files after second sync, got %d", stats2.TotalFiles)
+	}
+	if got := testutil.ToFloat64(db.localLTXFilesGauge); got != float64(stats1.TotalFiles) {
+		t.Fatalf("expected throttled gauge to stay at %v, got %v", stats1.TotalFiles, got)
+	}
+	if !db.lastLocalLTXMetricsAt.Equal(firstRefreshAt) {
+		t.Fatal("expected lastLocalLTXMetricsAt to remain unchanged while throttled")
+	}
+
+	// Once the throttle interval elapses, the next writing sync refreshes gauges.
+	db.localLTXMetricsMu.Lock()
+	db.lastLocalLTXMetricsAt = time.Now().Add(-defaultLocalLTXMetricsInterval - time.Second)
+	db.localLTXMetricsMu.Unlock()
+
+	if _, err := sqldb.Exec(`INSERT INTO t (id, val) VALUES (3, 'third')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stats3, err := db.LocalLTXStats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats3.TotalFiles != 3 {
+		t.Fatalf("expected 3 local LTX files after third sync, got %d", stats3.TotalFiles)
+	}
+	if got := testutil.ToFloat64(db.localLTXFilesGauge); got != float64(stats3.TotalFiles) {
+		t.Fatalf("litestream_ltx_files=%v, want %v", got, stats3.TotalFiles)
+	}
+	if got := testutil.ToFloat64(db.localLTXBytesGauge); got != float64(stats3.TotalBytes) {
+		t.Fatalf("litestream_ltx_bytes=%v, want %v", got, stats3.TotalBytes)
+	}
+
+	// Reopening the DB resets the throttle so the first sync after reopen refreshes immediately.
+	if err := db.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	statsAfterReopen, err := db.LocalLTXStats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if statsAfterReopen.TotalFiles == 0 {
+		t.Fatal("expected local LTX files to remain after reopen")
+	}
+	if got := testutil.ToFloat64(db.localLTXFilesGauge); got != float64(statsAfterReopen.TotalFiles) {
+		t.Fatalf("after reopen litestream_ltx_files=%v, want %v", got, statsAfterReopen.TotalFiles)
+	}
+	if got := testutil.ToFloat64(db.localLTXBytesGauge); got != float64(statsAfterReopen.TotalBytes) {
+		t.Fatalf("after reopen litestream_ltx_bytes=%v, want %v", got, statsAfterReopen.TotalBytes)
+	}
+}
+
+func TestDB_LocalLTXMetricsRefreshAfterReset(t *testing.T) {
+	ctx := t.Context()
+	db := NewDB(filepath.Join(t.TempDir(), "db"))
+	db.MonitorInterval = 0
+	db.CheckpointInterval = 0
+	db.MinCheckpointPageN = 100000
+	db.Replica = NewReplicaWithClient(db, &testReplicaClient{dir: t.TempDir()})
+	db.Replica.MonitorEnabled = false
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+
+	sqldb, err := sql.Open("sqlite", db.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := sqldb.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	if _, err := sqldb.Exec(`CREATE TABLE t (id INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqldb.Exec(`INSERT INTO t VALUES (1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := testutil.ToFloat64(db.localLTXFilesGauge); got != 1 {
+		t.Fatalf("litestream_ltx_files=%v, want 1", got)
+	}
+
+	// ResetLocalState must reconcile gauges immediately even within the throttle window.
+	if err := db.ResetLocalState(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := testutil.ToFloat64(db.localLTXFilesGauge); got != 0 {
+		t.Fatalf("after reset litestream_ltx_files=%v, want 0", got)
+	}
+	if got := testutil.ToFloat64(db.localLTXBytesGauge); got != 0 {
+		t.Fatalf("after reset litestream_ltx_bytes=%v, want 0", got)
+	}
+}
+
+func TestDB_LocalLTXMetricsRefreshAfterRetentionCleanup(t *testing.T) {
+	ctx := t.Context()
+	db := NewDB(filepath.Join(t.TempDir(), "db"))
+	db.MonitorInterval = 0
+	db.CheckpointInterval = 0
+	db.MinCheckpointPageN = 100000
+	db.L0Retention = time.Nanosecond
+	client := &retentionTestClient{testReplicaClient: &testReplicaClient{dir: t.TempDir()}, useFiles: true}
+	db.Replica = NewReplicaWithClient(db, client)
+	db.Replica.MonitorEnabled = false
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+
+	sqldb, err := sql.Open("sqlite", db.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := sqldb.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	if _, err := sqldb.Exec(`CREATE TABLE t (id INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		if _, err := sqldb.Exec(`INSERT INTO t VALUES (?)`, i); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Replica.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Ensure gauges reflect pre-cleanup files and throttle window is active.
+	db.maybeUpdateLocalLTXMetrics(true)
+	beforeStats, err := db.LocalLTXStats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if beforeStats.TotalFiles < 2 {
+		t.Fatalf("expected at least 2 local LTX files before compaction/cleanup, got %d", beforeStats.TotalFiles)
+	}
+
+	// Compact to L1, which also runs EnforceL0RetentionByTime and deletes expired local L0 files.
+	if _, err := db.Compact(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	afterStats, err := db.LocalLTXStats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterStats.TotalFiles >= beforeStats.TotalFiles {
+		t.Fatalf("expected retention cleanup to remove local LTX files: before=%d after=%d", beforeStats.TotalFiles, afterStats.TotalFiles)
+	}
+	if got := testutil.ToFloat64(db.localLTXFilesGauge); got != float64(afterStats.TotalFiles) {
+		t.Fatalf("after cleanup litestream_ltx_files=%v, want %v", got, afterStats.TotalFiles)
+	}
+	if got := testutil.ToFloat64(db.localLTXBytesGauge); got != float64(afterStats.TotalBytes) {
+		t.Fatalf("after cleanup litestream_ltx_bytes=%v, want %v", got, afterStats.TotalBytes)
+	}
+}
+
+func TestDB_LocalLTXMetricsConcurrentCollection(t *testing.T) {
+	ctx := t.Context()
+	db := NewDB(filepath.Join(t.TempDir(), "db"))
+	db.MonitorInterval = 0
+	db.CheckpointInterval = 0
+	db.MinCheckpointPageN = 100000
+	db.Replica = NewReplicaWithClient(db, &testReplicaClient{dir: t.TempDir()})
+	db.Replica.MonitorEnabled = false
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+
+	sqldb, err := sql.Open("sqlite", db.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := sqldb.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	if _, err := sqldb.Exec(`CREATE TABLE t (id INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqldb.Exec(`INSERT INTO t VALUES (1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an in-flight scan by holding localLTXMetricsMu.
+	db.localLTXMetricsMu.Lock()
+
+	// Non-forced refresh must return immediately via TryLock without blocking.
+	db.maybeUpdateLocalLTXMetrics(false)
+
+	// Forced refresh must wait for the in-flight scan to finish, then reconcile.
+	forcedDone := make(chan struct{})
+	go func() {
+		db.maybeUpdateLocalLTXMetrics(true)
+		close(forcedDone)
+	}()
+
+	// Release the simulated in-flight scan and ensure the forced refresh completes.
+	db.localLTXMetricsMu.Unlock()
+	select {
+	case <-forcedDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("forced metrics refresh did not complete after lock release")
+	}
+
+	// Concurrent throttled refreshes, forced refreshes, and Prometheus scrapes must be race-free.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 20 {
+				db.maybeUpdateLocalLTXMetrics(false)
+				db.maybeUpdateLocalLTXMetrics(true)
+				if _, err := prometheus.DefaultGatherer.Gather(); err != nil {
+					t.Errorf("gather metrics: %v", err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func BenchmarkDB_Sync_LocalLTXGauge(b *testing.B) {
+	for _, fileCount := range []int{0, 300, 1500} {
+		b.Run(fmt.Sprintf("files=%d", fileCount), func(b *testing.B) {
+			ctx := context.Background()
+			db := NewDB(filepath.Join(b.TempDir(), "db"))
+			db.MonitorInterval = 0
+			db.CheckpointInterval = 0
+			db.MinCheckpointPageN = 100000
+			db.Replica = NewReplicaWithClient(db, &testReplicaClient{dir: b.TempDir()})
+			db.Replica.MonitorEnabled = false
+			if err := db.Open(); err != nil {
+				b.Fatal(err)
+			}
+			defer func() {
+				if err := db.Close(ctx); err != nil {
+					b.Error(err)
+				}
+			}()
+
+			sqldb, err := sql.Open("sqlite", db.Path())
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer func() {
+				if err := sqldb.Close(); err != nil {
+					b.Error(err)
+				}
+			}()
+
+			if _, err := sqldb.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, val INTEGER)`); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := sqldb.Exec(`INSERT INTO t (id, val) VALUES (1, 0)`); err != nil {
+				b.Fatal(err)
+			}
+			if err := db.Sync(ctx); err != nil {
+				b.Fatal(err)
+			}
+
+			// Re-seed a snapshot above fileCount older local L0 files to simulate
+			// steady-state L0 retention (300) or an upload backlog (1500).
+			if fileCount > 0 {
+				if err := os.RemoveAll(db.LTXDir()); err != nil {
+					b.Fatal(err)
+				}
+				db.invalidateLocalCaches()
+				db.baselineTXID = ltx.TXID(fileCount + 1)
+				if err := db.Sync(ctx); err != nil {
+					b.Fatal(err)
+				}
+				l0Dir := db.LTXLevelDir(0)
+				for i := 2; i <= fileCount+1; i++ {
+					txid := ltx.TXID(i)
+					if err := os.WriteFile(filepath.Join(l0Dir, ltx.FormatFilename(txid, txid)), []byte("x"), 0o600); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+
+			stmt, err := sqldb.Prepare(`UPDATE t SET val = ? WHERE id = 1`)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer func() { _ = stmt.Close() }()
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				b.StopTimer()
+				if _, err := stmt.Exec(i + 1); err != nil {
+					b.Fatal(err)
+				}
+				b.StartTimer()
+				if err := db.Sync(ctx); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

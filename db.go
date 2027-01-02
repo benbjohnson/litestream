@@ -43,7 +43,7 @@ const (
 	DefaultShutdownSyncTimeout  = 30 * time.Second
 	DefaultShutdownSyncInterval = 500 * time.Millisecond
 
-	// Minimum interval between idle local LTX directory scans for metrics.
+	// Minimum interval between local LTX directory scans for metrics.
 	defaultLocalLTXMetricsInterval = 15 * time.Second
 
 	// Buffer size for staged LTX writes during full snapshot capture.
@@ -705,9 +705,13 @@ func (db *DB) ResetLocalState(ctx context.Context) error {
 		db.Replica.resetSyncStateLocked()
 	}
 
-	// Always invalidate local caches on exit, including after partial removal,
-	// so surviving or deleted files cannot be masked by stale cached state.
-	defer db.invalidateLocalCaches()
+	// Always invalidate local caches and reconcile local LTX metrics on exit,
+	// including after partial removal, so surviving or deleted files cannot be
+	// masked by stale cached state or stale gauges.
+	defer func() {
+		db.invalidateLocalCaches()
+		db.maybeUpdateLocalLTXMetrics(true)
+	}()
 
 	// Remove all LTX files
 	if err := os.RemoveAll(db.LTXDir()); err != nil && !os.IsNotExist(err) {
@@ -857,14 +861,19 @@ func (db *DB) updateLocalLTXMetrics() {
 }
 
 // maybeUpdateLocalLTXMetrics refreshes local LTX metrics outside execSem.
-// When synced is true it updates immediately; idle ticks are throttled.
-func (db *DB) maybeUpdateLocalLTXMetrics(synced bool) {
-	if !db.localLTXMetricsMu.TryLock() {
+// When force is true it blocks until it can perform an immediate refresh (used
+// after reset or retention cleanup to reconcile gauges); otherwise refreshes
+// are non-blocking and throttled to defaultLocalLTXMetricsInterval, with the
+// first refresh after open always running.
+func (db *DB) maybeUpdateLocalLTXMetrics(force bool) {
+	if force {
+		db.localLTXMetricsMu.Lock()
+	} else if !db.localLTXMetricsMu.TryLock() {
 		return
 	}
 	defer db.localLTXMetricsMu.Unlock()
 
-	if !synced && !db.lastLocalLTXMetricsAt.IsZero() && time.Since(db.lastLocalLTXMetricsAt) < defaultLocalLTXMetricsInterval {
+	if !force && !db.lastLocalLTXMetricsAt.IsZero() && time.Since(db.lastLocalLTXMetricsAt) < defaultLocalLTXMetricsInterval {
 		return
 	}
 
@@ -1185,8 +1194,12 @@ func (db *DB) Open() (err error) {
 	db.syncState.walContinuityVerified = false
 	db.mu.Unlock()
 
-	// Close deletes the per-database series, so recreate them.
+	// Close deletes the per-database series, so recreate them and ensure the
+	// first sync after open refreshes the local LTX gauges.
 	db.initMetrics()
+	db.localLTXMetricsMu.Lock()
+	db.lastLocalLTXMetricsAt = time.Time{}
+	db.localLTXMetricsMu.Unlock()
 
 	// Validate fields on database.
 	if db.Replica == nil {
@@ -1649,6 +1662,7 @@ func (db *DB) init(ctx context.Context) error {
 	if db.localStateCleanupPending {
 		err := os.RemoveAll(db.LTXDir())
 		db.invalidateLocalCaches()
+		db.maybeUpdateLocalLTXMetrics(true)
 		if err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("remove ltx directory: %w", err)
 		}
@@ -1880,7 +1894,7 @@ func (db *DB) syncOnce(ctx context.Context, maxSyncWALBytes int64) (syncResult, 
 		return db.syncLocked(ctx, maxSyncWALBytes, true)
 	}()
 	if err == nil && !result.limited {
-		db.maybeUpdateLocalLTXMetrics(result.synced)
+		db.maybeUpdateLocalLTXMetrics(false)
 	}
 	return result, err
 }
@@ -4041,6 +4055,9 @@ func (db *DB) EnforceSnapshotRetention(ctx context.Context, timestamp time.Time)
 			db.Logger.Error("failed to remove local ltx file", "path", localPath, "error", err)
 		}
 	}
+	if len(deleted) > 0 {
+		db.maybeUpdateLocalLTXMetrics(true)
+	}
 
 	return minSnapshotTXID, nil
 }
@@ -4178,6 +4195,7 @@ func (db *DB) enforceL0Retention(ctx context.Context, force bool) (err error) {
 	if len(deleted) == 0 {
 		return nil
 	}
+	defer db.maybeUpdateLocalLTXMetrics(true)
 
 	for _, info := range deleted {
 		if err := db.deleteLocalLTXFile(0, info.MinTXID, info.MaxTXID); err != nil {
@@ -4199,7 +4217,9 @@ func (db *DB) enforceL0Retention(ctx context.Context, force bool) (err error) {
 // EnforceRetentionByTXID enforces retention so that any LTX files below
 // the target TXID are deleted. Always keep at least one file.
 func (db *DB) EnforceRetentionByTXID(ctx context.Context, level int, txID ltx.TXID) (err error) {
-	return db.compactor.EnforceRetentionByTXID(ctx, level, txID)
+	err = db.compactor.EnforceRetentionByTXID(ctx, level, txID)
+	db.maybeUpdateLocalLTXMetrics(true)
+	return err
 }
 
 // monitor runs in a separate goroutine and monitors the database & WAL.
