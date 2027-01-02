@@ -3,14 +3,20 @@ package litestream_test
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"math"
+	"math/rand/v2"
 	"os"
 	"syscall"
 	"testing"
 
 	"github.com/benbjohnson/litestream"
+	"github.com/benbjohnson/litestream/file"
+	"github.com/benbjohnson/litestream/internal/testingutil"
 )
 
 func TestWALReader(t *testing.T) {
@@ -536,4 +542,402 @@ func (f *failingReaderAt) ReadAt(p []byte, off int64) (int, error) {
 		return 0, f.err
 	}
 	return f.r.ReadAt(p, off)
+}
+
+func buildSyntheticWAL(bo binary.ByteOrder, pageSize uint32, frameN int) []byte {
+	magic := uint32(0x377f0682)
+	if bo == binary.BigEndian {
+		magic = 0x377f0683
+	}
+	const salt1, salt2 = uint32(0x12345678), uint32(0x9abcdef0)
+
+	frameSize := litestream.WALFrameHeaderSize + int(pageSize)
+	buf := make([]byte, litestream.WALHeaderSize+frameN*frameSize)
+
+	// Write WAL header.
+	binary.BigEndian.PutUint32(buf[0:], magic)
+	binary.BigEndian.PutUint32(buf[4:], 3007000)
+	binary.BigEndian.PutUint32(buf[8:], pageSize)
+	binary.BigEndian.PutUint32(buf[12:], 1)
+	binary.BigEndian.PutUint32(buf[16:], salt1)
+	binary.BigEndian.PutUint32(buf[20:], salt2)
+	s0, s1 := litestream.WALChecksum(bo, 0, 0, buf[:24])
+	binary.BigEndian.PutUint32(buf[24:], s0)
+	binary.BigEndian.PutUint32(buf[28:], s1)
+
+	// Write frames, committing every 8 frames (and on the final frame).
+	for i := range frameN {
+		off := litestream.WALHeaderSize + i*frameSize
+		hdr := buf[off : off+litestream.WALFrameHeaderSize]
+		page := buf[off+litestream.WALFrameHeaderSize : off+frameSize]
+
+		pgno := uint32(i + 1)
+		var commit uint32
+		if (i+1)%8 == 0 || i == frameN-1 {
+			commit = pgno
+		}
+		binary.BigEndian.PutUint32(hdr[0:], pgno)
+		binary.BigEndian.PutUint32(hdr[4:], commit)
+		binary.BigEndian.PutUint32(hdr[8:], salt1)
+		binary.BigEndian.PutUint32(hdr[12:], salt2)
+		for j := range page {
+			page[j] = byte((i*31 + j*7) & 0xff)
+		}
+
+		s0, s1 = litestream.WALChecksum(bo, s0, s1, hdr[:8])
+		s0, s1 = litestream.WALChecksum(bo, s0, s1, page)
+		binary.BigEndian.PutUint32(hdr[16:], s0)
+		binary.BigEndian.PutUint32(hdr[20:], s1)
+	}
+	return buf
+}
+
+// referenceWALChecksum preserves the original interface-dispatched loop for
+// differential testing against WALChecksum and Checksum.
+func referenceWALChecksum(bo binary.ByteOrder, s0, s1 uint32, b []byte) (uint32, uint32) {
+	for i := 0; i < len(b); i += 8 {
+		s0 += bo.Uint32(b[i:]) + s1
+		s1 += bo.Uint32(b[i+4:]) + s0
+	}
+	return s0, s1
+}
+
+type customByteOrder struct {
+	binary.ByteOrder
+	xor uint32
+}
+
+func (c customByteOrder) Uint32(b []byte) uint32 {
+	return c.ByteOrder.Uint32(b) ^ c.xor
+}
+
+// funcByteOrder is an uncomparable binary.ByteOrder implementation (contains a
+// func field) to ensure concrete type comparisons in WALChecksum never panic.
+type funcByteOrder struct {
+	binary.ByteOrder
+	readUint32 func([]byte) uint32
+}
+
+func (f funcByteOrder) Uint32(b []byte) uint32 {
+	return f.readUint32(b)
+}
+
+func TestWALChecksum_Differential(t *testing.T) {
+	rng := rand.New(rand.NewPCG(0x1819, 0x57414c))
+	orders := []struct {
+		name string
+		bo   binary.ByteOrder
+	}{
+		{name: "LittleEndian", bo: binary.LittleEndian},
+		{name: "BigEndian", bo: binary.BigEndian},
+		{name: "CustomComparable", bo: customByteOrder{ByteOrder: binary.LittleEndian, xor: 0xa5a55a5a}},
+		{name: "CustomUncomparable", bo: funcByteOrder{
+			ByteOrder: binary.BigEndian,
+			readUint32: func(b []byte) uint32 {
+				return binary.BigEndian.Uint32(b) ^ 0x3c3cc3c3
+			},
+		}},
+	}
+
+	lengths := []int{0, 8, 16, 24, 64, 512, 4096, 8192, 16384, 32768, 65536}
+	seedPairs := [][2]uint32{
+		{0, 0},
+		{math.MaxUint32, math.MaxUint32},
+		{1, math.MaxUint32},
+		{math.MaxUint32, 1},
+	}
+	for range 8 {
+		seedPairs = append(seedPairs, [2]uint32{rng.Uint32(), rng.Uint32()})
+	}
+
+	for _, ord := range orders {
+		t.Run(ord.name, func(t *testing.T) {
+			for _, n := range lengths {
+				buf := make([]byte, n)
+				for i := range buf {
+					buf[i] = byte(rng.Uint32())
+				}
+
+				for _, seed := range seedPairs {
+					want0, want1 := referenceWALChecksum(ord.bo, seed[0], seed[1], buf)
+
+					got0, got1 := litestream.WALChecksum(ord.bo, seed[0], seed[1], buf)
+					if got0 != want0 || got1 != want1 {
+						t.Fatalf("WALChecksum(len=%d, seed=%#x/%#x)=(%#x,%#x), want (%#x,%#x)",
+							n, seed[0], seed[1], got0, got1, want0, want1)
+					}
+
+					chk0, chk1 := litestream.Checksum(ord.bo, seed[0], seed[1], buf)
+					if chk0 != want0 || chk1 != want1 {
+						t.Fatalf("Checksum(len=%d, seed=%#x/%#x)=(%#x,%#x), want (%#x,%#x)",
+							n, seed[0], seed[1], chk0, chk1, want0, want1)
+					}
+				}
+			}
+
+			// Verify cumulative chaining across split buffers matches single-pass.
+			t.Run("SplitBuffers", func(t *testing.T) {
+				for _, totalLen := range []int{24, 64, 4096} {
+					buf := make([]byte, totalLen)
+					for i := range buf {
+						buf[i] = byte(rng.Uint32())
+					}
+					s0, s1 := rng.Uint32(), rng.Uint32()
+					want0, want1 := referenceWALChecksum(ord.bo, s0, s1, buf)
+
+					// Exhaustive 2-way splits for small buffers, sampled multi-way splits for 4 KiB.
+					if totalLen <= 64 {
+						for split := 0; split <= totalLen; split += 8 {
+							c0, c1 := litestream.WALChecksum(ord.bo, s0, s1, buf[:split])
+							c0, c1 = litestream.WALChecksum(ord.bo, c0, c1, buf[split:])
+							if c0 != want0 || c1 != want1 {
+								t.Fatalf("2-way split(%d/%d)=(%#x,%#x), want (%#x,%#x)",
+									split, totalLen, c0, c1, want0, want1)
+							}
+						}
+					} else {
+						for range 16 {
+							c0, c1 := s0, s1
+							k0, k1 := s0, s1
+							for pos := 0; pos < totalLen; {
+								remBlocks := (totalLen - pos) / 8
+								take := (rng.IntN(min(remBlocks, 64)) + 1) * 8
+								chunk := buf[pos : pos+take]
+								c0, c1 = litestream.WALChecksum(ord.bo, c0, c1, chunk)
+								k0, k1 = litestream.Checksum(ord.bo, k0, k1, chunk)
+								pos += take
+							}
+							if c0 != want0 || c1 != want1 {
+								t.Fatalf("multi-way WALChecksum split=(%#x,%#x), want (%#x,%#x)",
+									c0, c1, want0, want1)
+							}
+							if k0 != want0 || k1 != want1 {
+								t.Fatalf("multi-way Checksum split=(%#x,%#x), want (%#x,%#x)",
+									k0, k1, want0, want1)
+							}
+						}
+					}
+				}
+			})
+
+			// Verify misaligned lengths panic identically for both WALChecksum and Checksum.
+			t.Run("MisalignedLengths", func(t *testing.T) {
+				for _, n := range []int{1, 2, 3, 4, 5, 6, 7, 9, 15, 25, 4095} {
+					buf := make([]byte, n)
+					for _, fn := range []struct {
+						name string
+						call func(binary.ByteOrder, uint32, uint32, []byte) (uint32, uint32)
+					}{
+						{name: "WALChecksum", call: litestream.WALChecksum},
+						{name: "Checksum", call: litestream.Checksum},
+					} {
+						func() {
+							defer func() {
+								r := recover()
+								if r == nil {
+									t.Fatalf("%s(len=%d) did not panic", fn.name, n)
+								}
+								if got := fmt.Sprint(r); got != "assertion failed: misaligned checksum byte slice" {
+									t.Fatalf("%s(len=%d) panic=%q, want %q", fn.name, n, got, "assertion failed: misaligned checksum byte slice")
+								}
+							}()
+							fn.call(ord.bo, 0, 0, buf)
+						}()
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestWALReader_DamagedFrames(t *testing.T) {
+	const (
+		pageSize = 4096
+		frameN   = 4
+	)
+	frameSize := litestream.WALFrameHeaderSize + pageSize
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	for _, tc := range []struct {
+		name string
+		bo   binary.ByteOrder
+	}{
+		{name: "LittleEndian", bo: binary.LittleEndian},
+		{name: "BigEndian", bo: binary.BigEndian},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := buildSyntheticWAL(tc.bo, pageSize, frameN)
+
+			// Make every frame a commit frame so PageMap reports exact valid prefix length.
+			s0 := binary.BigEndian.Uint32(base[24:])
+			s1 := binary.BigEndian.Uint32(base[28:])
+			for i := range frameN {
+				off := litestream.WALHeaderSize + i*frameSize
+				hdr := base[off : off+litestream.WALFrameHeaderSize]
+				page := base[off+litestream.WALFrameHeaderSize : off+frameSize]
+				binary.BigEndian.PutUint32(hdr[4:], uint32(i+1))
+				s0, s1 = litestream.WALChecksum(tc.bo, s0, s1, hdr[:8])
+				s0, s1 = litestream.WALChecksum(tc.bo, s0, s1, page)
+				binary.BigEndian.PutUint32(hdr[16:], s0)
+				binary.BigEndian.PutUint32(hdr[20:], s1)
+			}
+
+			// Verify unmodified WAL reads all frames cleanly.
+			r, err := litestream.NewWALReader(bytes.NewReader(base), logger)
+			if err != nil {
+				t.Fatalf("NewWALReader(clean): %v", err)
+			}
+			m, _, commit, err := r.PageMap(t.Context())
+			if err != nil {
+				t.Fatalf("PageMap(clean): %v", err)
+			}
+			if len(m) != frameN || commit != frameN {
+				t.Fatalf("clean PageMap: len=%d commit=%d, want %d", len(m), commit, frameN)
+			}
+
+			// Corrupting WAL header or header checksum must fail header validation with io.EOF.
+			for _, hdrFlip := range []struct {
+				name string
+				off  int
+			}{
+				{name: "HeaderBody", off: 12},
+				{name: "HeaderChecksum", off: 28},
+			} {
+				t.Run(hdrFlip.name, func(t *testing.T) {
+					damaged := bytes.Clone(base)
+					damaged[hdrFlip.off] ^= 0x01
+					if _, err := litestream.NewWALReader(bytes.NewReader(damaged), logger); !errors.Is(err, io.EOF) {
+						t.Fatalf("NewWALReader(damaged %s) err=%v, want io.EOF", hdrFlip.name, err)
+					}
+				})
+			}
+
+			// Corrupting frame 2 (index 1) must stop PageMap after frame 1.
+			frame2Off := litestream.WALHeaderSize + frameSize
+			for _, frameFlip := range []struct {
+				name string
+				off  int
+			}{
+				{name: "FrameHeader", off: frame2Off + 3},
+				{name: "FramePayloadStart", off: frame2Off + litestream.WALFrameHeaderSize},
+				{name: "FramePayloadMiddle", off: frame2Off + litestream.WALFrameHeaderSize + pageSize/2},
+				{name: "FramePayloadEnd", off: frame2Off + frameSize - 1},
+				{name: "FrameChecksum", off: frame2Off + 20},
+			} {
+				t.Run(frameFlip.name, func(t *testing.T) {
+					damaged := bytes.Clone(base)
+					damaged[frameFlip.off] ^= 0x80
+					r, err := litestream.NewWALReader(bytes.NewReader(damaged), logger)
+					if err != nil {
+						t.Fatalf("NewWALReader(%s): %v", frameFlip.name, err)
+					}
+					m, _, commit, err := r.PageMap(t.Context())
+					if err != nil {
+						t.Fatalf("PageMap(%s): %v", frameFlip.name, err)
+					}
+					if len(m) != 1 || commit != 1 {
+						t.Fatalf("PageMap(%s): len=%d commit=%d, want 1", frameFlip.name, len(m), commit)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestDB_Sync_LargeWAL(t *testing.T) {
+	ctx := t.Context()
+	db, sqldb := testingutil.MustOpenDBs(t)
+	defer testingutil.MustCloseDBs(t, db, sqldb)
+
+	db.MinCheckpointPageN = 0
+	db.TruncatePageN = 0
+	db.CheckpointInterval = 0
+
+	if _, err := sqldb.ExecContext(ctx, `CREATE TABLE items (id INTEGER PRIMARY KEY, payload BLOB)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	const rowCount = 2000
+	if _, err := sqldb.ExecContext(ctx, `
+		WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < ?)
+		INSERT INTO items (payload) SELECT randomblob(3000) FROM c
+	`, rowCount); err != nil {
+		t.Fatal(err)
+	}
+
+	walInfo, err := os.Stat(db.WALPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if walInfo.Size() < 4<<20 {
+		t.Fatalf("expected large WAL (>= 4 MiB), got %d bytes", walInfo.Size())
+	}
+
+	if err := db.Sync(ctx); err != nil {
+		t.Fatalf("db.Sync: %v", err)
+	}
+	if err := db.Replica.Sync(ctx); err != nil {
+		t.Fatalf("replica.Sync: %v", err)
+	}
+
+	replicaDir := db.Replica.Client.(*file.ReplicaClient).Path()
+	assertBackupRestoresCleanly(t, replicaDir, `SELECT COUNT(*) FROM items WHERE length(payload) = 3000`, rowCount)
+}
+
+var (
+	benchChecksumSink0 uint32
+	benchChecksumSink1 uint32
+)
+
+func BenchmarkWALChecksum(b *testing.B) {
+	buf := make([]byte, 4096)
+	for i := range buf {
+		buf[i] = byte(i * 7)
+	}
+	for _, tc := range []struct {
+		name string
+		bo   binary.ByteOrder
+	}{
+		{name: "LittleEndian", bo: binary.LittleEndian},
+		{name: "BigEndian", bo: binary.BigEndian},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			bo := tc.bo
+			b.SetBytes(int64(len(buf)))
+			b.ReportAllocs()
+			for b.Loop() {
+				benchChecksumSink0, benchChecksumSink1 = litestream.WALChecksum(bo, benchChecksumSink0, benchChecksumSink1, buf)
+			}
+		})
+	}
+}
+
+func BenchmarkWALReader_PageMap(b *testing.B) {
+	const (
+		pageSize = 4096
+		frameN   = 2048
+	)
+	wal := buildSyntheticWAL(binary.LittleEndian, pageSize, frameN)
+	rd := bytes.NewReader(wal)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ctx := context.Background()
+
+	b.SetBytes(int64(len(wal)))
+	b.ReportAllocs()
+	for b.Loop() {
+		r, err := litestream.NewWALReader(rd, logger)
+		if err != nil {
+			b.Fatal(err)
+		}
+		m, _, _, err := r.PageMap(ctx)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(m) != frameN {
+			b.Fatalf("len(m)=%d, want %d", len(m), frameN)
+		}
+	}
 }
