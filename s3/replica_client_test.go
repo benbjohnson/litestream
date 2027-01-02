@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"log/slog"
 	"math"
 	"net"
@@ -4918,4 +4919,356 @@ func TestReplicaClient_Close(t *testing.T) {
 	if err := c.Close(); err != nil {
 		t.Fatalf("unexpected error on second close: %v", err)
 	}
+}
+
+func newConnectionReuseTestServer(tb testing.TB, pageSize, pages int, enableHTTP2, useBarrier bool) (*httptest.Server, *atomic.Int64, *atomic.Int64, *atomic.Int32) {
+	tb.Helper()
+
+	total := pageSize * pages
+	keys := make([]string, total)
+	for i := range total {
+		txid := ltx.TXID(i + 1)
+		keys[i] = "db/0000/" + ltx.FormatFilename(txid, txid)
+	}
+
+	var (
+		acceptedConns atomic.Int64
+		headCount     atomic.Int64
+		protoMajor    atomic.Int32
+
+		headBarrierMu    sync.Mutex
+		headBarrierCount int
+		headBarrierCh    = make(chan struct{})
+
+		getBarrierMu    sync.Mutex
+		getBarrierCount int
+		getBarrierCh    = make(chan struct{})
+	)
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer r.Body.Close()
+		protoMajor.Store(int32(r.ProtoMajor))
+
+		switch {
+		case r.Method == http.MethodHead:
+			headCount.Add(1)
+			if useBarrier {
+				headBarrierMu.Lock()
+				ch := headBarrierCh
+				headBarrierCount++
+				if headBarrierCount == pageSize {
+					close(ch)
+					headBarrierCount = 0
+					headBarrierCh = make(chan struct{})
+				}
+				headBarrierMu.Unlock()
+				select {
+				case <-ch:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			w.Header().Set("X-Amz-Meta-Litestream-Timestamp", "2026-10-30T00:00:00Z")
+			w.WriteHeader(http.StatusOK)
+
+		case r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2":
+			q := r.URL.Query()
+			prefix := q.Get("prefix")
+			contToken := q.Get("continuation-token")
+
+			var matched []string
+			for _, k := range keys {
+				if !strings.HasPrefix(k, prefix) {
+					continue
+				}
+				if contToken != "" && k <= contToken {
+					continue
+				}
+				matched = append(matched, k)
+			}
+
+			truncated := false
+			nextToken := ""
+			if len(matched) > pageSize {
+				matched = matched[:pageSize]
+				truncated = true
+				nextToken = matched[len(matched)-1]
+			}
+
+			var b strings.Builder
+			b.WriteString(`<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`)
+			fmt.Fprintf(&b, `<IsTruncated>%t</IsTruncated>`, truncated)
+			if nextToken != "" {
+				fmt.Fprintf(&b, `<NextContinuationToken>%s</NextContinuationToken>`, nextToken)
+			}
+			for _, k := range matched {
+				fmt.Fprintf(&b, `<Contents><Key>%s</Key><Size>128</Size><LastModified>2026-10-30T00:00:00Z</LastModified></Contents>`, k)
+			}
+			b.WriteString(`</ListBucketResult>`)
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = io.WriteString(w, b.String())
+
+		case r.Method == http.MethodGet:
+			if useBarrier {
+				const restoreBurst = 32
+				getBarrierMu.Lock()
+				ch := getBarrierCh
+				getBarrierCount++
+				if getBarrierCount == restoreBurst {
+					close(ch)
+					getBarrierCount = 0
+					getBarrierCh = make(chan struct{})
+				}
+				getBarrierMu.Unlock()
+				select {
+				case <-ch:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = io.WriteString(w, "ltx-payload")
+
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	srv.EnableHTTP2 = enableHTTP2
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			acceptedConns.Add(1)
+		}
+	}
+	srv.StartTLS()
+	tb.Cleanup(srv.Close)
+
+	return srv, &acceptedConns, &headCount, &protoMajor
+}
+
+func TestReplicaClient_TransportConnectionReuse(t *testing.T) {
+	t.Run("LTXFilesMetadata_HTTP1TLS", func(t *testing.T) {
+		const (
+			pageSize = DefaultMetadataConcurrency
+			pages    = 3
+		)
+		srv, acceptedConns, headCount, protoMajor := newConnectionReuseTestServer(t, pageSize, pages, false, true)
+
+		c := NewReplicaClient()
+		c.AccessKeyID = "test"
+		c.SecretAccessKey = "test"
+		c.Bucket = "test-bucket"
+		c.Region = "us-east-1"
+		c.Path = "db"
+		c.Endpoint = srv.URL
+		c.ForcePathStyle = true
+		c.SkipVerify = true
+		c.logger = slog.New(slog.DiscardHandler)
+
+		if err := c.Init(t.Context()); err != nil {
+			t.Fatalf("Init() error = %v", err)
+		}
+		defer c.Close()
+
+		if got := c.transport.MaxIdleConnsPerHost; got < DefaultMetadataConcurrency {
+			t.Errorf("MaxIdleConnsPerHost = %d, want >= %d", got, DefaultMetadataConcurrency)
+		}
+
+		itr, err := c.LTXFiles(t.Context(), 0, 0, true)
+		if err != nil {
+			t.Fatalf("LTXFiles() error = %v", err)
+		}
+		defer itr.Close()
+
+		var count int
+		for itr.Next() {
+			count++
+		}
+		if err := itr.Err(); err != nil {
+			t.Fatalf("iterator error = %v", err)
+		}
+		if count != pageSize*pages {
+			t.Fatalf("listed %d files, want %d", count, pageSize*pages)
+		}
+		if got := headCount.Load(); got != int64(pageSize*pages) {
+			t.Fatalf("HeadObject calls = %d, want %d", got, pageSize*pages)
+		}
+		if got := protoMajor.Load(); got != 1 {
+			t.Fatalf("ProtoMajor = %d, want 1", got)
+		}
+		// 50 concurrent HEADs on page 1 should be reused across pages 2 and 3.
+		if got := acceptedConns.Load(); got > int64(pageSize+2) {
+			t.Fatalf("accepted connections = %d, want <= %d (connections not reused across pages)", got, pageSize+2)
+		}
+	})
+
+	t.Run("LTXFilesMetadata_HTTP2TLS", func(t *testing.T) {
+		const (
+			pageSize = DefaultMetadataConcurrency
+			pages    = 3
+		)
+		srv, acceptedConns, headCount, protoMajor := newConnectionReuseTestServer(t, pageSize, pages, true, true)
+
+		c := NewReplicaClient()
+		c.AccessKeyID = "test"
+		c.SecretAccessKey = "test"
+		c.Bucket = "test-bucket"
+		c.Region = "us-east-1"
+		c.Path = "db"
+		c.Endpoint = srv.URL
+		c.ForcePathStyle = true
+		c.SkipVerify = true
+		c.logger = slog.New(slog.DiscardHandler)
+
+		if err := c.Init(t.Context()); err != nil {
+			t.Fatalf("Init() error = %v", err)
+		}
+		defer c.Close()
+
+		itr, err := c.LTXFiles(t.Context(), 0, 0, true)
+		if err != nil {
+			t.Fatalf("LTXFiles() error = %v", err)
+		}
+		defer itr.Close()
+
+		var count int
+		for itr.Next() {
+			count++
+		}
+		if err := itr.Err(); err != nil {
+			t.Fatalf("iterator error = %v", err)
+		}
+		if count != pageSize*pages {
+			t.Fatalf("listed %d files, want %d", count, pageSize*pages)
+		}
+		if got := headCount.Load(); got != int64(pageSize*pages) {
+			t.Fatalf("HeadObject calls = %d, want %d", got, pageSize*pages)
+		}
+		if got := protoMajor.Load(); got != 2 {
+			t.Fatalf("ProtoMajor = %d, want 2", got)
+		}
+		if got := acceptedConns.Load(); got > 2 {
+			t.Fatalf("HTTP/2 accepted connections = %d, want <= 2", got)
+		}
+	})
+
+	t.Run("OpenLTXFileBursts_HTTP1TLS", func(t *testing.T) {
+		const (
+			burstSize = 32
+			bursts    = 2
+		)
+		srv, acceptedConns, _, _ := newConnectionReuseTestServer(t, burstSize, 1, false, true)
+
+		c := NewReplicaClient()
+		c.AccessKeyID = "test"
+		c.SecretAccessKey = "test"
+		c.Bucket = "test-bucket"
+		c.Region = "us-east-1"
+		c.Path = "db"
+		c.Endpoint = srv.URL
+		c.ForcePathStyle = true
+		c.SkipVerify = true
+		c.logger = slog.New(slog.DiscardHandler)
+
+		if err := c.Init(t.Context()); err != nil {
+			t.Fatalf("Init() error = %v", err)
+		}
+		defer c.Close()
+
+		for burst := range bursts {
+			var wg sync.WaitGroup
+			errs := make(chan error, burstSize)
+			for i := range burstSize {
+				wg.Add(1)
+				go func(txid ltx.TXID) {
+					defer wg.Done()
+					rc, err := c.OpenLTXFile(t.Context(), 0, txid, txid, 0, 0)
+					if err != nil {
+						errs <- err
+						return
+					}
+					_, readErr := io.Copy(io.Discard, rc)
+					closeErr := rc.Close()
+					if readErr != nil || closeErr != nil {
+						errs <- errors.Join(readErr, closeErr)
+					}
+				}(ltx.TXID(i + 1))
+			}
+			wg.Wait()
+			close(errs)
+			for err := range errs {
+				t.Fatalf("burst %d OpenLTXFile() error = %v", burst, err)
+			}
+		}
+
+		// 32 concurrent opens in burst 1 should be reused in burst 2.
+		if got := acceptedConns.Load(); got > int64(burstSize+2) {
+			t.Fatalf("accepted connections = %d, want <= %d (connections not reused across bursts)", got, burstSize+2)
+		}
+	})
+}
+
+func benchmarkReplicaClientLTXFilesMetadata(b *testing.B, enableHTTP2 bool) {
+	const (
+		pageSize = DefaultMetadataConcurrency
+		pages    = 3
+	)
+	srv, acceptedConns, _, _ := newConnectionReuseTestServer(b, pageSize, pages, enableHTTP2, false)
+
+	c := NewReplicaClient()
+	c.AccessKeyID = "test"
+	c.SecretAccessKey = "test"
+	c.Bucket = "test-bucket"
+	c.Region = "us-east-1"
+	c.Path = "db"
+	c.Endpoint = srv.URL
+	c.ForcePathStyle = true
+	c.SkipVerify = true
+	c.logger = slog.New(slog.DiscardHandler)
+
+	if err := c.Init(b.Context()); err != nil {
+		b.Fatalf("Init() error = %v", err)
+	}
+	b.Cleanup(func() { _ = c.Close() })
+
+	// Warm up root prefix resolution outside timed loop.
+	itr, err := c.LTXFiles(b.Context(), 0, 0, false)
+	if err != nil {
+		b.Fatalf("warmup LTXFiles() error = %v", err)
+	}
+	for itr.Next() {
+	}
+	if err := itr.Close(); err != nil {
+		b.Fatalf("warmup Close() error = %v", err)
+	}
+
+	startConns := acceptedConns.Load()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		itr, err := c.LTXFiles(b.Context(), 0, 0, true)
+		if err != nil {
+			b.Fatalf("LTXFiles() error = %v", err)
+		}
+		var n int
+		for itr.Next() {
+			n++
+		}
+		if err := itr.Close(); err != nil {
+			b.Fatalf("Close() error = %v", err)
+		}
+		if n != pageSize*pages {
+			b.Fatalf("listed %d files, want %d", n, pageSize*pages)
+		}
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(acceptedConns.Load()-startConns)/float64(b.N), "conns/op")
+}
+
+func BenchmarkReplicaClient_LTXFilesMetadata_HTTP1TLS(b *testing.B) {
+	benchmarkReplicaClientLTXFilesMetadata(b, false)
+}
+
+func BenchmarkReplicaClient_LTXFilesMetadata_HTTP2TLS(b *testing.B) {
+	benchmarkReplicaClientLTXFilesMetadata(b, true)
 }
