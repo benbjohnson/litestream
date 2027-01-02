@@ -18,6 +18,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/superfly/ltx"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/benbjohnson/litestream"
 	"github.com/benbjohnson/litestream/internal"
@@ -32,6 +33,9 @@ const ReplicaClientType = "nats"
 
 // HeaderKeyTimestamp is the header key for storing LTX file timestamps in NATS object headers.
 const HeaderKeyTimestamp = "Litestream-Timestamp"
+
+// deleteConcurrency bounds concurrent object delete requests in DeleteLTXFiles.
+const deleteConcurrency = 16
 
 var _ litestream.ReplicaClient = (*ReplicaClient)(nil)
 
@@ -448,21 +452,32 @@ func (c *ReplicaClient) DeleteLTXFiles(ctx context.Context, a []*ltx.FileInfo) e
 	if err := c.Init(ctx); err != nil {
 		return err
 	}
-
-	for _, fileInfo := range a {
-		objectPath := c.ltxPath(fileInfo.Level, fileInfo.MinTXID, fileInfo.MaxTXID)
-
-		c.logger.Debug("deleting ltx file", "level", fileInfo.Level, "minTXID", fileInfo.MinTXID, "maxTXID", fileInfo.MaxTXID, "path", objectPath)
-
-		if err := c.objectStore.Delete(ctx, objectPath); err != nil {
-			if !isNotFoundError(err) {
-				return fmt.Errorf("failed to delete object %s: %w", objectPath, err)
-			}
-		}
-		internal.OperationTotalCounterVec.WithLabelValues(ReplicaClientType, "DELETE").Inc()
+	if len(a) == 0 {
+		return nil
 	}
 
-	return nil
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(deleteConcurrency)
+
+	for _, fileInfo := range a {
+		g.Go(func() error {
+			if err := gctx.Err(); err != nil {
+				return err
+			}
+
+			objectPath := c.ltxPath(fileInfo.Level, fileInfo.MinTXID, fileInfo.MaxTXID)
+
+			c.logger.Debug("deleting ltx file", "level", fileInfo.Level, "minTXID", fileInfo.MinTXID, "maxTXID", fileInfo.MaxTXID, "path", objectPath)
+
+			if err := c.objectStore.Delete(gctx, objectPath); err != nil && !isNotFoundError(err) {
+				return fmt.Errorf("failed to delete object %s: %w", objectPath, err)
+			}
+			internal.OperationTotalCounterVec.WithLabelValues(ReplicaClientType, "DELETE").Inc()
+			return nil
+		})
+	}
+
+	return g.Wait()
 }
 
 // DeleteAll deletes all LTX files for this replica's path in the object store.

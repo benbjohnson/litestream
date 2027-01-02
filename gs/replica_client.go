@@ -15,6 +15,7 @@ import (
 
 	"cloud.google.com/go/storage"
 	"github.com/superfly/ltx"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/api/iterator"
 
 	"github.com/benbjohnson/litestream"
@@ -30,6 +31,9 @@ const ReplicaClientType = "gs"
 
 // MetadataKeyTimestamp is the metadata key for storing LTX file timestamps in GCS.
 const MetadataKeyTimestamp = "litestream-timestamp"
+
+// deleteConcurrency bounds concurrent object delete requests in DeleteLTXFiles.
+const deleteConcurrency = 16
 
 var _ litestream.ReplicaClient = (*ReplicaClient)(nil)
 
@@ -243,19 +247,32 @@ func (c *ReplicaClient) DeleteLTXFiles(ctx context.Context, a []*ltx.FileInfo) e
 	if err := c.Init(ctx); err != nil {
 		return err
 	}
-
-	for _, info := range a {
-		key := litestream.LTXFilePath(c.Path, info.Level, info.MinTXID, info.MaxTXID)
-
-		c.logger.Debug("deleting ltx file", "level", info.Level, "minTXID", info.MinTXID, "maxTXID", info.MaxTXID, "key", key)
-
-		if err := c.bkt.Object(key).Delete(ctx); err != nil && !isNotExists(err) {
-			return fmt.Errorf("gs: cannot delete ltx file %q: %w", key, err)
-		}
-		internal.OperationTotalCounterVec.WithLabelValues(ReplicaClientType, "DELETE").Inc()
+	if len(a) == 0 {
+		return nil
 	}
 
-	return nil
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(deleteConcurrency)
+
+	for _, info := range a {
+		g.Go(func() error {
+			if err := gctx.Err(); err != nil {
+				return err
+			}
+
+			key := litestream.LTXFilePath(c.Path, info.Level, info.MinTXID, info.MaxTXID)
+
+			c.logger.Debug("deleting ltx file", "level", info.Level, "minTXID", info.MinTXID, "maxTXID", info.MaxTXID, "key", key)
+
+			if err := c.bkt.Object(key).Delete(gctx); err != nil && !isNotExists(err) {
+				return fmt.Errorf("gs: cannot delete ltx file %q: %w", key, err)
+			}
+			internal.OperationTotalCounterVec.WithLabelValues(ReplicaClientType, "DELETE").Inc()
+			return nil
+		})
+	}
+
+	return g.Wait()
 }
 
 type ltxFileIterator struct {

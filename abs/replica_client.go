@@ -40,6 +40,9 @@ const ReplicaClientType = "abs"
 // Azure metadata keys cannot contain hyphens, so we use litestreamtimestamp (C# identifier rules).
 const MetadataKeyTimestamp = "litestreamtimestamp"
 
+// maxDeleteBatchSize is the maximum number of sub-requests allowed by the Azure Blob Batch API.
+const maxDeleteBatchSize = 256
+
 var _ litestream.ReplicaClient = (*ReplicaClient)(nil)
 
 // ReplicaClient is a client for writing LTX files to Azure Blob Storage.
@@ -297,20 +300,87 @@ func (c *ReplicaClient) DeleteLTXFiles(ctx context.Context, a []*ltx.FileInfo) e
 	if err := c.Init(ctx); err != nil {
 		return err
 	}
+	if len(a) == 0 {
+		return nil
+	}
 
-	for _, info := range a {
+	if len(a) == 1 {
+		info := a[0]
 		key := litestream.LTXFilePath(c.Path, info.Level, info.MinTXID, info.MaxTXID)
-
 		c.logger.Debug("deleting ltx file", "level", info.Level, "minTXID", info.MinTXID, "maxTXID", info.MaxTXID, "key", key)
 
 		_, err := c.client.DeleteBlob(ctx, c.Bucket, key, nil)
 		if isNotExists(err) {
-			continue
+			return nil
 		} else if err != nil {
 			return fmt.Errorf("abs: cannot delete ltx file %q: %w", key, err)
 		}
 
 		internal.OperationTotalCounterVec.WithLabelValues(ReplicaClientType, "DELETE").Inc()
+		return nil
+	}
+
+	containerClient := c.client.ServiceClient().NewContainerClient(c.Bucket)
+	for len(a) > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		n := min(len(a), maxDeleteBatchSize)
+		batch := a[:n]
+
+		bb, err := containerClient.NewBatchBuilder()
+		if err != nil {
+			return fmt.Errorf("abs: cannot create delete batch: %w", err)
+		}
+
+		keys := make([]string, len(batch))
+		for i, info := range batch {
+			key := litestream.LTXFilePath(c.Path, info.Level, info.MinTXID, info.MaxTXID)
+			keys[i] = key
+			c.logger.Debug("deleting ltx file", "level", info.Level, "minTXID", info.MinTXID, "maxTXID", info.MaxTXID, "key", key)
+
+			if err := bb.Delete(key, nil); err != nil {
+				return fmt.Errorf("abs: cannot add ltx file %q to delete batch: %w", key, err)
+			}
+		}
+
+		resp, err := containerClient.SubmitBatch(ctx, bb, nil)
+		if err != nil {
+			return fmt.Errorf("abs: cannot submit delete batch of %d files: %w", len(batch), err)
+		}
+
+		var firstErr error
+		var deleted int
+		for i, item := range resp.Responses {
+			if item.Error == nil {
+				deleted++
+				continue
+			}
+			if isNotExists(item.Error) {
+				continue
+			}
+			if firstErr == nil {
+				var key string
+				switch {
+				case item.ContentID != nil && *item.ContentID >= 0 && *item.ContentID < len(keys):
+					key = keys[*item.ContentID]
+				case item.BlobName != nil:
+					key = *item.BlobName
+				case i < len(keys):
+					key = keys[i]
+				}
+				firstErr = fmt.Errorf("abs: cannot delete ltx file %q: %w", key, item.Error)
+			}
+		}
+		if deleted > 0 {
+			internal.OperationTotalCounterVec.WithLabelValues(ReplicaClientType, "DELETE").Add(float64(deleted))
+		}
+		if firstErr != nil {
+			return firstErr
+		}
+
+		a = a[n:]
 	}
 
 	return nil
