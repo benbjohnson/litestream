@@ -2329,7 +2329,7 @@ func (db *DB) checkDatabaseBehindReplica(ctx context.Context) error {
 	}
 
 	minTXID, maxTXID := headInfo.MinTXID, headInfo.MaxTXID
-	reader, err := db.Replica.Client.OpenLTXFile(ctx, headLevel, minTXID, maxTXID, 0, 0)
+	reader, err := db.Replica.Client.OpenLTXFile(ctx, headLevel, minTXID, maxTXID, 0, headInfo.Size)
 	if err != nil {
 		return fmt.Errorf("open remote head file: %w", err)
 	}
