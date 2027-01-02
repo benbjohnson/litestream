@@ -40,6 +40,16 @@ const ReplicaClientType = "abs"
 // Azure metadata keys cannot contain hyphens, so we use litestreamtimestamp (C# identifier rules).
 const MetadataKeyTimestamp = "litestreamtimestamp"
 
+const (
+	// defaultUploadBlockSize is the block size used for streaming uploads to Azure Blob Storage.
+	// Payloads smaller than this size are uploaded in a single Put Blob request.
+	defaultUploadBlockSize = 8 * 1024 * 1024 // 8 MiB
+
+	// defaultUploadConcurrency is the maximum number of concurrent StageBlock requests
+	// for multi-block uploads. Peak buffer memory is defaultUploadBlockSize * defaultUploadConcurrency.
+	defaultUploadConcurrency = 4
+)
+
 var _ litestream.ReplicaClient = (*ReplicaClient)(nil)
 
 // ReplicaClient is a client for writing LTX files to Azure Blob Storage.
@@ -239,6 +249,8 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 	// Upload blob with proper content type, access tier, and metadata
 	// Azure metadata keys cannot contain hyphens, so use litestreamtimestamp
 	_, err = c.client.UploadStream(ctx, c.Bucket, key, rc, &azblob.UploadStreamOptions{
+		BlockSize:   defaultUploadBlockSize,
+		Concurrency: defaultUploadConcurrency,
 		HTTPHeaders: &blob.HTTPHeaders{
 			BlobContentType: new("application/octet-stream"),
 		},
