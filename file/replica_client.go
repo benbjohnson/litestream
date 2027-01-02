@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -93,7 +94,7 @@ func (c *ReplicaClient) LTXFilePath(level int, minTXID, maxTXID ltx.TXID) string
 }
 
 // LTXFiles returns an iterator over all LTX files on the replica for the given level.
-// The useMetadata parameter is ignored for file backend as ModTime is always available from readdir.
+// The useMetadata parameter is ignored for file backend as ModTime is always available from file info.
 func (c *ReplicaClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
 	f, err := os.Open(c.LTXLevelDir(level))
 	if os.IsNotExist(err) {
@@ -103,20 +104,54 @@ func (c *ReplicaClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, 
 	}
 	defer f.Close()
 
-	fis, err := f.Readdir(-1)
+	// For full listings every valid entry needs FileInfo, so Readdir avoids the
+	// extra DirEntry wrapper allocations that ReadDir + Info would add.
+	if seek == 0 {
+		fis, err := f.Readdir(-1)
+		if err != nil {
+			return nil, err
+		}
+
+		infos := make([]*ltx.FileInfo, 0, len(fis))
+		for _, fi := range fis {
+			minTXID, maxTXID, err := ltx.ParseFilename(fi.Name())
+			if err != nil {
+				continue
+			}
+
+			infos = append(infos, &ltx.FileInfo{
+				Level:     level,
+				MinTXID:   minTXID,
+				MaxTXID:   maxTXID,
+				Size:      fi.Size(),
+				CreatedAt: fi.ModTime().UTC(),
+			})
+		}
+
+		return ltx.NewFileInfoSliceIterator(infos), nil
+	}
+
+	entries, err := f.ReadDir(-1)
 	if err != nil {
 		return nil, err
 	}
 
-	// Iterate over every file and convert to metadata.
+	// Filter by filename before calling Info() so near-head seeks avoid stat'ing skipped entries.
 	// ModTime contains the accurate timestamp set by Chtimes in WriteLTXFile.
-	infos := make([]*ltx.FileInfo, 0, len(fis))
-	for _, fi := range fis {
-		minTXID, maxTXID, err := ltx.ParseFilename(fi.Name())
+	var infos []*ltx.FileInfo
+	for _, entry := range entries {
+		minTXID, maxTXID, err := ltx.ParseFilename(entry.Name())
 		if err != nil {
 			continue
 		} else if minTXID < seek {
 			continue
+		}
+
+		fi, err := entry.Info()
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return nil, err
 		}
 
 		infos = append(infos, &ltx.FileInfo{
