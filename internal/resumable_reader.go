@@ -98,7 +98,11 @@ func (r *ResumableReader) Open() error {
 		return err
 	}
 	streamCtx, streamCancel := context.WithCancel(r.ctx)
-	rc, err = r.client.OpenLTXFile(streamCtx, r.level, r.minTXID, r.maxTXID, r.offset, 0)
+	var size int64
+	if r.size > r.offset {
+		size = r.size - r.offset
+	}
+	rc, err = r.client.OpenLTXFile(streamCtx, r.level, r.minTXID, r.maxTXID, r.offset, size)
 	if err != nil {
 		streamCancel()
 		return err

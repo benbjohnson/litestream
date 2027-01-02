@@ -61,6 +61,31 @@ type ReplicaClient struct {
 type replicaConn struct {
 	sftp *sftp.Client
 	ssh  *ssh.Client
+
+	dirsMu sync.Mutex
+	dirs   map[string]struct{}
+}
+
+func (c *replicaConn) hasDir(dir string) bool {
+	c.dirsMu.Lock()
+	_, ok := c.dirs[dir]
+	c.dirsMu.Unlock()
+	return ok
+}
+
+func (c *replicaConn) markDir(dir string) {
+	c.dirsMu.Lock()
+	if c.dirs == nil {
+		c.dirs = make(map[string]struct{})
+	}
+	c.dirs[dir] = struct{}{}
+	c.dirsMu.Unlock()
+}
+
+func (c *replicaConn) clearDirs() {
+	c.dirsMu.Lock()
+	clear(c.dirs)
+	c.dirsMu.Unlock()
 }
 
 // NewReplicaClient returns a new instance of ReplicaClient.
@@ -244,6 +269,9 @@ func (c *ReplicaClient) DeleteAll(ctx context.Context) (err error) {
 	}
 
 	// Remove directories in reverse order after they have been emptied.
+	if len(dirs) > 0 {
+		conn.clearDirs()
+	}
 	for _, filename := range slices.Backward(dirs) {
 
 		if err := conn.sftp.RemoveDirectory(filename); err != nil && !os.IsNotExist(err) {
@@ -312,12 +340,23 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 	}
 	timestamp := time.UnixMilli(hdr.Timestamp).UTC()
 
-	if err := conn.sftp.MkdirAll(path.Dir(filename)); err != nil {
-		return nil, fmt.Errorf("sftp: cannot make parent snapshot directory %q: %w", path.Dir(filename), err)
+	dir := path.Dir(filename)
+	dirEnsured := conn.hasDir(dir)
+	if !dirEnsured {
+		if err := conn.sftp.MkdirAll(dir); err != nil {
+			return nil, fmt.Errorf("sftp: cannot make parent snapshot directory %q: %w", dir, err)
+		}
+		conn.markDir(dir)
 	}
 
 	tmpFilename := fmt.Sprintf("%s.%d.%d.tmp", filename, os.Getpid(), time.Now().UnixNano())
 	f, err := conn.sftp.OpenFile(tmpFilename, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+	if err != nil && dirEnsured && isMissingDirErr(err) {
+		if mkErr := conn.sftp.MkdirAll(dir); mkErr != nil {
+			return nil, fmt.Errorf("sftp: cannot make parent snapshot directory %q: %w", dir, mkErr)
+		}
+		f, err = conn.sftp.OpenFile(tmpFilename, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("sftp: cannot open temporary snapshot file for writing: %w", err)
 	}
@@ -496,6 +535,14 @@ func (c *ReplicaClient) Cleanup(ctx context.Context) (err error) {
 		return fmt.Errorf("sftp: cannot delete path: %w", err)
 	}
 	return nil
+}
+
+func isMissingDirErr(err error) bool {
+	if os.IsNotExist(err) {
+		return true
+	}
+	var statusErr *sftp.StatusError
+	return errors.As(err, &statusErr) && statusErr.FxCode() == sftp.ErrSSHFxFailure
 }
 
 func (c *ReplicaClient) discardConnIfLost(conn *replicaConn, err error) {

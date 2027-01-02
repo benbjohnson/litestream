@@ -322,7 +322,7 @@ func (c *Compactor) compactBatch(ctx context.Context, dstLevel int, prevMaxTXID 
 			}
 		}
 
-		f, err := c.client.OpenLTXFile(producerCtx, info.Level, info.MinTXID, info.MaxTXID, 0, 0)
+		f, err := c.client.OpenLTXFile(producerCtx, info.Level, info.MinTXID, info.MaxTXID, 0, info.Size)
 		if err != nil {
 			return nil, false, fmt.Errorf("open ltx file: %w", err)
 		}

@@ -259,7 +259,7 @@ func TestFillReader(t *testing.T) {
 
 // testLTXFile returns size bytes that start with a valid LTX snapshot header,
 // which is all WriteLTXFile reads before streaming the rest as is.
-func testLTXFile(t *testing.T, size int) []byte {
+func testLTXFile(t testing.TB, size int) []byte {
 	t.Helper()
 	hdr := ltx.Header{
 		Version:   ltx.Version,
@@ -287,16 +287,20 @@ type recordingServer struct {
 	client *sftp.Client
 
 	mu         sync.Mutex
+	opens      int
 	reads      int
 	maxReadEnd uint64
 	closes     int
 	writes     int
+	stats      int
+	fstats     int
+	mkdirs     int
 	writeErr   error
 	closeErr   error
 	pipelined  bool
 }
 
-func newRecordingServer(t *testing.T, concurrentWrites bool) *recordingServer {
+func newRecordingServer(t testing.TB, concurrentWrites bool) *recordingServer {
 	t.Helper()
 	s := &recordingServer{}
 	handlers := sftp.InMemHandler()
@@ -315,18 +319,22 @@ func newRecordingServer(t *testing.T, concurrentWrites bool) *recordingServer {
 				return
 			}
 			switch pkt[4] {
-			case 4:
+			case 3: // SSH_FXP_OPEN
+				s.mu.Lock()
+				s.opens++
+				s.mu.Unlock()
+			case 4: // SSH_FXP_CLOSE
 				s.mu.Lock()
 				s.closes++
 				s.mu.Unlock()
-			case 5:
+			case 5: // SSH_FXP_READ
 				s.mu.Lock()
 				s.reads++
 				offset := binary.BigEndian.Uint64(pkt[len(pkt)-12:])
 				length := binary.BigEndian.Uint32(pkt[len(pkt)-4:])
 				s.maxReadEnd = max(s.maxReadEnd, offset+uint64(length))
 				s.mu.Unlock()
-			case 6:
+			case 6: // SSH_FXP_WRITE
 				writes++
 				if writes == 1 {
 					close(firstWrite)
@@ -334,6 +342,18 @@ func newRecordingServer(t *testing.T, concurrentWrites bool) *recordingServer {
 				if writes == 2 {
 					close(secondWrite)
 				}
+			case 8: // SSH_FXP_FSTAT
+				s.mu.Lock()
+				s.fstats++
+				s.mu.Unlock()
+			case 14: // SSH_FXP_MKDIR
+				s.mu.Lock()
+				s.mkdirs++
+				s.mu.Unlock()
+			case 17: // SSH_FXP_STAT
+				s.mu.Lock()
+				s.stats++
+				s.mu.Unlock()
 			}
 			if _, err := serverProxy.Write(pkt); err != nil {
 				return
@@ -392,6 +412,24 @@ func (s *recordingServer) readRequests() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.reads
+}
+
+func (s *recordingServer) statRequests() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stats
+}
+
+func (s *recordingServer) fstatRequests() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.fstats
+}
+
+func (s *recordingServer) mkdirRequests() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.mkdirs
 }
 
 // The LTX decoder reads a 6-byte header before each page. Each of those reads
@@ -869,4 +907,382 @@ func startStallingServer(t *testing.T, c *ReplicaClient, stall byte) <-chan stru
 		}
 	}()
 	return stalled
+}
+
+func TestReplicaClient_WriteLTXFile_DirCaching(t *testing.T) {
+	t.Run("SteadyStateSkipsMkdirAll", func(t *testing.T) {
+		server := newRecordingServer(t, false)
+		c := NewReplicaClient()
+		c.Path = "/replica"
+		c.conn = &replicaConn{sftp: server.client}
+
+		data1 := testLTXFile(t, 4096)
+		info1, err := c.WriteLTXFile(t.Context(), 0, 1, 1, bytes.NewReader(data1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info1.Size != int64(len(data1)) {
+			t.Fatalf("size=%d, want %d", info1.Size, len(data1))
+		}
+
+		statsBefore := server.statRequests()
+		mkdirsBefore := server.mkdirRequests()
+
+		data2 := testLTXFile(t, 4096)
+		info2, err := c.WriteLTXFile(t.Context(), 0, 2, 2, bytes.NewReader(data2))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info2.Size != int64(len(data2)) {
+			t.Fatalf("size=%d, want %d", info2.Size, len(data2))
+		}
+		if got := server.statRequests() - statsBefore; got != 0 {
+			t.Fatalf("steady-state upload sent %d STAT requests, want 0", got)
+		}
+		if got := server.mkdirRequests() - mkdirsBefore; got != 0 {
+			t.Fatalf("steady-state upload sent %d MKDIR requests, want 0", got)
+		}
+
+		// Verify content preservation.
+		f, err := server.client.Open(litestream.LTXFilePath(c.Path, 0, 2, 2))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		got, err := io.ReadAll(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, data2) {
+			t.Fatal("uploaded bytes differ from source")
+		}
+	})
+
+	t.Run("PreservesTimestampOnSteadyStateUpload", func(t *testing.T) {
+		c, _ := newFsyncClient(t, 0)
+		data1 := testLTXFile(t, 4096)
+		if _, err := c.WriteLTXFile(t.Context(), 0, 1, 1, bytes.NewReader(data1)); err != nil {
+			t.Fatal(err)
+		}
+		data2 := testLTXFile(t, 4096)
+		info2, err := c.WriteLTXFile(t.Context(), 0, 2, 2, bytes.NewReader(data2))
+		if err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Stat(litestream.LTXFilePath(c.Path, 0, 2, 2))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !fi.ModTime().UTC().Equal(info2.CreatedAt.Truncate(time.Second)) {
+			t.Fatalf("modtime=%v, want %v", fi.ModTime().UTC(), info2.CreatedAt.Truncate(time.Second))
+		}
+	})
+
+	t.Run("RecreatesDirAfterDeleteAll", func(t *testing.T) {
+		server := newRecordingServer(t, false)
+		c := NewReplicaClient()
+		c.Path = "/replica"
+		c.conn = &replicaConn{sftp: server.client}
+
+		data := testLTXFile(t, 4096)
+		if _, err := c.WriteLTXFile(t.Context(), 0, 1, 1, bytes.NewReader(data)); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.DeleteAll(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.WriteLTXFile(t.Context(), 0, 2, 2, bytes.NewReader(data)); err != nil {
+			t.Fatalf("upload after DeleteAll failed: %v", err)
+		}
+	})
+
+	t.Run("RecreatesExternallyRemovedDir", func(t *testing.T) {
+		server := newRecordingServer(t, false)
+		c := NewReplicaClient()
+		c.Path = "/replica"
+		c.conn = &replicaConn{sftp: server.client}
+
+		data := testLTXFile(t, 4096)
+		if _, err := c.WriteLTXFile(t.Context(), 0, 1, 1, bytes.NewReader(data)); err != nil {
+			t.Fatal(err)
+		}
+
+		// Remove the file and directory out-of-band while the cache still thinks it exists.
+		filename := litestream.LTXFilePath(c.Path, 0, 1, 1)
+		if err := server.client.Remove(filename); err != nil {
+			t.Fatal(err)
+		}
+		if err := server.client.RemoveDirectory(path.Dir(filename)); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := c.WriteLTXFile(t.Context(), 0, 2, 2, bytes.NewReader(data)); err != nil {
+			t.Fatalf("upload after external dir removal failed: %v", err)
+		}
+	})
+
+	t.Run("ServerErrorMapping", func(t *testing.T) {
+		// Verify both SSH_FX_FAILURE (code 4, retried with MkdirAll) and
+		// SSH_FX_PERMISSION_DENIED (code 3, returned immediately without MkdirAll).
+		for _, tt := range []struct {
+			name        string
+			status      byte
+			wantSuccess bool
+			wantMkdir   bool
+		}{
+			{name: "GenericFailureRetriesMkdir", status: 4, wantSuccess: true, wantMkdir: true},
+			{name: "PermissionDeniedFailsImmediately", status: 3, wantSuccess: false, wantMkdir: false},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				clientConn, clientProxy := net.Pipe()
+				serverProxy, serverConn := net.Pipe()
+				server := sftp.NewRequestServer(serverConn, sftp.InMemHandler())
+				go func() { _ = server.Serve() }()
+				go func() { _, _ = io.Copy(clientProxy, serverProxy) }()
+
+				var mu sync.Mutex
+				var sawStatAfterInject bool
+				var injectOpenErr bool
+				var injected bool
+				go func() {
+					defer serverProxy.Close()
+					for {
+						pkt, err := readPacket(clientProxy)
+						if err != nil {
+							return
+						}
+						mu.Lock()
+						if injected && pkt[4] == 17 { // SSH_FXP_STAT (from MkdirAll)
+							sawStatAfterInject = true
+						}
+						if injectOpenErr && pkt[4] == 3 { // SSH_FXP_OPEN
+							injectOpenErr = false
+							injected = true
+							mu.Unlock()
+							// Reply with SSH_FXP_STATUS carrying tt.status.
+							reply := append(append([]byte{0, 0, 0, 17, 101}, pkt[5:9]...), 0, 0, 0, tt.status, 0, 0, 0, 0, 0, 0, 0, 0)
+							if _, err := clientProxy.Write(reply); err != nil {
+								return
+							}
+							continue
+						}
+						mu.Unlock()
+						if _, err := serverProxy.Write(pkt); err != nil {
+							return
+						}
+					}
+				}()
+
+				sftpClient, err := sftp.NewClientPipe(clientConn, clientConn)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					_ = sftpClient.Close()
+					_ = server.Close()
+				})
+
+				c := NewReplicaClient()
+				c.Path = "/replica"
+				c.conn = &replicaConn{sftp: sftpClient}
+
+				data := testLTXFile(t, 4096)
+				if _, err := c.WriteLTXFile(t.Context(), 0, 1, 1, bytes.NewReader(data)); err != nil {
+					t.Fatal(err)
+				}
+
+				// Inject the error on the next OpenFile while dir is cached.
+				mu.Lock()
+				injectOpenErr = true
+				mu.Unlock()
+
+				_, err = c.WriteLTXFile(t.Context(), 0, 2, 2, bytes.NewReader(data))
+				if tt.wantSuccess && err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if !tt.wantSuccess && err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				mu.Lock()
+				gotStat := sawStatAfterInject
+				mu.Unlock()
+				if gotStat != tt.wantMkdir {
+					t.Fatalf("sawStatAfterInject=%v, want %v", gotStat, tt.wantMkdir)
+				}
+			})
+		}
+	})
+}
+
+func TestReplicaClient_OpenLTXFile_SizedSkipsStat(t *testing.T) {
+	server := newRecordingServer(t, false)
+	c := NewReplicaClient()
+	c.Path = "/replica"
+	c.conn = &replicaConn{sftp: server.client}
+
+	var buf bytes.Buffer
+	enc, err := ltx.NewEncoder(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := enc.EncodeHeader(ltx.Header{Version: ltx.Version, Flags: ltx.HeaderFlagNoChecksum, PageSize: 4096, Commit: 4, MinTXID: 1, MaxTXID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	page := make([]byte, 4096)
+	for i := range uint32(4) {
+		if err := enc.EncodePage(ltx.PageHeader{Pgno: i + 1}, page); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := enc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data := slices.Clone(buf.Bytes())
+
+	info, err := c.WriteLTXFile(t.Context(), 1, 1, 1, bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// ResumableReader with known size must not send FSTAT.
+	fstatsBefore := server.fstatRequests()
+	r := internal.NewResumableReader(t.Context(), c, info.Level, info.MinTXID, info.MaxTXID, info.Size, nil, slog.Default())
+	if err := r.Open(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatal("ResumableReader returned different data")
+	}
+	if n := server.fstatRequests() - fstatsBefore; n != 0 {
+		t.Fatalf("ResumableReader sent %d FSTAT requests, want 0", n)
+	}
+
+	// FetchPageIndex with known info.Size must not send FSTAT.
+	fstatsBefore = server.fstatRequests()
+	idx, err := litestream.FetchPageIndex(t.Context(), c, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(idx) != 4 {
+		t.Fatalf("index pages=%d, want 4", len(idx))
+	}
+	if n := server.fstatRequests() - fstatsBefore; n != 0 {
+		t.Fatalf("FetchPageIndex sent %d FSTAT requests, want 0", n)
+	}
+}
+
+func BenchmarkReplicaClient_WriteLTXFile_SteadyState(b *testing.B) {
+	server := newRecordingServer(b, true)
+	c := NewReplicaClient()
+	c.Path = "/replica"
+	c.conn = &replicaConn{sftp: server.client}
+
+	data := testLTXFile(b, 4096)
+	ctx := b.Context()
+	// Prime the level directory so the benchmark measures steady-state uploads.
+	if _, err := c.WriteLTXFile(ctx, 0, 1, 1, bytes.NewReader(data)); err != nil {
+		b.Fatal(err)
+	}
+
+	statsBefore := server.statRequests()
+	mkdirsBefore := server.mkdirRequests()
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for i := range b.N {
+		txid := ltx.TXID(i + 2)
+		if _, err := c.WriteLTXFile(ctx, 0, txid, txid, bytes.NewReader(data)); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	b.StopTimer()
+	b.ReportMetric(float64(server.statRequests()-statsBefore)/float64(b.N), "stat-reqs/op")
+	b.ReportMetric(float64(server.mkdirRequests()-mkdirsBefore)/float64(b.N), "mkdir-reqs/op")
+}
+
+func BenchmarkReplicaClient_OpenLTXFile_ResumableReader(b *testing.B) {
+	server := newRecordingServer(b, false)
+	c := NewReplicaClient()
+	c.Path = "/replica"
+	c.conn = &replicaConn{sftp: server.client}
+
+	data := testLTXFile(b, 64*1024)
+	ctx := b.Context()
+	info, err := c.WriteLTXFile(ctx, 1, 1, 1, bytes.NewReader(data))
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	fstatsBefore := server.fstatRequests()
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for range b.N {
+		r := internal.NewResumableReader(ctx, c, info.Level, info.MinTXID, info.MaxTXID, info.Size, nil, slog.Default())
+		if err := r.Open(); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := io.Copy(io.Discard, r); err != nil {
+			_ = r.Close()
+			b.Fatal(err)
+		}
+		if err := r.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	b.StopTimer()
+	b.ReportMetric(float64(server.fstatRequests()-fstatsBefore)/float64(b.N), "fstat-reqs/op")
+}
+
+func BenchmarkReplicaClient_FetchPageIndex(b *testing.B) {
+	server := newRecordingServer(b, false)
+	c := NewReplicaClient()
+	c.Path = "/replica"
+	c.conn = &replicaConn{sftp: server.client}
+
+	var buf bytes.Buffer
+	enc, err := ltx.NewEncoder(&buf)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := enc.EncodeHeader(ltx.Header{Version: ltx.Version, Flags: ltx.HeaderFlagNoChecksum, PageSize: 4096, Commit: 8, MinTXID: 1, MaxTXID: 1}); err != nil {
+		b.Fatal(err)
+	}
+	page := make([]byte, 4096)
+	for i := range uint32(8) {
+		if err := enc.EncodePage(ltx.PageHeader{Pgno: i + 1}, page); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := enc.Close(); err != nil {
+		b.Fatal(err)
+	}
+
+	ctx := b.Context()
+	info, err := c.WriteLTXFile(ctx, 1, 1, 1, bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	fstatsBefore := server.fstatRequests()
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for range b.N {
+		if _, err := litestream.FetchPageIndex(ctx, c, info); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	b.StopTimer()
+	b.ReportMetric(float64(server.fstatRequests()-fstatsBefore)/float64(b.N), "fstat-reqs/op")
 }

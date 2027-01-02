@@ -223,52 +223,23 @@ func (c *ReplicaClient) fetchTimestamps(ctx context.Context, infos []*ltx.FileIn
 
 // WriteLTXFile writes an LTX file to the WebDAV server.
 //
-// WebDAV Upload Strategy - Temp File Approach:
+// WebDAV Upload Strategy:
 //
-// Unlike other replica backends (S3, SFTP, NATS, ABS) which stream directly using
-// internal.NewReadCounter, WebDAV requires a different approach due to library and
-// protocol constraints:
+// HTTP chunked transfer encoding with WebDAV is unreliable across common
+// servers (Nginx+FastCGI, Lighttpd, Apache+FastCGI), and gowebdav's
+// WriteStreamWithLength requires a known Content-Length and a seekable body
+// for authentication replay:
 //
-// 1. gowebdav Library Limitations:
+//   - For seekable inputs (such as the staged local LTX *os.File on the sync
+//     path), WriteLTXFile determines the exact remaining length via Seek, peeks
+//     the LTX header, and passes a non-closing seekable view directly to
+//     WriteStreamWithLength without copying to a temporary file.
+//   - For non-seekable streams (such as compaction pipes), WriteLTXFile stages
+//     the stream to a temporary file on disk to obtain a seekable reader with a
+//     known size before calling WriteStreamWithLength.
 //
-//   - WriteStream() buffers entire payload in memory for non-seekable readers
-//
-//   - WriteStreamWithLength() requires both content-length AND seekable reader
-//
-//   - No native support for HTTP chunked transfer encoding
-//
-//     2. Server Compatibility Issues:
-//     Research shows HTTP chunked transfer encoding with WebDAV is unreliable:
-//
-//   - Nginx + FastCGI: Discards request body → 0-byte files (silent data loss)
-//
-//   - Lighttpd: Returns HTTP 411 (Length Required), rejects chunked requests
-//
-//   - Apache + FastCGI: Request body never arrives at application
-//
-//   - Only Apache + mod_php handles chunked encoding reliably (~30-40% of deployments)
-//
-// 3. LTX Header Requirement:
-//   - Must peek at LTX header to extract timestamp before upload
-//   - Peeking consumes data, making the reader non-seekable
-//   - Cannot calculate content-length without fully reading stream
-//
-// Solution: Stage to temporary file
-//
-// To ensure universal compatibility and prevent silent data loss:
-//  1. Extract timestamp from LTX header (required for file metadata)
-//  2. Stream full contents to temporary file on disk
-//  3. Seek back to start of temp file (now seekable + known size)
-//  4. Upload using WriteStreamWithLength() with Content-Length header
-//  5. Clean up temp file
-//
-// Trade-offs:
-//   - Universal compatibility with all WebDAV server configurations
-//   - No risk of silent data loss or failed uploads
-//   - Predictable, reliable behavior
-//   - Additional disk I/O overhead
-//   - Requires local disk space proportional to LTX file size
-//   - Diverges from streaming pattern used by other backends
+// gowebdav's WriteStreamWithLength creates parent collections automatically, so
+// no separate MkdirAll call is issued before uploading.
 //
 // References:
 //   - https://github.com/studio-b12/gowebdav/issues/35 (chunked encoding issues)
@@ -282,48 +253,81 @@ func (c *ReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 
 	filename := litestream.LTXFilePath(c.Path, level, minTXID, maxTXID)
 
-	var buf bytes.Buffer
-	teeReader := io.TeeReader(rd, &buf)
+	var body io.Reader
+	var size int64
+	var timestamp time.Time
 
-	hdr, _, err := ltx.PeekHeader(teeReader)
-	if err != nil {
-		return nil, fmt.Errorf("extract timestamp from LTX header: %w", err)
+	if rs, ok := rd.(io.ReadSeeker); ok {
+		if start, err := rs.Seek(0, io.SeekCurrent); err == nil {
+			ra, hasReaderAt := rs.(io.ReaderAt)
+			if hasReaderAt || start == 0 {
+				end, err := rs.Seek(0, io.SeekEnd)
+				if err != nil {
+					return nil, fmt.Errorf("webdav: cannot determine size of %q: %w", filename, err)
+				}
+				size = end - start
+				if _, err := rs.Seek(start, io.SeekStart); err != nil {
+					return nil, fmt.Errorf("webdav: cannot seek %q: %w", filename, err)
+				}
+
+				hdr, _, err := ltx.PeekHeader(rs)
+				if err != nil {
+					return nil, fmt.Errorf("extract timestamp from LTX header: %w", err)
+				}
+				timestamp = time.UnixMilli(hdr.Timestamp).UTC()
+
+				// Wrap the seekable input so gowebdav's authShim does not close
+				// the caller's reader and Seek(0, io.SeekStart) on auth replay
+				// rewinds to start.
+				if hasReaderAt {
+					body = io.NewSectionReader(ra, start, size)
+				} else {
+					if _, err := rs.Seek(start, io.SeekStart); err != nil {
+						return nil, fmt.Errorf("webdav: cannot seek %q: %w", filename, err)
+					}
+					body = struct{ io.ReadSeeker }{rs}
+				}
+			}
+		}
 	}
-	timestamp := time.UnixMilli(hdr.Timestamp).UTC()
 
-	// Stage to temporary file to get seekable reader with known size.
-	// This ensures compatibility with all WebDAV servers and avoids the
-	// unreliable chunked transfer encoding that causes silent data loss
-	// on common configurations (Nginx+FastCGI, Lighttpd, Apache+FastCGI).
-	tmpFile, err := os.CreateTemp("", "litestream-webdav-*.ltx")
-	if err != nil {
-		return nil, fmt.Errorf("webdav: cannot create temp file: %w", err)
+	if body == nil {
+		var buf bytes.Buffer
+		teeReader := io.TeeReader(rd, &buf)
+
+		hdr, _, err := ltx.PeekHeader(teeReader)
+		if err != nil {
+			return nil, fmt.Errorf("extract timestamp from LTX header: %w", err)
+		}
+		timestamp = time.UnixMilli(hdr.Timestamp).UTC()
+
+		// Stage non-seekable streams to a temporary file to get a seekable
+		// reader with known size for Content-Length and auth replay.
+		tmpFile, err := os.CreateTemp("", "litestream-webdav-*.ltx")
+		if err != nil {
+			return nil, fmt.Errorf("webdav: cannot create temp file: %w", err)
+		}
+		defer func() {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpFile.Name())
+		}()
+
+		fullReader := io.MultiReader(&buf, rd)
+
+		size, err = io.Copy(tmpFile, fullReader)
+		if err != nil {
+			return nil, fmt.Errorf("webdav: cannot copy to temp file: %w", err)
+		}
+
+		if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
+			return nil, fmt.Errorf("webdav: cannot seek temp file: %w", err)
+		}
+		body = tmpFile
 	}
-	defer func() {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpFile.Name())
-	}()
 
-	fullReader := io.MultiReader(&buf, rd)
-
-	size, err := io.Copy(tmpFile, fullReader)
-	if err != nil {
-		return nil, fmt.Errorf("webdav: cannot copy to temp file: %w", err)
-	}
-
-	if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
-		return nil, fmt.Errorf("webdav: cannot seek temp file: %w", err)
-	}
-
-	if err := client.MkdirAll(path.Dir(filename), 0755); err != nil {
-		return nil, fmt.Errorf("webdav: cannot create parent directory %q: %w", path.Dir(filename), err)
-	}
-
-	// Upload with Content-Length header using seekable temp file.
-	// WriteStreamWithLength requires both a seekable reader and known size,
-	// which we now have from the temp file. This avoids chunked encoding
-	// and ensures reliable uploads across all WebDAV server configurations.
-	if err := client.WriteStreamWithLength(filename, tmpFile, size, 0644); err != nil {
+	// Upload with Content-Length header. gowebdav's WriteStreamWithLength
+	// creates parent collections via createParentCollection before PUT.
+	if err := client.WriteStreamWithLength(filename, body, size, 0644); err != nil {
 		return nil, fmt.Errorf("webdav: cannot write file %q: %w", filename, err)
 	}
 
